@@ -158,14 +158,21 @@ summary — the native lifecycle owns the mechanics; these rules bind the agent.
    process defect, whatever the change type.
 2. **`reviewDue: true` → the review runs.** No exceptions. Lenses per what was touched
    and how; tier, budgets and corrections are native-owned.
-3. **`reviewDue: false` → routing by surface:**
+3. **`reviewDue: false` → routing by surface, one deterministic flow (resolved with
+   rule 7; no ambiguity):**
    - **Pure documentation** (prose `.md` with no executable surface): the gate is the
-     full pipeline plus a structural readback; no review run.
+     full pipeline plus a structural readback; no review run. Then apply rule 7's
+     closure so the receipt exists — a low/`non_executable_only` candidate closes
+     with zero runs (item 7's canonical procedure).
    - **Everything else** — Go code, workflows, schemas, issue forms, and the
      contract-authority docs agents consume (`AGENTS.md`, ADRs): the pipeline is the
-     floor gate, and the agent surfaces the candidate and its assess to the owner; the
-     owner's explicit request enables a review the assess did not make due. Until CI
-     (`ci.yml`, Phase 1) and tests cover the changed surface, default to asking.
+     floor gate, and the owner's ONLY decision is whether the candidate gets the
+     optional full review — not whether the record is closed. Default with a
+     standing owner instruction for that surface: **close immediately via rule 7 and
+     inform the owner** (the closure is never a question); without one, ask the
+     owner. Once the owner answers, the flow never re-asks: a "no" is the
+     disposition for that surface; rule 7 burns the receipt either way. Never
+     re-inflate the tier to avoid this branch (rule 10 governs escalation).
 4. **Risk ≠ authority.** An RDD authority reminder (a candidate without a receipt)
    prevails over `reviewDue`: inspect/start even when the assess said not due. The only
    clean bypass is the owner's explicit disposition for that exact candidate.
