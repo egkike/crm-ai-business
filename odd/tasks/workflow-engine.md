@@ -105,7 +105,7 @@ Quotes are VERBATIM from docs/PRD.md v1.12 — the RF text is the spec; never pa
 | T1 | S2, S9 | internal/domain birth: workflow config entities + `Validate` fail-closed + parity tests | 9117c9b (move) + 86cbf8a (workflow) |
 | T2 | S9 | migration v5: `areas`, `ticket_types`, `ticket_states`, `ticket_transitions`, `alerts` + seeds 'venta'/'consulta' + ports/adapters + riders R3-1/2/3 | 0c863f9 + dbc48c8 |
 | T3 | S1, S2 | engine: creation/transition/deadlines via config, round-robin, events audited, FORBIDDEN por rol | 1d042e4 (core) + 0018ef9 (transport) |
-| T4 | S2, S3 | tools MCP de administración Owner: config de workflows por chat, doble gate destructivas, áreas CRUD | — |
+| T4 | S2, S3 | tools MCP de administración Owner: save/get config íntegro fail-closed (R4-001), doble gate destructivas, áreas CRUD + delete (R4-002), discovery de tipos | — (chained C1/C2/C3) |
 | T5 | S4 | visibilidad RF8 en listados MCP (staff: propios + no asignados de sus áreas) | — |
 | T6 | S6, S2 | scheduler in-process: overdue + on-enter/on-exit + nuevo-ticket → `alerts`; `get_pending_alerts`/`mark_alert_as_sent` | — |
 | T7 | S7, S5 | seam de resolución Telegram (request_contact → accounts) + docs pairing bot interno (D3: token owner) | — |
@@ -220,3 +220,18 @@ Routes refined with the explorer code map (2026-11-27, evidence path:line):
   transitions, never treat closed_at IS NULL as open for pre-F2 rows.
   LESSON for T4+: candidates over ~2k changed lines will exceed the reviewer
   budget — plan work-unit commits as reviewable candidates from the start.
+- **L11** (2026-11-28, evidence): T4 implemented via delegated writer (task
+  mx0m4y9i-1-152m) on branch feat/f2-t4-owner-tools, parent-verified inline (gofmt/
+  vet/build/lint 0 issues, full suite green). Planned CHAIN of three review
+  candidates (total ~4.8k lines > reviewer budget — worker anticipated the split):
+  C1 core (domain ports+codes, dto/admin, usecase workflow_admin+areas_admin,
+  repository upsert/tickets/areas/callerlookup), C2 transport+wiring (9 tools,
+  role maps, decoders with bounds, cmd/server), C3 tests+docs. RED-first observed
+  for R4-001 (drop-state rejection), the double gate (confirmation_required), and
+  the Owner-only role gate; create_area idempotency = name-identity (pre-check +
+  race re-read, R4-002); the save is deliberately NOT confirm-gated (dropping an
+  in-use state can NEVER be waived — R4-001) and delete_area's first gate names
+  exact effects from AreaUsage. Scope addition accepted: unassign_area_staff
+  (RF7 + dead-code avoidance). GetWorkflowConfig returns stored config unvalidated
+  ON PURPOSE (the Owner must see a broken config to repair it; the engine keeps
+  its own fail-closed loadWorkflow).
