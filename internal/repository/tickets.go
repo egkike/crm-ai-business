@@ -86,6 +86,19 @@ WHERE t.client_id = ?
 ORDER BY t.updated_at DESC, t.id
 LIMIT ? OFFSET ?`
 
+	// countTicketsByState answers "how many tickets sit in each state of this
+	// type?". It is the read behind the fail-closed config save (rider R4-001): a
+	// save that dropped a state with tickets in it would leave those tickets in a
+	// state their type no longer declares, and the engine reads an undeclared state
+	// as terminal (domain.WorkflowConfig.IsTerminal) — a conversation closed by a
+	// configuration edit, with no configured way back.
+	countTicketsByState = `
+SELECT t.state, COUNT(*)
+FROM tickets t
+JOIN ticket_types tt ON tt.id = t.ticket_type_id
+WHERE tt.name = ?
+GROUP BY t.state`
+
 	// updateTicketStateGuarded is the single transition write. The `state = ?`
 	// predicate is the guard: the row is only changed if it is still in the state
 	// the use case read, so two concurrent actors cannot silently overwrite each
@@ -518,6 +531,40 @@ func (r *TicketsRepo) TouchTicket(ctx context.Context, id string) (bool, error) 
 		return false, fmt.Errorf("repositorio de tickets: confirmar la actividad: %w", err)
 	}
 	return affected > 0, nil
+}
+
+// TicketCountsByState reports how many tickets sit in each state of the ticket
+// type named typeName (domain.StateOccupancyReader).
+//
+// A type nobody configured, or a type whose tickets were all closed and deleted,
+// answers an empty map: the caller asks "which of the states I am about to drop
+// still holds tickets?", and "none" is an empty answer, not an error.
+func (r *TicketsRepo) TicketCountsByState(ctx context.Context, typeName string) (map[string]int, error) {
+	if typeName == "" {
+		return nil, errors.New("repositorio de tickets: se requiere el nombre del tipo para contar por estado")
+	}
+
+	rows, err := r.db.QueryContext(ctx, countTicketsByState, typeName)
+	if err != nil {
+		return nil, fmt.Errorf("repositorio de tickets: contar por estado: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	counts := make(map[string]int, 8)
+	for rows.Next() {
+		var (
+			state string
+			count int
+		)
+		if err := rows.Scan(&state, &count); err != nil {
+			return nil, fmt.Errorf("repositorio de tickets: leer un conteo por estado: %w", err)
+		}
+		counts[state] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("repositorio de tickets: contar por estado: %w", err)
+	}
+	return counts, nil
 }
 
 // scanTicket fills the carrier from one row. assigned_to, area_id, deadline_at and

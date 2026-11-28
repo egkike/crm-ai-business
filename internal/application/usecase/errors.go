@@ -40,6 +40,23 @@ const (
 	// workflow that cannot be executed.
 	CodeUnknownTicketType = domain.CodeUnknownTicketType
 	CodeUnusableWorkflow  = domain.CodeUnusableWorkflow
+
+	// The administration classes (F2 T4): the double gate of the destructive
+	// operations, the areas of RF7 and the save-time invariants of a config.
+	CodeConfirmationRequired = domain.CodeConfirmationRequired
+	CodeInvalidArea          = domain.CodeInvalidArea
+	CodeAreaNotFound         = domain.CodeAreaNotFound
+	CodeWorkflowAreaNotFound = domain.CodeWorkflowAreaNotFound
+	CodeAccountNotFound      = domain.CodeAccountNotFound
+
+	// The workflow validation classes (F2 T1/T4): the domain's fail-closed
+	// vocabulary, re-exported here for the same reason the F1 codes are — the
+	// administration use cases and their callers branch on them.
+	CodeInvalidWorkflowName       = domain.CodeInvalidWorkflowName
+	CodeInvalidWorkflowState      = domain.CodeInvalidWorkflowState
+	CodeInvalidWorkflowInitial    = domain.CodeInvalidWorkflowInitial
+	CodeInvalidWorkflowTransition = domain.CodeInvalidWorkflowTransition
+	CodeInvalidWorkflowArea       = domain.CodeInvalidWorkflowArea
 )
 
 // The sentinel semantic failures of the registration seam, re-exported as the

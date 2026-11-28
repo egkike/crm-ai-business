@@ -32,6 +32,11 @@ const (
 	queryAccountByEmail = `SELECT id, display_name, role, is_active FROM accounts WHERE lower(email) = lower(?) LIMIT 2`
 	queryClientByPhone  = `SELECT id, display_name FROM clients WHERE phone = ? LIMIT 2`
 	queryClientByEmail  = `SELECT id, display_name FROM clients WHERE lower(email) = lower(?) LIMIT 2`
+
+	// accountExistsByID is the existence probe of the area assignment (RF7: the
+	// Owner "les asigna staff"). It reads one row of the primary key and decides
+	// nothing: whether the account is the right one is the use case's question.
+	accountExistsByID = `SELECT 1 FROM accounts WHERE id = ?`
 )
 
 // accountQueries and clientQueries are the resolution order inside each table:
@@ -102,6 +107,28 @@ func (l *CallerLookup) LookupCaller(ctx context.Context, callerID string) (auth.
 	}
 
 	return auth.Identity{}, auth.ErrCallerNotFound
+}
+
+// AccountExistsByID reports whether an accounts row carries this internal UUID
+// (domain.AccountDirectory).
+//
+// It is one existence probe on the primary key: the caller (the area assignment of
+// RF7) needs to tell "that account does not exist" apart from "that account is not
+// a member", and answering it here keeps a foreign-key violation from reaching the
+// Owner as an internal error.
+func (l *CallerLookup) AccountExistsByID(ctx context.Context, id string) (bool, error) {
+	if id == "" {
+		return false, errors.New("repositorio de identidad: se requiere el id de la cuenta")
+	}
+
+	var found int
+	if err := l.db.QueryRowContext(ctx, accountExistsByID, id).Scan(&found); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("repositorio de identidad: verificar la cuenta: %w", err)
+	}
+	return true, nil
 }
 
 // accountRow is the column carrier of an accounts match.
