@@ -8,6 +8,10 @@
 // RF6 as its first resident.
 package domain
 
+import (
+	"errors"
+)
+
 // ErrorCode identifies an application-level semantic failure. Transports need
 // the code, not the prose, to map a rejection to their own wire contract
 // (internal/mcp maps it to a JSON-RPC server error) without parsing strings.
@@ -94,6 +98,47 @@ const (
 	// with a Spanish rejection instead of being moved by half a workflow.
 	CodeUnusableWorkflow ErrorCode = "unusable_workflow"
 )
+
+// The semantic failures of the configuration administration of F2 (RF6's
+// conversational configuration, RF7's areas): the Owner tools of the MCP surface
+// (T4).
+const (
+	// CodeConfirmationRequired: a destructive operation was invoked without the
+	// explicit confirmation of the double gate (RF6: "con operaciones
+	// destructivas" — the config is applied conversationally, so the operation
+	// that removes data must be confirmed by a second, deliberate call). Nothing
+	// was written: the first gate only describes what the operation would affect.
+	CodeConfirmationRequired ErrorCode = "confirmation_required"
+
+	// CodeInvalidArea: an area input violates its rule (empty name, surrounding
+	// spaces, over the 50-character bound of the schema).
+	CodeInvalidArea ErrorCode = "invalid_area"
+
+	// CodeAreaNotFound: the operation names an area no row carries. Areas are
+	// addressed by NAME in conversation (the schema's UNIQUE name exists for
+	// exactly that), so this is the "no existe el área" rejection.
+	CodeAreaNotFound ErrorCode = "area_not_found"
+
+	// CodeWorkflowAreaNotFound: a workflow config names a default area that does
+	// not exist. The domain validates the shape of the declaration; resolving the
+	// name to a row is the application layer's save-time invariant.
+	CodeWorkflowAreaNotFound ErrorCode = "workflow_area_not_found"
+
+	// CodeAccountNotFound: an assignment names an internal account no row carries.
+	// It is the semantic form of the foreign-key violation a bare INSERT would
+	// produce, so the Owner reads what to fix instead of an internal error.
+	CodeAccountNotFound ErrorCode = "account_not_found"
+)
+
+// ErrAreaNameAmbiguous reports that an area lookup by name matched more than one
+// row. Area names are UNIQUE in the schema, but the conversation addresses them
+// case-insensitively ('ventas' for 'Ventas'), so two areas that differ only in
+// case make one spoken name mean two rows.
+//
+// The lookup fails closed instead of picking one: the product never guesses which
+// row the Owner meant, and the use case phrases this cause as a Spanish rejection
+// that asks for the exact name.
+var ErrAreaNameAmbiguous = errors.New("el nombre del área coincide con más de un área")
 
 // SemanticError is the user-facing failure of a business rule.
 //

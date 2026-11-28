@@ -190,6 +190,33 @@ func buildMCPHandler() (http.Handler, error) {
 		return nil, err
 	}
 
+	// The F2 administration surface (T4): the Owner configures the workflows and the
+	// areas by conversation. The adapters are the same fail-closed repositories the
+	// engine already reads, and each use case refuses to be built without its ports.
+	areas, err := repository.NewAreasRepo(handle)
+	if err != nil {
+		return nil, err
+	}
+	saveWorkflowConfig, err := usecase.NewSaveWorkflowConfig(workflows, ticketsRepo, areas)
+	if err != nil {
+		return nil, err
+	}
+	getWorkflowConfig, err := usecase.NewGetWorkflowConfig(workflows, areas)
+	if err != nil {
+		return nil, err
+	}
+	listTicketTypes, err := usecase.NewListTicketTypes(workflows, areas)
+	if err != nil {
+		return nil, err
+	}
+	// The identity adapter answers the "does this account exist?" question of the
+	// area assignment: it already owns the accounts table, and a second adapter for
+	// one existence probe would be a second dialect of the same read.
+	areaAdmin, err := usecase.NewAreaAdmin(areas, lookup)
+	if err != nil {
+		return nil, err
+	}
+
 	handler, err := mcp.NewHandler(mcp.Dependencies{
 		CallerResolver: resolver,
 		RegisterClient: registerClient,
@@ -205,6 +232,12 @@ func buildMCPHandler() (http.Handler, error) {
 			AddNote:    addTicketNote,
 			Transition: transitionTicket,
 		},
+		WorkflowAdmin: &mcp.WorkflowAdminDependencies{
+			Save:  saveWorkflowConfig,
+			Get:   getWorkflowConfig,
+			Types: listTicketTypes,
+		},
+		AreaAdmin: &mcp.AreaAdminDependencies{Admin: areaAdmin},
 	})
 	if err != nil {
 		return nil, err

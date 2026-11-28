@@ -54,6 +54,17 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`
 INSERT INTO ticket_transitions (id, ticket_type_id, from_state, to_state, position, min_role, round_robin)
 VALUES (?, ?, ?, ?, ?, ?, ?)`
 
+	// insertTicketTypeConfig creates the type row of a config nobody configured yet
+	// (the Owner's create-or-replace save). name is UNIQUE, so a concurrent second
+	// create fails instead of producing two types of one name.
+	insertTicketTypeConfig = `
+INSERT INTO ticket_types (id, name, default_area_id, initial_state) VALUES (?, ?, ?, ?)`
+
+	// selectTicketTypes is the type-discovery read: every configured type, ordered
+	// by name, with the two declarations that live on the type row.
+	selectTicketTypes = `
+SELECT id, name, default_area_id, initial_state FROM ticket_types ORDER BY name COLLATE NOCASE, id`
+
 	// selectTicketStates and selectTicketTransitions order by position: the
 	// declaration order the Owner configured is the order the engine and the panel
 	// render. The name is the tiebreaker so a hand-edited row with a repeated
@@ -234,23 +245,84 @@ func (r *WorkflowConfigRepo) SaveConfig(ctx context.Context, cfg domain.Workflow
 		return false, fmt.Errorf("repositorio del workflow: resolver el tipo: %w", err)
 	}
 
+	if err := r.writeConfig(ctx, tx, typeID, cfg); err != nil {
+		return false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("repositorio del workflow: confirmar el guardado: %w", err)
+	}
+	return true, nil
+}
+
+// UpsertConfig creates the ticket type when no row carries its name and otherwise
+// replaces its whole workflow — the Owner's save (RF6: the types themselves are
+// configuration), in ONE transaction, so the create-or-replace keeps the aggregate
+// boundary SaveConfig states: all of the config or none of it.
+//
+// The type row is inserted first because the states and transitions reference it;
+// its id comes from the same helper the configuration rows use, because no caller
+// ever addresses a ticket type by id (types are keyed by name).
+func (r *WorkflowConfigRepo) UpsertConfig(ctx context.Context, cfg domain.WorkflowConfig) (bool, error) {
+	if cfg.TypeName == "" {
+		return false, errors.New("repositorio del workflow: no se puede guardar la config de un tipo sin nombre")
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("repositorio del workflow: abrir el guardado: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	created := false
+	var typeID string
+	if err := tx.QueryRowContext(ctx, selectTicketTypeIDByName, cfg.TypeName).Scan(&typeID); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("repositorio del workflow: resolver el tipo: %w", err)
+		}
+		if typeID, err = newConfigRowID(); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, insertTicketTypeConfig,
+			typeID, cfg.TypeName, nullText(cfg.DefaultAreaID), nullText(cfg.InitialState),
+		); err != nil {
+			return false, fmt.Errorf("repositorio del workflow: crear el tipo %q: %w", cfg.TypeName, err)
+		}
+		created = true
+	}
+
+	if err := r.writeConfig(ctx, tx, typeID, cfg); err != nil {
+		return false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("repositorio del workflow: confirmar el guardado: %w", err)
+	}
+	return created, nil
+}
+
+// writeConfig writes the type-level half of a config and then replaces its states
+// and transitions. It assumes an open transaction and owns no boundary of its own:
+// both callers decide when the transaction starts and when it commits, and the
+// deferred rollback of each one discards a partial write.
+func (r *WorkflowConfigRepo) writeConfig(ctx context.Context, tx *sql.Tx, typeID string, cfg domain.WorkflowConfig) error {
 	if _, err := tx.ExecContext(ctx, updateTicketTypeConfig,
 		nullText(cfg.DefaultAreaID), nullText(cfg.InitialState), typeID,
 	); err != nil {
-		return false, fmt.Errorf("repositorio del workflow: actualizar el tipo: %w", err)
+		return fmt.Errorf("repositorio del workflow: actualizar el tipo: %w", err)
 	}
 
 	if _, err := tx.ExecContext(ctx, deleteTicketStates, typeID); err != nil {
-		return false, fmt.Errorf("repositorio del workflow: limpiar los estados: %w", err)
+		return fmt.Errorf("repositorio del workflow: limpiar los estados: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, deleteTicketTransitions, typeID); err != nil {
-		return false, fmt.Errorf("repositorio del workflow: limpiar las transiciones: %w", err)
+		return fmt.Errorf("repositorio del workflow: limpiar las transiciones: %w", err)
 	}
 
 	for position, state := range cfg.States {
 		stateID, err := newConfigRowID()
 		if err != nil {
-			return false, err
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, insertTicketState,
 			stateID,
@@ -261,14 +333,14 @@ func (r *WorkflowConfigRepo) SaveConfig(ctx context.Context, cfg domain.Workflow
 			boolFlag(state.OnEnterAlert),
 			boolFlag(state.OnExitAlert),
 		); err != nil {
-			return false, fmt.Errorf("repositorio del workflow: insertar el estado %q: %w", state.Name, err)
+			return fmt.Errorf("repositorio del workflow: insertar el estado %q: %w", state.Name, err)
 		}
 	}
 
 	for position, transition := range cfg.Transitions {
 		transitionID, err := newConfigRowID()
 		if err != nil {
-			return false, err
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, insertTicketTransition,
 			transitionID,
@@ -279,15 +351,75 @@ func (r *WorkflowConfigRepo) SaveConfig(ctx context.Context, cfg domain.Workflow
 			string(transition.MinRole),
 			boolFlag(transition.RoundRobin),
 		); err != nil {
-			return false, fmt.Errorf("repositorio del workflow: insertar la transición %q→%q: %w",
+			return fmt.Errorf("repositorio del workflow: insertar la transición %q→%q: %w",
 				transition.From, transition.To, err)
 		}
 	}
+	return nil
+}
+
+// ListConfigs returns the workflow of every ticket type, ordered by type name.
+//
+// It reads in one snapshot transaction: the type-discovery tool must never report a
+// type with the states of a previous save, and a read-only transaction is what
+// makes the whole list describe one instant.
+func (r *WorkflowConfigRepo) ListConfigs(ctx context.Context) ([]domain.WorkflowConfig, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("repositorio del workflow: abrir el listado: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, selectTicketTypes)
+	if err != nil {
+		return nil, fmt.Errorf("repositorio del workflow: listar los tipos: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type typeRow struct {
+		id     string
+		config domain.WorkflowConfig
+	}
+	read := make([]typeRow, 0, 8)
+	for rows.Next() {
+		var (
+			id          string
+			name        string
+			defaultArea sql.NullString
+			initial     sql.NullString
+		)
+		if err := rows.Scan(&id, &name, &defaultArea, &initial); err != nil {
+			return nil, fmt.Errorf("repositorio del workflow: leer un tipo: %w", err)
+		}
+		read = append(read, typeRow{id: id, config: domain.WorkflowConfig{
+			TypeName:      name,
+			DefaultAreaID: defaultArea.String,
+			InitialState:  initial.String,
+		}})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("repositorio del workflow: leer los tipos: %w", err)
+	}
+	// The cursor is closed before the per-type reads: the connection is free, and
+	// the read order stays obvious.
+	_ = rows.Close()
+
+	configs := make([]domain.WorkflowConfig, 0, len(read))
+	for _, row := range read {
+		config := row.config
+		if config.States, err = loadWorkflowStates(ctx, tx, row.id); err != nil {
+			return nil, err
+		}
+		if config.Transitions, err = loadWorkflowTransitions(ctx, tx, row.id); err != nil {
+			return nil, err
+		}
+		configs = append(configs, config)
+	}
 
 	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("repositorio del workflow: confirmar el guardado: %w", err)
+		return nil, fmt.Errorf("repositorio del workflow: cerrar el listado: %w", err)
 	}
-	return true, nil
+	return configs, nil
 }
 
 // selectTicketTypeIDByName resolves the internal id of the type a config belongs
