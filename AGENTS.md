@@ -206,6 +206,18 @@ summary — the native lifecycle owns the mechanics; these rules bind the agent.
    native demands chained smaller candidates: review commit by commit, and for an
    inner commit check it out detached (`git checkout --detach <sha>`) so the workspace
    projection matches the reduced candidate.
+10. **Never self-escalate to force a review.** An assess escalation names only a rubric
+    item 1–6 that TRULY applies to the diff (rewriting or deleting stored data,
+    changing contracts others consume, security, delivery/environment...). **Additions
+    are not item 3** — the rubric excludes "not adding a flag, command or optional
+    field": new tools, ports, tests and docs are additions, never an escalation.
+    Let the native assess decide the tier. When it returns `reviewDue: false` on a
+    non-doc candidate, surface the candidate and its assess to the owner and ask (the
+    owner's explicit request enables a review) — or apply rule 7's immediate closure
+    when the owner has already said so for that surface; never re-inflate a tier to
+    guarantee a review run. Observed defect (T4, 2026-11-28): two candidates were
+    self-escalated and reviewed (~2–4 avoidable model runs) although they only added
+    tools and store methods; the verifier had already confirmed the diff was clean.
 
 ## Branch & Commit Strategy
 
