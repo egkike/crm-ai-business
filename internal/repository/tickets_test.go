@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
 	"github.com/egkike/crm-ai-business/internal/db"
+	"github.com/egkike/crm-ai-business/internal/domain"
 	"github.com/egkike/crm-ai-business/internal/repository"
 )
 
@@ -225,6 +228,57 @@ func TestCreateTicketIsAtomic(t *testing.T) {
 	}
 	if len(events) != 0 {
 		t.Fatalf("eventos = %d, se esperaba ninguno tras el rollback", len(events))
+	}
+}
+
+// TestCreateTicketPinsTheDroppedTypeBranchClassification pins rider
+// R3-tickets-ticket-type-rule (review 3541f9c38c60e2af): the branch that reports a
+// type dropped mid-flight (INSERT ... SELECT with RowsAffected() == 0) is the
+// adapter's fail-closed guard, and its classification is part of the contract.
+//
+// It is NOT a *domain.SemanticError on purpose: the use case loads the type's
+// config before it creates anything, so a name with no row is unreachable through
+// the product surface — it is an internal inconsistency, the same class as the
+// incomplete-carrier guards of this file, and the transport collapses it to the
+// generic JSON-RPC error instead of inventing a business code for it. Its text is
+// still an actionable Spanish sentence that names the offending type, and nothing
+// is written: a ticket without a type, or its event, would be a history hole.
+func TestCreateTicketPinsTheDroppedTypeBranchClassification(t *testing.T) {
+	fixture := newTicketFixture(t)
+	ctx := context.Background()
+	id := uuid(703)
+
+	err := fixture.repo.CreateTicket(ctx, dto.NewTicket{
+		ID:           id,
+		TicketType:   "tipo-eliminado-a-mitad",
+		ClientID:     fixture.client,
+		State:        stateNew,
+		OpeningEvent: dto.NewTicketEvent{Actor: fixture.client, Kind: dto.TicketEventKindCreated},
+	})
+	if err == nil {
+		t.Fatal("CreateTicket() con un tipo inexistente devolvió nil: la rama RowsAffected()==0 no rechaza")
+	}
+	if !strings.Contains(err.Error(), "tipo-eliminado-a-mitad") {
+		t.Fatalf("err = %v, se esperaba que el mensaje nombrara el tipo que desapareció", err)
+	}
+
+	// The classification: an internal guard, not a business rejection. A
+	// SemanticError here would promise the LLM a code the branch cannot back with a
+	// reachable situation.
+	var semantic *domain.SemanticError
+	if errors.As(err, &semantic) {
+		t.Fatalf("err = %v, se esperaba el error interno del adaptador y no un *domain.SemanticError", err)
+	}
+
+	if _, found, err := fixture.repo.GetTicket(ctx, id); err != nil || found {
+		t.Fatalf("GetTicket() = %t, %v; el rechazo no debe dejar ticket", found, err)
+	}
+	events, err := fixture.repo.ListTicketEvents(ctx, id)
+	if err != nil {
+		t.Fatalf("ListTicketEvents() error inesperado: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("eventos = %d, el rechazo no debe dejar eventos", len(events))
 	}
 }
 

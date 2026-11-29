@@ -119,6 +119,23 @@ func TestWorkflowDeadlineBoundaries(t *testing.T) {
 			t.Fatalf("el mensaje no nombra el máximo de horas: %q", semantic.Message())
 		}
 	})
+
+	// The value the rider names: an astronomical number is the typo the upper
+	// bound exists for, not a rule. It is rejected with the same semantic class
+	// and the same kind of Spanish prose as its siblings, so the Owner reads a
+	// fixable sentence instead of an internal error.
+	t.Run("un valor astronómico se rechaza con error semántico", func(t *testing.T) {
+		err := withDeadline(1_000_000).Validate()
+		rejectCode(t, err, CodeInvalidWorkflowState)
+
+		var semantic *SemanticError
+		if !errors.As(err, &semantic) {
+			t.Fatalf("esperaba *SemanticError, obtuve %T", err)
+		}
+		if !strings.Contains(semantic.Message(), "máximo de 8760 horas") {
+			t.Fatalf("el mensaje no nombra el máximo de horas en un año: %q", semantic.Message())
+		}
+	})
 }
 
 // TestWorkflowValidateRejectsDefaultArea pins the shape rule of the optional

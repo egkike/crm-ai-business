@@ -77,7 +77,10 @@ const (
 // usecase.MaxTicketNoteLen and usecase.MaxTicketListLimit, and the use cases
 // re-enforce them independently.
 var (
-	createTicketInputSchema = json.RawMessage(`{
+	// The wire limit is DERIVED, not hardcoded (rider R3-3, review-fed0cbe89c459363):
+	// the schema announces exactly the bound the use case enforces, so a future
+	// cap change moves both together instead of lying on the wire.
+	createTicketInputSchema = json.RawMessage(fmt.Sprintf(`{
   "type": "object",
   "properties": {
     "motive": {
@@ -87,7 +90,7 @@ var (
     },
     "ticket_type": {
       "type": "string",
-      "maxLength": 50,
+      "maxLength": %d,
       "description": "Tipo de ticket configurado por el negocio (por ejemplo 'venta' o 'consulta'). Define el estado inicial, el área y los deadlines del ticket. Si se omite, se abre una consulta general."
     },
     "client_id": {
@@ -97,7 +100,7 @@ var (
   },
   "required": ["motive"],
   "additionalProperties": false
-}`)
+}`, usecase.MaxTicketTypeNameLen))
 
 	ticketListInputSchema = json.RawMessage(`{
   "type": "object",

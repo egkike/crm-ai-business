@@ -8,6 +8,18 @@ import "github.com/egkike/crm-ai-business/internal/domain"
 // aliases below are the SAME types, not copies — errors.As and the
 // sanitization boundary in internal/mcp keep matching a single
 // *domain.SemanticError.
+//
+// WHEN THIS FILE DIES (rider R2-003 of review 8fc68db721abce52): the aliases and
+// the constant re-exports are deleted together, in one commit, as soon as the
+// post-F4 panel migration removes the last consumer — that is, once internal/web
+// exists and consumes domain.ErrorCode / domain.SemanticError / the domain codes
+// directly, and no file of internal/application/usecase, internal/mcp or the
+// composition root names the aliases (usecase.CodeInv..., usecase.SemanticError,
+// usecase.ErrorCode) any more. The condition is a fact about the imports, not a
+// date: deleting them earlier breaks the F1 use cases this file exists for, and
+// keeping them after the panel stops needing the F1 names would be a second
+// vocabulary of the same codes. The unaliased locals below (newSemanticError) go
+// with them or stay on the domain constructor directly.
 
 // ErrorCode identifies an application-level semantic failure. Alias of
 // domain.ErrorCode (same type, zero migration).
