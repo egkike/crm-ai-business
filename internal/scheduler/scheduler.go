@@ -80,14 +80,17 @@ func NewAlertSweeper(sweeper Sweeper, interval time.Duration) (*AlertSweeper, er
 // process keeps serving the MCP surface (which is where the alerts are READ from),
 // and the tick knob is validated fail-closed in cmd/server before this is reached,
 // so the branch is the defensive half of that rule rather than its enforcement.
-func RunAlertSweeper(ctx context.Context, interval time.Duration, sweeper Sweeper) *AlertSweeper {
+func RunAlertSweeper(ctx context.Context, interval time.Duration, sweeper Sweeper) (*AlertSweeper, error) {
 	loop, err := NewAlertSweeper(sweeper, interval)
 	if err != nil {
-		log.Printf("scheduler: no se inicia el lazo de alertas: %v", err)
-		return nil
+		// Returning instead of logging (rider R3-003, review-d3ae28018c6f28db): a
+		// caller that skips cmd/server's fail-closed validation must not silently
+		// lose the entire overdue-alert producer — the refusal surfaces at the
+		// composition root, where a bad cadence is a start-time condition.
+		return nil, fmt.Errorf("scheduler: no se inicia el lazo de alertas: %w", err)
 	}
 	go loop.Run(ctx)
-	return loop
+	return loop, nil
 }
 
 // Run is the loop. It returns when ctx is done, and it is meant to be called once,

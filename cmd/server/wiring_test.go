@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/egkike/crm-ai-business/internal/db"
 )
@@ -48,11 +49,20 @@ func TestBuildMCPHandlerClosesTheHandleOnFailure(t *testing.T) {
 	}
 	assertHandleOpen(t, controlPath, false)
 
+	// NewAlertSweeper's own refusal (rider R3-003, review-d3ae28018c6f28db): an
+	// unstartable scheduler must fail the composition BEFORE it commits, inside
+	// buildMCPHandler, where the deferred close still cleans the handle.
+	t.Setenv(db.EnvPath, dbPath)
+	t.Setenv(tickEnv, "not-a-duration")
+	if _, err := buildMCPHandler(0); err == nil {
+		t.Fatalf("buildMCPHandler(0) = nil error, una cadencia no arrancable debe rehusar la composición")
+	}
+
 	t.Setenv(db.EnvPath, dbPath)
 	t.Setenv(registrationLimitEnv, "no-numérico")
 
-	if handler, err := buildMCPHandler(); err == nil {
-		t.Fatalf("buildMCPHandler() = %v, se esperaba el rechazo de %s inválido", handler, registrationLimitEnv)
+	if handler, err := buildMCPHandler(60 * time.Second); err == nil {
+		t.Fatalf("buildMCPHandler(60 * time.Second) = %v, se esperaba el rechazo de %s inválido", handler, registrationLimitEnv)
 	}
 
 	// The composition reached the database, so a handle existed: the file and its

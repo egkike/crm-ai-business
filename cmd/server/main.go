@@ -66,7 +66,7 @@ func run() error {
 	// Composition root: DB + adapters + usecases + transport. No business
 	// rules live here — each piece refuses its own invalid configuration
 	// (fail-closed) and run() propagates.
-	app, err := buildMCPHandler()
+	app, err := buildMCPHandler(tick)
 	if err != nil {
 		return err
 	}
@@ -82,7 +82,11 @@ func run() error {
 	// its state in SQLite, so stopping it loses no alert: the backlog is whatever the
 	// next process sweeps.
 	schedulerCtx, stopScheduler := context.WithCancel(context.Background())
-	alertLoop := scheduler.RunAlertSweeper(schedulerCtx, tick, app.sweeper)
+	alertLoop, err := scheduler.RunAlertSweeper(schedulerCtx, tick, app.sweeper)
+	if err != nil {
+		stopScheduler() // the context must not outlive its only consumer
+		return fmt.Errorf("iniciar el scheduler: %w", err)
+	}
 	defer func() {
 		// Cancel first, then wait: the loop stops at its next select (or when the pass
 		// in flight returns), and the wait is what makes the last error a fact of a
@@ -144,7 +148,7 @@ type app struct {
 // It returns the composed process (the handler AND the tick-driven job) because run()
 // hosts both; the handler alone is what the wiring tests reach for, and they read it
 // off the returned value.
-func buildMCPHandler() (app, error) {
+func buildMCPHandler(tick time.Duration) (app, error) {
 	dbPath, err := db.ResolvePath(os.Getenv(db.EnvPath))
 	if err != nil {
 		return app{}, err
@@ -324,6 +328,13 @@ func buildMCPHandler() (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+	// R3-003 (review-d3ae28018c6f28db): prove the scheduler CAN start before the
+	// composition commits — an invalid cadence must refuse the whole start here,
+	// where the deferred !committed branch still closes the handle, instead of a
+	// future call site swallowing it as a log line.
+	if _, err := scheduler.NewAlertSweeper(sweepAlerts, tick); err != nil {
+		return app{}, fmt.Errorf("armar el servidor: %w", err)
+	}
 	committed = true
 	return app{handler: handler, sweeper: sweepAlerts}, nil
 }
@@ -338,8 +349,16 @@ func resolveTickInterval(raw string) (time.Duration, error) {
 		return scheduler.DefaultTick, nil
 	}
 	interval, err := time.ParseDuration(raw)
+	// The floor (rider R3-002, review-d3ae28018c6f28db) keeps a mistyped knob from
+	// hammering the overdue sweep: sub-second cadences pass ParseDuration fine and
+	// would drive a database scan at that rate with zero meaningful gain — the
+	// sweep's work is order-seconds,is order-seconds, not  milliseconds.
 	if err != nil || interval <= 0 {
 		return 0, fmt.Errorf("MCP_SCHEDULER_TICK inválido: %q (se espera una duración de Go positiva, por ejemplo 60s o 2m; por defecto %s)",
+			raw, scheduler.DefaultTick)
+	}
+	if interval < time.Second {
+		return 0, fmt.Errorf("MCP_SCHEDULER_TICK muy agresivo: %q (el piso es 1s; cadencias de milisegundos martillean el barrido de overdue sin ganancia; por defecto %s)",
 			raw, scheduler.DefaultTick)
 	}
 	return interval, nil
