@@ -437,14 +437,14 @@ func TestSeedPipelinesThroughTheUseCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewListTickets() error inesperado: %v", err)
 		}
-		active, err := list.Execute(context.Background(), staff, dto.TicketQuery{})
+		active, err := list.Execute(context.Background(), ticketCaller(staffID, auth.RoleOwner), dto.TicketQuery{})
 		if err != nil {
 			t.Fatalf("ListTickets() error inesperado: %v", err)
 		}
 		if len(active.Tickets) != 0 {
 			t.Fatalf("tickets = %+v, el cerrado no debe aparecer en la lista activa", active.Tickets)
 		}
-		all, err := list.Execute(context.Background(), staff, dto.TicketQuery{IncludeClosed: true})
+		all, err := list.Execute(context.Background(), ticketCaller(staffID, auth.RoleOwner), dto.TicketQuery{IncludeClosed: true})
 		if err != nil {
 			t.Fatalf("ListTickets(include_closed) error inesperado: %v", err)
 		}

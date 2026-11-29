@@ -343,7 +343,7 @@ func TestListTicketsFilters(t *testing.T) {
 	fixture.createTicket(t, openTicket{id: openOther, clientID: fixture.other})
 
 	t.Run("cliente sin cerrados", func(t *testing.T) {
-		tickets, err := fixture.repo.ListTicketsByClient(ctx, fixture.client, false, 10, 0)
+		tickets, err := fixture.repo.ListTicketsByClient(ctx, fixture.client, false, dto.TicketVisibility{Unrestricted: true}, 10, 0)
 		if err != nil {
 			t.Fatalf("ListTicketsByClient() error inesperado: %v", err)
 		}
@@ -353,7 +353,7 @@ func TestListTicketsFilters(t *testing.T) {
 	})
 
 	t.Run("cliente con cerrados", func(t *testing.T) {
-		tickets, err := fixture.repo.ListTicketsByClient(ctx, fixture.client, true, 10, 0)
+		tickets, err := fixture.repo.ListTicketsByClient(ctx, fixture.client, true, dto.TicketVisibility{Unrestricted: true}, 10, 0)
 		if err != nil {
 			t.Fatalf("ListTicketsByClient() error inesperado: %v", err)
 		}

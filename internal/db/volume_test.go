@@ -94,7 +94,7 @@ func TestScaleCeiling(t *testing.T) {
 	t.Run("listado de los tickets de un cliente", func(t *testing.T) {
 		assertPage(t, tickets, ctx, volumeClientID(0))
 		measure(t, ceilingBudget, func() error {
-			_, err := tickets.ListTicketsByClient(ctx, volumeClientID(0), false, ceilingPageSize, 0)
+			_, err := tickets.ListTicketsByClient(ctx, volumeClientID(0), false, dto.TicketVisibility{Unrestricted: true}, ceilingPageSize, 0)
 			return err
 		})
 	})
@@ -162,7 +162,7 @@ const actorSystem = "system"
 func assertPage(t *testing.T, tickets *repository.TicketsRepo, ctx context.Context, clientID string) {
 	t.Helper()
 
-	page, err := tickets.ListTicketsByClient(ctx, clientID, false, ceilingPageSize, 0)
+	page, err := tickets.ListTicketsByClient(ctx, clientID, false, dto.TicketVisibility{Unrestricted: true}, ceilingPageSize, 0)
 	if err != nil {
 		t.Fatalf("ListTicketsByClient() error inesperado: %v", err)
 	}

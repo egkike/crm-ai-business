@@ -106,7 +106,7 @@ Quotes are VERBATIM from docs/PRD.md v1.12 — the RF text is the spec; never pa
 | T2 | S9 | migration v5: `areas`, `ticket_types`, `ticket_states`, `ticket_transitions`, `alerts` + seeds 'venta'/'consulta' + ports/adapters + riders R3-1/2/3 | 0c863f9 + dbc48c8 |
 | T3 | S1, S2 | engine: creation/transition/deadlines via config, round-robin, events audited, FORBIDDEN por rol | 1d042e4 (core) + 0018ef9 (transport) |
 | T4 | S2, S3 | tools MCP de administración Owner: save/get config íntegro fail-closed (R4-001), doble gate destructivas, áreas CRUD + delete (R4-002), discovery de tipos | 43d874a + 9f09007 + 900b0e2 |
-| T5 | S4 | visibilidad RF8 en listados MCP (staff: propios + no asignados de sus áreas) | — |
+| T5 | S4 | visibilidad RF8 en listados MCP (staff: propios + no asignados de sus áreas) | 6fd4782 |
 | T6 | S6, S2 | scheduler in-process: overdue + on-enter/on-exit + nuevo-ticket → `alerts`; `get_pending_alerts`/`mark_alert_as_sent` | — |
 | T7 | S7, S5 | seam de resolución Telegram (request_contact → accounts) + docs pairing bot interno (D3: token owner) | — |
 | T8 | S8 | docs + demo F2 + DoD verificado + pipeline completo | — |
@@ -235,3 +235,56 @@ Routes refined with the explorer code map (2026-11-27, evidence path:line):
   (RF7 + dead-code avoidance). GetWorkflowConfig returns stored config unvalidated
   ON PURPOSE (the Owner must see a broken config to repair it; the engine keeps
   its own fail-closed loadWorkflow).
+
+- **L12** (2026-11-29, decision): T5 reads RF8's "los no asignados de sus áreas"
+  arealess-inclusive on purpose: the seeded 'consulta' template declares no default
+  area (S9/§3.7), so a strict per-area reading would strand arealess new tickets in
+  a void no staff could ever see or take (RF9 requires staff to operate tickets by
+  chat). The unassigned pool (assigned_to IS NULL) is the shared queue of every
+  internal caller; per-area membership (ListAreasByAccount) stays T6/T7 surface
+  when areas become a real routing surface or the panel board is built. Owner sees
+  this note on close.
+- **L13** (2026-11-29, evidence): T5 implemented RED-first: dto.TicketVisibility
+  (ViewerID/Unrestricted) added to dto.TicketQuery, computed by the use cases from
+  the resolved caller (visibilityFor; owner/admin → unrestricted via
+  Role.CanManageWorkflows, staff → ViewerID = caller.ID, empty-ID staff fails
+  closed). The repository applies it as a BOUND clause
+  `(? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?)` in both list statements
+  (business + by-client; no SQL is built from input). Port change:
+  ListTicketsByClient gains the visibility parameter (client's own list travels
+  unrestricted). list_my_tickets for internal callers now narrows identically (RF8
+  "la misma regla aplica a las tools MCP de listado"). Rider R3-listresult-iserror
+  fixed in the same touch (ticketListCallResult fails fast on isError). Engine
+  test TestSeedPipelinesThroughTheUseCases/venta now lists as owner (the
+  transitioned ticket belongs to vendedor-a, a peer — RF8 hides it from staff;
+  the test's subject is the transition engine, not visibility).
+- **L14** (2026-11-29, evidence): T5 pipeline green: fmt/vet/lint clean, build OK,
+  full `go test -race ./...` green (incl. volume 10k/100k: 68.7s). RED observed
+  pre-implementation (undefined dto.TicketVisibility). New tests: repository
+  TestListTicketsVisibility (6 scenarios), usecase
+  TestListTicketsComputesRF8Visibility + TestListTicketsStaffQueueContents +
+  TestListMyTicketsInternalQueueIsRf8Narrowed, mcp TestStaffQueueHidesPeerAssignments
+  (transport contract: no wire argument can widen the view).
+
+- **L15** (2026-11-29, evidence): T5 work-unit commit 6fd4782 on feat/f2-t5-visibility.
+  Slice 656 authored lines (single commit; ~1.6x the ~400 slice target —
+  the bulk is 3 new test files; production delta is 4 files). Candidate for
+  native review per rule 9: use lineage chaining against 948a503.
+
+- **L16** (2026-11-29, evidence): T5 RDD closed. Native review
+  **review-66ae34a0119d47f4** (owner chose the optional full review; medium,
+  2 lenses risk+reliability, materialize pi-host relay) caught a REAL
+  CRITICAL regression the RED tests missed: the CLIENT branch of
+  ListMyTickets left TicketVisibility at its zero value, so the new bound
+  clause hid from a client every one of THEIR tickets a staff member had
+  taken (findings R1-clientown-assigned-hidden, R3-client-list-narrowed,
+  deterministic evidence). Correction applied within the frozen 8-line plan
+  (commit fdc605d: the client page travels unrestricted — the client filter
+  already binds it to the caller's identity), targeted validator CONFIRMED
+  the fix, acknowledge-approved burned the receipt → **approved**. 2
+  advisory findings (informational, non-blocking): R1-sql-bound-clause-ok
+  (positive) and R3-visibilityf-staff-test-authority (the usecase fake
+  duplicates the repo SQL semantics in page(); mitigated by real-SQL repo
+  coverage). Lesson for T6+ tests: a usecase fixture that mirrors store SQL
+  is not a substitute for one end-to-end redundant case at the repo layer
+  when a new clause is born.

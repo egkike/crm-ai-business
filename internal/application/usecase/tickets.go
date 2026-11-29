@@ -67,7 +67,9 @@ type TicketStore interface {
 
 	// ListTicketsByClient returns the tickets of one client, most recently
 	// active first. includeClosed=false keeps only the open conversations.
-	ListTicketsByClient(ctx context.Context, clientID string, includeClosed bool, limit, offset int) ([]dto.TicketRecord, error)
+	// visibility is the RF8 narrowing of the caller (see ListTickets): an
+	// internal caller filtering by client stays identity-bound.
+	ListTicketsByClient(ctx context.Context, clientID string, includeClosed bool, visibility dto.TicketVisibility, limit, offset int) ([]dto.TicketRecord, error)
 
 	// ListTickets returns the tickets of every client (the internal views),
 	// most recently active first.
@@ -412,8 +414,22 @@ func (uc *ListMyTickets) Execute(ctx context.Context, caller auth.Caller, query 
 	query = normalizeTicketQuery(query)
 	if !caller.Role.IsInternal() {
 		// The caller's own identity wins over the body field (see Execute's
-		// sibling in CreateTicket).
+		// sibling in CreateTicket). Their own page travels UNRESTRICTED: the
+		// client filter already binds it to their identity, and the RF8
+		// assignment clause must never hide the tickets THEY own that staff
+		// took (baseline F1: the client sees all their tickets).
 		query.ClientID = ticketActor(caller)
+		query.Visibility = dto.TicketVisibility{Unrestricted: true}
+	} else {
+		// An internal caller listing "my tickets" without a client filter is
+		// the same internal queue as list_tickets, so the same RF8 rule applies
+		// to it ("la misma regla aplica a las tools MCP de listado"): staff see
+		// their assignments and the pool, owner/admin the whole business.
+		visibility, err := visibilityFor(caller)
+		if err != nil {
+			return dto.TicketListResult{}, err
+		}
+		query.Visibility = visibility
 	}
 	return listTickets(ctx, uc.tickets, query)
 }
@@ -439,7 +455,29 @@ func (uc *ListTickets) Execute(ctx context.Context, caller auth.Caller, query dt
 	if err := requireTicketLister(caller); err != nil {
 		return dto.TicketListResult{}, err
 	}
+	visibility, err := visibilityFor(caller)
+	if err != nil {
+		return dto.TicketListResult{}, err
+	}
+	query.Visibility = visibility
 	return listTickets(ctx, uc.tickets, normalizeTicketQuery(query))
+}
+
+// visibilityFor translates the resolved caller into the RF8 narrowing the
+// store applies ("la misma regla aplica a las tools MCP de listado"). Owner and
+// admin read the whole business; staff reads bound to their account: their own
+// assignments plus the unassigned pool. The choice BELONGS to the application
+// layer — it is derived from the caller, never transported — and it fails
+// closed: a staff caller whose identity did not resolve is refused instead of
+// widened to an unrestricted or empty-view read.
+func visibilityFor(caller auth.Caller) (dto.TicketVisibility, error) {
+	if caller.Role.CanManageWorkflows() {
+		return dto.TicketVisibility{Unrestricted: true}, nil
+	}
+	if strings.TrimSpace(caller.ID) == "" {
+		return dto.TicketVisibility{}, errors.New("tickets: el staff necesita una identidad resuelta para ver los tickets")
+	}
+	return dto.TicketVisibility{ViewerID: caller.ID}, nil
 }
 
 // listTickets runs the filtered read and attaches each ticket's history.
@@ -454,7 +492,7 @@ func listTickets(ctx context.Context, store TicketStore, query dto.TicketQuery) 
 		err  error
 	)
 	if query.ClientID != "" {
-		rows, err = store.ListTicketsByClient(ctx, query.ClientID, query.IncludeClosed, query.Limit, query.Offset)
+		rows, err = store.ListTicketsByClient(ctx, query.ClientID, query.IncludeClosed, query.Visibility, query.Limit, query.Offset)
 	} else {
 		rows, err = store.ListTickets(ctx, query)
 	}
