@@ -12,6 +12,9 @@
 # base de datos de la demo (fuera del repo)
 export MCP_DB_PATH="$(mktemp -d)/demo.db"
 export MCP_REGISTRATION_RATE_LIMIT=10
+# Optional: the in-process scheduler cadence (Go duration, fail-closed on invalid values).
+# Unset means the 60s default. The scheduler only inserts rows in `alerts`; Hermes delivers.
+export MCP_SCHEDULER_TICK=60s
 
 # compilar y arrancar
 go build -o /tmp/crm-ai-business ./cmd/server

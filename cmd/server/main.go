@@ -23,6 +23,7 @@ import (
 	"github.com/egkike/crm-ai-business/internal/db"
 	"github.com/egkike/crm-ai-business/internal/mcp"
 	"github.com/egkike/crm-ai-business/internal/repository"
+	"github.com/egkike/crm-ai-business/internal/scheduler"
 )
 
 const (
@@ -32,6 +33,12 @@ const (
 	// (the T5 usecase owns the window semantics; this is only wiring).
 	registrationLimitEnv     = "MCP_REGISTRATION_RATE_LIMIT"
 	defaultRegistrationLimit = 10
+
+	// tickEnv is the interval of the in-process alert scheduler (RF11: "scheduler
+	// in-process (tick configurable)"). It is a Go duration; unset means
+	// scheduler.DefaultTick, and a value the clock cannot read refuses to start
+	// (AGENTS.md: fail-closed configuration).
+	tickEnv = "MCP_SCHEDULER_TICK"
 
 	shutdownTimeout = 5 * time.Second
 )
@@ -48,18 +55,47 @@ func run() error {
 		return err
 	}
 
-	// Composition root: DB + adapters + usecases + transport. No business
-	// rules live here — each piece refuses its own invalid configuration
-	// (fail-closed) and run() propagates.
-	handler, err := buildMCPHandler()
+	// The scheduler's cadence is validated with the rest of the configuration, before
+	// anything listens: an interval the clock cannot read refuses to start instead of
+	// running a loop the deployment did not ask for.
+	tick, err := resolveTickInterval(os.Getenv(tickEnv))
 	if err != nil {
 		return err
 	}
 
-	srv := newServer(port, handler)
+	// Composition root: DB + adapters + usecases + transport. No business
+	// rules live here — each piece refuses its own invalid configuration
+	// (fail-closed) and run() propagates.
+	app, err := buildMCPHandler()
+	if err != nil {
+		return err
+	}
+
+	srv := newServer(port, app.handler)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
+
+	// The alert scheduler lives exactly as long as the listener: one goroutine
+	// beside errCh, its context cancelled by the same SIGINT/SIGTERM that stops the
+	// server (and by the deferred cancel when the listener fails first). RF11 keeps
+	// its state in SQLite, so stopping it loses no alert: the backlog is whatever the
+	// next process sweeps.
+	schedulerCtx, stopScheduler := context.WithCancel(context.Background())
+	alertLoop := scheduler.RunAlertSweeper(schedulerCtx, tick, app.sweeper)
+	defer func() {
+		// Cancel first, then wait: the loop stops at its next select (or when the pass
+		// in flight returns), and the wait is what makes the last error a fact of a
+		// finished loop instead of a snapshot of a running one.
+		stopScheduler()
+		if alertLoop == nil {
+			return
+		}
+		alertLoop.Wait()
+		if err := alertLoop.LastError(); err != nil {
+			log.Printf("crm-ai-business: último error del barrido de alertas: %v", err)
+		}
+	}()
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
@@ -67,6 +103,9 @@ func run() error {
 	select {
 	case sig := <-stop:
 		log.Printf("crm-ai-business: señal %s, cerrando", sig)
+		// Cancel the tick loop before draining the listener: a sweep that starts
+		// during the shutdown window would race the database close below it.
+		stopScheduler()
 		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
@@ -84,18 +123,35 @@ func run() error {
 	}
 }
 
-// buildMCPHandler composes the F1 application: SQLite (canonical DDL +
-// migrations), the identity chain (CallerLookup adapter + resolver), the
-// anonymous registration seam (clients repo + rate limiter) and the MCP
-// transport. Every constructor failure refuses to start the server.
-func buildMCPHandler() (http.Handler, error) {
+// app is the composed process: the MCP handler plus the tick-driven job RF11 runs
+// beside it. They are returned together because they share one lifetime — the
+// listener's — and the composition is the only place that knows how to build either.
+type app struct {
+	// handler is the /mcp surface.
+	handler http.Handler
+
+	// sweeper is the overdue sweep the scheduler ticks (RF11); never nil when the
+	// composition succeeded.
+	sweeper *usecase.AlertSweeper
+}
+
+// buildMCPHandler composes the application: SQLite (canonical DDL + migrations), the
+// identity chain (CallerLookup adapter + resolver), the anonymous registration seam
+// (clients repo + rate limiter), the F2 workflow engine and its administration, the
+// RF11 alert queue and its scheduler job, and the MCP transport. Every constructor
+// failure refuses to start the server.
+//
+// It returns the composed process (the handler AND the tick-driven job) because run()
+// hosts both; the handler alone is what the wiring tests reach for, and they read it
+// off the returned value.
+func buildMCPHandler() (app, error) {
 	dbPath, err := db.ResolvePath(os.Getenv(db.EnvPath))
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	handle, err := db.Open(context.Background(), dbPath)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	// The handle stays open only when the composition fully succeeds; every
 	// intermediate failure closes it (review-f90b8b8884381ad5 R3-dbhandle-leak).
@@ -108,52 +164,52 @@ func buildMCPHandler() (http.Handler, error) {
 
 	lookup, err := repository.NewCallerLookup(handle)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	resolver, err := crmauth.NewCallerResolver(lookup)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 
 	clients, err := repository.NewClientsRepo(handle)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	limit, err := resolveRegistrationLimit(os.Getenv(registrationLimitEnv))
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	// clients implements both ClientStore and AccountIdentifierChecker; the
 	// duplicate notifier is the F2 seam (default no-op inside the usecase).
 	registerClient, err := usecase.NewRegisterClient(clients, clients, usecase.NewMemoryRegistrationLimiter(limit), nil)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 
 	// Catalog (T7): repo + usecases; the handler refuses partial catalog
 	// wiring, so all three must be present or none.
 	catalogRepo, err := repository.NewCatalogRepo(handle)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	searchCatalog, err := usecase.NewSearchCatalog(catalogRepo)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	createCatalogItem, err := usecase.NewCreateCatalogItem(catalogRepo)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	updateCatalogItem, err := usecase.NewUpdateCatalogItem(catalogRepo)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 
 	// Tickets (T8): repo + five usecases; the handler refuses partial ticket
 	// wiring, so all five must be present or none.
 	ticketsRepo, err := repository.NewTicketsRepo(handle)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 
 	// The workflow engine (F2 T3): the configured pipeline of the ticket's type
@@ -162,32 +218,41 @@ func buildMCPHandler() (http.Handler, error) {
 	// vocabulary to fall back to.
 	workflows, err := repository.NewWorkflowConfigRepo(handle)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	rotation, err := repository.NewRoundRobinRepo(handle)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 
-	createTicket, err := usecase.NewCreateTicket(ticketsRepo, clients, workflows)
+	// The RF11 alert queue (F2 T6). One adapter serves two very different writers —
+	// the engine (event-driven alerts, enqueued inside the operation that caused them)
+	// and the scheduler (the overdue sweep) — because they write the same table with
+	// the same invariants, and two adapters would be two dialects of one insert.
+	alertsRepo, err := repository.NewAlertsRepo(handle)
 	if err != nil {
-		return nil, err
+		return app{}, err
+	}
+
+	createTicket, err := usecase.NewCreateTicket(ticketsRepo, clients, workflows, usecase.WithAlertWriter(alertsRepo))
+	if err != nil {
+		return app{}, err
 	}
 	listMyTickets, err := usecase.NewListMyTickets(ticketsRepo)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	listTickets, err := usecase.NewListTickets(ticketsRepo)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	addTicketNote, err := usecase.NewAddTicketNote(ticketsRepo, workflows)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
-	transitionTicket, err := usecase.NewTransitionTicket(ticketsRepo, workflows, rotation)
+	transitionTicket, err := usecase.NewTransitionTicket(ticketsRepo, workflows, rotation, usecase.WithAlertWriter(alertsRepo))
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 
 	// The F2 administration surface (T4): the Owner configures the workflows and the
@@ -195,26 +260,42 @@ func buildMCPHandler() (http.Handler, error) {
 	// engine already reads, and each use case refuses to be built without its ports.
 	areas, err := repository.NewAreasRepo(handle)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	saveWorkflowConfig, err := usecase.NewSaveWorkflowConfig(workflows, ticketsRepo, areas)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	getWorkflowConfig, err := usecase.NewGetWorkflowConfig(workflows, areas)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	listTicketTypes, err := usecase.NewListTicketTypes(workflows, areas)
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	// The identity adapter answers the "does this account exist?" question of the
 	// area assignment: it already owns the accounts table, and a second adapter for
 	// one existence probe would be a second dialect of the same read.
 	areaAdmin, err := usecase.NewAreaAdmin(areas, lookup)
 	if err != nil {
-		return nil, err
+		return app{}, err
+	}
+
+	// The RF11 side (F2 T6): the two tools Hermes uses and the sweep the scheduler
+	// ticks. The area store is the seam the staff page is narrowed with, the same one
+	// RF8 uses for tickets ("los no asignados de sus áreas").
+	getPendingAlerts, err := usecase.NewGetPendingAlerts(alertsRepo, areas)
+	if err != nil {
+		return app{}, err
+	}
+	markAlertAsSent, err := usecase.NewMarkAlertAsSent(alertsRepo)
+	if err != nil {
+		return app{}, err
+	}
+	sweepAlerts, err := usecase.NewAlertSweeper(alertsRepo)
+	if err != nil {
+		return app{}, err
 	}
 
 	handler, err := mcp.NewHandler(mcp.Dependencies{
@@ -238,12 +319,30 @@ func buildMCPHandler() (http.Handler, error) {
 			Types: listTicketTypes,
 		},
 		AreaAdmin: &mcp.AreaAdminDependencies{Admin: areaAdmin},
+		Alerts:    &mcp.AlertDependencies{Pending: getPendingAlerts, MarkSent: markAlertAsSent},
 	})
 	if err != nil {
-		return nil, err
+		return app{}, err
 	}
 	committed = true
-	return handler, nil
+	return app{handler: handler, sweeper: sweepAlerts}, nil
+}
+
+// resolveTickInterval parses MCP_SCHEDULER_TICK: empty means the default cadence, and
+// anything time.ParseDuration cannot read refuses to start (AGENTS.md: fail-closed
+// configuration). The refusal matters because the alternatives are worse: a "0s" (or
+// the bare "60" a deployment writes meaning sixty seconds) would spin the sweep or
+// silently never run it, and RF11's overdue alerts would simply stop appearing.
+func resolveTickInterval(raw string) (time.Duration, error) {
+	if raw == "" {
+		return scheduler.DefaultTick, nil
+	}
+	interval, err := time.ParseDuration(raw)
+	if err != nil || interval <= 0 {
+		return 0, fmt.Errorf("MCP_SCHEDULER_TICK inválido: %q (se espera una duración de Go positiva, por ejemplo 60s o 2m; por defecto %s)",
+			raw, scheduler.DefaultTick)
+	}
+	return interval, nil
 }
 
 // resolveRegistrationLimit parses MCP_REGISTRATION_RATE_LIMIT: empty means

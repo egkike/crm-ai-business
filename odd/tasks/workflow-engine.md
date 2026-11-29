@@ -107,7 +107,7 @@ Quotes are VERBATIM from docs/PRD.md v1.12 — the RF text is the spec; never pa
 | T3 | S1, S2 | engine: creation/transition/deadlines via config, round-robin, events audited, FORBIDDEN por rol | 1d042e4 (core) + 0018ef9 (transport) |
 | T4 | S2, S3 | tools MCP de administración Owner: save/get config íntegro fail-closed (R4-001), doble gate destructivas, áreas CRUD + delete (R4-002), discovery de tipos | 43d874a + 9f09007 + 900b0e2 |
 | T5 | S4 | visibilidad RF8 en listados MCP (staff: propios + no asignados de sus áreas) | 6fd4782 |
-| T6 | S6, S2 | scheduler in-process: overdue + on-enter/on-exit + nuevo-ticket → `alerts`; `get_pending_alerts`/`mark_alert_as_sent` | (pendiente de commit) |
+| T6 | S6, S2 | scheduler in-process: overdue + on-enter/on-exit + nuevo-ticket → `alerts`; `get_pending_alerts`/`mark_alert_as_sent` | chained C1/C2/C3 (this batch) |
 | T7 | S7, S5 | seam de resolución Telegram (request_contact → accounts) + docs pairing bot interno (D3: token owner) | — |
 | T8 | S8 | docs + demo F2 + DoD verificado + pipeline completo | — |
 
@@ -340,3 +340,36 @@ Routes refined with the explorer code map (2026-11-27, evidence path:line):
   caller resolution goes through the same seam", nothing to relocate.
 - **L21** (2026-11-29, evidence): scheduled-alerts implementation delegated to a
   bounded writer on this branch (RED-first, no commits; parent reviews + commits).
+
+- **L22** (2026-11-29, evidence): T6 implemented by the bounded writer
+  (task mx27hfnc-4-4isw) on feat/f2-t6-scheduler; parent verified the full
+  -race pipeline itself (240 top-level tests, db volume included) and
+  ACCEPTED the three deviations from the pinned L20 with their
+  compensations: (1) alerts are NOT in the ticket transaction — the tx
+  lives in the off-limits repository/tickets.go and the carrier would need
+  dto/ticket.go; compensation: ticket/transition commits FIRST, the alert
+  enqueues after, an enqueue failure surfaces to the caller and loses only
+  that notification, never the state change (the reverse ordering was
+  rejected: an alert written before the guarded write survives a refused
+  transition as a false notification — pinned by
+  TestCreateTicketEnqueuesTheNewTicketAlert/un_fallo_de_la_cola...).
+  (2) WithAlertWriter is a variadic option (the off-limits mcp fixtures
+  call the old arity); nil writer = legitimate "no queue" fixture.
+  (3) The USE CASE owns the overdue insert (ids are application-generated),
+  the adapter keeps the dedupe ATOMIC (INSERT...WHERE NOT EXISTS over
+  json_extract), and Sweep returns the created count. Residual surface
+  flagged by the worker and accepted for F2: mark_alert_as_sent is not
+  area-scoped (RF11 names no scoping; ids only surface through the
+  caller's own narrowed page) — backlog advisory added. Clock-port rider
+  R3-tickets-rotation-renamed dispositioned: one time.Now() per sweep
+  compared against every candidate (no port needed).
+- **L23** (2026-11-29, evidence): T6 shipped as three self-compiling
+  chained work-unit commits (C1 domain port+dto+alerts adapter, C2 usecase
+  layer, C3 transport+scheduler+composition root+docs) because the whole
+  candidate (~3.2k lines) exceeds the reviewer lens budget (L10/L11
+  lesson): the native reviews them chained, commit by commit.
+- **L24** (2026-11-29, docs): docs/demo.md gained MCP_SCHEDULER_TICK in the
+  env block; AGENTS.md gained the runbook-first rule (item 0 of the RDD
+  protocol, owner-directed: every session loads
+  rdd-runbook/native-review-operational-rules before any native review
+  call).
