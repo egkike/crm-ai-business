@@ -1,5 +1,8 @@
 # CI — the AGENTS.md pre-commit pipeline, enforced on every push to main and
-# every PR. Lands WITH the first Go skeleton (F1 T1) so it self-validates on its
+# every PR. Action pins verified on the Node 24 majors with the #58 native
+# review: releases checkout v7.0.1 / setup-go v7.1.0 / golangci-lint-action
+# v9.3.0 (GitHub API), and this pipeline ran green on all three (run
+# 46292679952). Lands WITH the first Go skeleton (F1 T1) so it self-validates on its
 # own first run via pull_request.
 #
 # Post-merge sequencing (AGENTS.md): main runs cancel the superseded run
