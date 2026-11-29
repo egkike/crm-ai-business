@@ -107,7 +107,7 @@ Quotes are VERBATIM from docs/PRD.md v1.12 — the RF text is the spec; never pa
 | T3 | S1, S2 | engine: creation/transition/deadlines via config, round-robin, events audited, FORBIDDEN por rol | 1d042e4 (core) + 0018ef9 (transport) |
 | T4 | S2, S3 | tools MCP de administración Owner: save/get config íntegro fail-closed (R4-001), doble gate destructivas, áreas CRUD + delete (R4-002), discovery de tipos | 43d874a + 9f09007 + 900b0e2 |
 | T5 | S4 | visibilidad RF8 en listados MCP (staff: propios + no asignados de sus áreas) | 6fd4782 |
-| T6 | S6, S2 | scheduler in-process: overdue + on-enter/on-exit + nuevo-ticket → `alerts`; `get_pending_alerts`/`mark_alert_as_sent` | — |
+| T6 | S6, S2 | scheduler in-process: overdue + on-enter/on-exit + nuevo-ticket → `alerts`; `get_pending_alerts`/`mark_alert_as_sent` | (pendiente de commit) |
 | T7 | S7, S5 | seam de resolución Telegram (request_contact → accounts) + docs pairing bot interno (D3: token owner) | — |
 | T8 | S8 | docs + demo F2 + DoD verificado + pipeline completo | — |
 
@@ -288,3 +288,26 @@ Routes refined with the explorer code map (2026-11-27, evidence path:line):
   coverage). Lesson for T6+ tests: a usecase fixture that mirrors store SQL
   is not a substitute for one end-to-end redundant case at the repo layer
   when a new clause is born.
+
+- **L17** (2026-11-29, evidence): Backlog sweep closed (issue #60, PR #61
+  review-0713f4c9bdb1bf45 approved; commit 0bf1f32 + review-...). Deadline
+  upper bound + DefaultAreaID shape predates this task — the T6 scheduler
+  consumes BOUNDED hours. CI actions SHA-pinned (issue #62, PR #63
+  review-... approved; commit 986699a).
+- **L18** (2026-11-29, decision): T6 opens (issue #64). Scheduler design
+  decisions to make: (a) tick loop placement — goroutine beside errCh in
+  run() is the settled pattern; (b) open/closed derivation from config
+  transitions ONLY (never `closed_at IS NULL` for pre-F2 rows, per L10
+  closed_at-not-backfilled); (c) newly-ticket alerts: scope to the area of
+  the ticket's type default; strictly-in-area visibility is the RF8-strict
+  reading the owner declined for L12 — align both handlers; (d)
+  CallerError placement: decides WITH the alert tools' caller resolution
+  this unit (rider backlog line 28); (e) R3-ticket-type-default: rotation
+  vs updated_at churn — the activity clock reads ticket_events, not
+  tickets.updated_at, so a rotated assignment does not re-arm no-spam
+  timers without a real event (to be verified against the schema in
+  explore).
+- **L19** (2026-11-29, hygiene): closed the sweep's two un-filtered
+  advisories into the backlog: 2026-11-29 review-0713f4c9bdb1bf45 left two
+  informational findings; actions-pin-by-SHA (review-t6ci-recovery-1) row
+  marked Fixed by PR #63 (review-... approved).
