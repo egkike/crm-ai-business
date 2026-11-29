@@ -311,3 +311,32 @@ Routes refined with the explorer code map (2026-11-27, evidence path:line):
   advisories into the backlog: 2026-11-29 review-0713f4c9bdb1bf45 left two
   informational findings; actions-pin-by-SHA (review-t6ci-recovery-1) row
   marked Fixed by PR #63 (review-... approved).
+
+- **L20** (2026-11-29, decision from the explorer code map): T6 design.
+  (a) Event-driven alerts (on-enter/on-exit, nuevo-ticket) are written by the USE CASES
+  (TransitionTicket / CreateTicket) inside their existing transactions through a new
+  AlertWriter port — polling cannot order them; the overdue alert is the only tick-driven
+  one. (b) Overdue: scan open tickets with deadline_at < now; permission comes from
+  deadline_at already computed at transition by the engine (no recomputation); dedupe =
+  at most one alert per (ticket, kind=overdue, deadline_at in payload) pending-or-sent,
+  so a delivered overdue re-arms ONLY when the ticket's deadline changes; payload carries
+  ticket_id + deadline_at, deduped via json_extract bound query. Overdue target
+  precedence: ticket.area_id → assigned_to account → row skipped (never client;
+  RF6 verbatim: "para el área asignada"). (c) nuevo-ticket fires only when the type
+  declares a default area (the 'consulta' seed has none; skipping a targetless row is
+  the CHECK's own fail-closed). (d) Activity clock stays tickets.updated_at — L18(e)'s
+  premise was WRONG (explorer evidence: tickets.go:121 updateTicketStateGuarded writes
+  assigned_to AND updated_at in one statement; roundrobin.go:47 documents the same
+  column "the F2 scheduler reads") — rotation counts as activity by design.
+  (e) Tick knob: MCP_SCHEDULER_TICK env (Go duration; fail-closed refuse-to-start on
+  invalid/absent meaningful default 60s per AGENTS fail-closed config) + one goroutine
+  beside errCh with its own ctx cancelled on the same stop signals.
+  (f) Hermes tools: get_pending_alerts (internal roles; Owner/Admin all, Staff seeing
+  area-targeted alerts of their areas + account-targeted to themselves), page
+  oldest-first (alerts_pending_idx); mark_alert_as_sent sets state='sent', sent_at.
+  (g) CallerError rider RESOLVED already: internal/auth/errors.go owns CallerError with
+  Code()/Message() and the mcp sanitization consumes it via errors.As → -32000
+  (explorer evidence :50, mcp/errors.go callerRejected) — the T6 rule is "alert tools'
+  caller resolution goes through the same seam", nothing to relocate.
+- **L21** (2026-11-29, evidence): scheduled-alerts implementation delegated to a
+  bounded writer on this branch (RED-first, no commits; parent reviews + commits).
