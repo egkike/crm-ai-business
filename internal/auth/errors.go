@@ -37,11 +37,19 @@ func (e *CallerError) Code() CallerErrorCode { return e.code }
 // Message returns the Spanish, user-facing text of the failure.
 func (e *CallerError) Message() string { return e.message }
 
-// The sentinel semantic failures. They are returned unwrapped so callers can
-// match with errors.Is and render Message verbatim.
+// The sentinel semantic failures. They are declared as *CallerError, not as the
+// error interface: the concrete type is known here, so a consumer reaches Code()
+// and Message() directly instead of asserting the interface back to the type it
+// always is (rider R2-sentinel-type, review 68febdeb10f15fde). The declared type
+// is a compile-time detail only — a *CallerError satisfies error, so the
+// resolver's signatures and the transport's sanitization boundary are unchanged,
+// and errors.Is keeps matching a sentinel wrapped with %w.
+//
+// They are returned unwrapped so callers can match with errors.Is and render
+// Message verbatim.
 var (
 	// ErrMissingCallerID rejects a request that carries no identity at all.
-	ErrMissingCallerID error = &CallerError{
+	ErrMissingCallerID = &CallerError{
 		code:    CodeMissingCallerID,
 		message: "no se proporcionó X-Caller-Id",
 	}
@@ -49,7 +57,7 @@ var (
 	// ErrAccountDisabled rejects a known internal account that is switched
 	// off. The caller is told to ask an administrator — self-reactivation is
 	// not a thing.
-	ErrAccountDisabled error = &CallerError{
+	ErrAccountDisabled = &CallerError{
 		code:    CodeAccountDisabled,
 		message: "tu cuenta está deshabilitada. Contacta al administrador.",
 	}
@@ -57,7 +65,7 @@ var (
 	// ErrUnknownCaller rejects an identity with no row. For clients this is the
 	// entry point of the registration loop (RF3); for an unknown internal
 	// phone there is no self-registration at all (PRD §3.8).
-	ErrUnknownCaller error = &CallerError{
+	ErrUnknownCaller = &CallerError{
 		code:    CodeUnknownCaller,
 		message: "no te reconozco. Por favor regístrate primero.",
 	}

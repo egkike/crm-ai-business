@@ -112,7 +112,36 @@ func assertTransitionApplied(t *testing.T, fixture *ticketsFixture, ticketID, st
 	if response.Error != nil {
 		return errors.New(response.Error.Message)
 	}
+	if got := ticketCallResult(t, response).State; got != state {
+		t.Fatalf("state = %q, se esperaba el estado solicitado %q", got, state)
+	}
 	return nil
+}
+
+// TestCreateTicketSchemaDerivesTheWireLimit pins rider R3-3
+// (review-fed0cbe89c459363): the announced ticket_type maxLength comes from the
+// constant the use case enforces, never a hardcoded copy that can drift away
+// from the rejection the engine really applies.
+func TestCreateTicketSchemaDerivesTheWireLimit(t *testing.T) {
+	fixture := newTicketsFixture(t)
+
+	definition := announcedToolDefinitions(t, fixture.handler, staffCaller)[createTicketTool]
+	var schema struct {
+		Properties map[string]struct {
+			MaxLength int `json:"maxLength"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(definition.InputSchema, &schema); err != nil {
+		t.Fatalf("schema ilegible: %v (%s)", err, definition.InputSchema)
+	}
+	announced, ok := schema.Properties["ticket_type"]
+	if !ok {
+		t.Fatalf("properties = %+v, falta ticket_type", schema.Properties)
+	}
+	if announced.MaxLength != usecase.MaxTicketTypeNameLen {
+		t.Fatalf("maxLength = %d, el límite anunciado debe derivarse del borde que el use case fuerza (%d)",
+			announced.MaxLength, usecase.MaxTicketTypeNameLen)
+	}
 }
 
 // TestTransitionStateIsNotADecoderEnum pins rider R1-transition-state-decode: the

@@ -41,6 +41,11 @@ const (
 	// ventasAreaID is the internal UUID of the seeded 'Ventas' area, mirrored from
 	// internal/db like every other seeded identifier this package's fixtures use.
 	ventasAreaID = "00000000-0000-4000-8000-000000000101"
+
+	// ventaTicketTypeID is the internal UUID of the seeded 'venta' ticket type,
+	// mirrored from internal/db (db.TicketTypeVentaID) for the same reason: the
+	// transport tests must not import the persistence adapter.
+	ventaTicketTypeID = "00000000-0000-4000-8000-000000000002"
 )
 
 // fakeTicketStore is the TicketStore double behind the REAL ticket use cases: the
@@ -67,6 +72,23 @@ func newFakeTicketStore() *fakeTicketStore {
 		workflows: newFakeWorkflows(domain.ConsultaTemplate(), ventaWorkflow()),
 		rotation:  &fakeRotation{members: []string{staffAccountID}},
 	}
+}
+
+// ticketTypeIDs is the double's table of type NAME → internal id. The repository
+// adapter resolves the name against the ticket_types rows, so the double answers
+// the same question from the seeded types it mirrors (rider R3-2 of review
+// fed0cbe89c459363). A type a test invents has no id here: the double reports no
+// id rather than fabricating the consulta one, which is exactly the misleading
+// value the rider removed.
+var ticketTypeIDs = map[string]string{
+	dto.ConsultaTicketTypeName: dto.ConsultaTicketTypeID,
+	"venta":                    ventaTicketTypeID,
+}
+
+// ticketTypeID resolves a type name the way the persistence adapter does, with
+// the honest failure of a table lookup the double cannot answer: the empty id.
+func ticketTypeID(typeName string) string {
+	return ticketTypeIDs[typeName]
 }
 
 // isClosed answers "is this ticket's conversation over?" from the configured
@@ -107,7 +129,7 @@ func (f *fakeTicketStore) CreateTicket(_ context.Context, ticket dto.NewTicket) 
 	stamp := f.stamp()
 	f.tickets[ticket.ID] = dto.TicketRecord{
 		ID:           ticket.ID,
-		TicketTypeID: dto.ConsultaTicketTypeID,
+		TicketTypeID: ticketTypeID(ticket.TicketType),
 		TicketType:   ticket.TicketType,
 		ClientID:     ticket.ClientID,
 		State:        ticket.State,
@@ -743,6 +765,27 @@ func TestClientCannotNameTheTicketOwner(t *testing.T) {
 		`{"motive":"reclamo recibido por teléfono","client_id":"44444444-4444-4444-8444-444444444444"}`))
 	if created.ClientID != "44444444-4444-4444-8444-444444444444" {
 		t.Fatalf("client_id = %q, se esperaba el cliente indicado por el staff", created.ClientID)
+	}
+}
+
+// TestCreateTicketReportsTheTypeIDOfItsType pins rider R3-2 (review
+// fed0cbe89c459363) over the wire: the ticket_type_id the agent reads is the id of
+// the type the ticket belongs to, resolved by name like the adapter does — not the
+// consulta id stamped on every record by the double.
+func TestCreateTicketReportsTheTypeIDOfItsType(t *testing.T) {
+	fixture := newTicketsFixture(t)
+
+	venta := ticketCallResult(t, callTool(t, fixture.handler, emailCaller, createTicketTool,
+		`{"motive":"quiero un presupuesto","ticket_type":"venta"}`))
+	if venta.TicketTypeID != ventaTicketTypeID {
+		t.Fatalf("ticket_type_id = %q, se esperaba el id del tipo 'venta' (%q)",
+			venta.TicketTypeID, ventaTicketTypeID)
+	}
+
+	consulta := ticketCallResult(t, callTool(t, fixture.handler, emailCaller, createTicketTool, `{"motive":"consulta"}`))
+	if consulta.TicketTypeID != dto.ConsultaTicketTypeID {
+		t.Fatalf("ticket_type_id = %q, se esperaba el id del tipo 'consulta' (%q)",
+			consulta.TicketTypeID, dto.ConsultaTicketTypeID)
 	}
 }
 

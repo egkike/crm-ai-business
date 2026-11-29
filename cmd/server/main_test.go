@@ -17,7 +17,9 @@ func stubMCP() http.Handler {
 	})
 }
 
-// TestHealthz pins the liveness probe: it answers 200 with its JSON body.
+// TestHealthz pins the liveness probe: it answers 200 with its JSON body and
+// the JSON media type the agent-facing surface always declares (advisory
+// R3-mcp-body-assert: the body alone would pass with a text/plain header).
 func TestHealthz(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -26,6 +28,9 @@ func TestHealthz(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("healthz = %d, se espera 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("healthz Content-Type = %q, se espera application/json", got)
 	}
 	if got := rec.Body.String(); got != `{"status":"ok"}` {
 		t.Fatalf("healthz body = %q, se espera el JSON canónico", got)
