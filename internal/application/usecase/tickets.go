@@ -414,8 +414,12 @@ func (uc *ListMyTickets) Execute(ctx context.Context, caller auth.Caller, query 
 	query = normalizeTicketQuery(query)
 	if !caller.Role.IsInternal() {
 		// The caller's own identity wins over the body field (see Execute's
-		// sibling in CreateTicket).
+		// sibling in CreateTicket). Their own page travels UNRESTRICTED: the
+		// client filter already binds it to their identity, and the RF8
+		// assignment clause must never hide the tickets THEY own that staff
+		// took (baseline F1: the client sees all their tickets).
 		query.ClientID = ticketActor(caller)
+		query.Visibility = dto.TicketVisibility{Unrestricted: true}
 	} else {
 		// An internal caller listing "my tickets" without a client filter is
 		// the same internal queue as list_tickets, so the same RF8 rule applies

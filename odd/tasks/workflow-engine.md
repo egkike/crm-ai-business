@@ -270,3 +270,21 @@ Routes refined with the explorer code map (2026-11-27, evidence path:line):
   Slice 656 authored lines (single commit; ~1.6x the ~400 slice target —
   the bulk is 3 new test files; production delta is 4 files). Candidate for
   native review per rule 9: use lineage chaining against 948a503.
+
+- **L16** (2026-11-29, evidence): T5 RDD closed. Native review
+  **review-66ae34a0119d47f4** (owner chose the optional full review; medium,
+  2 lenses risk+reliability, materialize pi-host relay) caught a REAL
+  CRITICAL regression the RED tests missed: the CLIENT branch of
+  ListMyTickets left TicketVisibility at its zero value, so the new bound
+  clause hid from a client every one of THEIR tickets a staff member had
+  taken (findings R1-clientown-assigned-hidden, R3-client-list-narrowed,
+  deterministic evidence). Correction applied within the frozen 8-line plan
+  (commit fdc605d: the client page travels unrestricted — the client filter
+  already binds it to the caller's identity), targeted validator CONFIRMED
+  the fix, acknowledge-approved burned the receipt → **approved**. 2
+  advisory findings (informational, non-blocking): R1-sql-bound-clause-ok
+  (positive) and R3-visibilityf-staff-test-authority (the usecase fake
+  duplicates the repo SQL semantics in page(); mitigated by real-SQL repo
+  coverage). Lesson for T6+ tests: a usecase fixture that mirrors store SQL
+  is not a substitute for one end-to-end redundant case at the repo layer
+  when a new clause is born.
