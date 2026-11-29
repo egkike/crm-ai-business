@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 	"unicode"
@@ -430,8 +431,18 @@ func (uc *CreateTicket) Execute(ctx context.Context, caller auth.Caller, cmd dto
 	// can lose: the caller receives the internal error, and what was created stays
 	// created. Losing a notification is recoverable (RF11 accumulates and Hermes
 	// re-reads); un-creating a ticket the client already saw is not.
+	// Alert-writer failures do NOT fail the use case (rider R3-001,
+	// review-d3ae28018c6f28db): the ticket row is already committed, so returning an
+	// error would tell the caller an operation failed whose durable effect happened —
+	// a retrying client would create a duplicate ticket. The baseline order survives:
+	// the ticket lands first, a notification may be lost (RF11 makes loss
+	// recoverable), and the call reports what actually happened: the ticket.
+	// The loss must be DIAGNOSABLE (review-ff3ee7303e140436 R3-...-001): a bare
+	// discard would hide a production outage of the queue behind API success while
+	// RF11's backlog grows unnoticed. Debug-grade here is right: the loud path is
+	// the queue's own backlog, not the client call.
 	if err := uc.notifyNewTicket(ctx, config, id); err != nil {
-		return dto.CreateTicketResult{}, err
+		log.Printf("crm-ai-business: alerta de creación no encolada para el ticket %s: %v", id, err)
 	}
 
 	created, found, err := uc.tickets.GetTicket(ctx, id)
@@ -897,8 +908,14 @@ func (uc *TransitionTicket) Execute(ctx context.Context, caller auth.Caller, cmd
 	// (so the round-robin assignee is the target). Same ordering rule and same reason
 	// as the creation: the state change is committed first, and the notification is
 	// the only thing a failure can lose.
+	// Same non-fatal rule as the creation (rider R3-001): the transition is already
+	// durable when this hook runs, and a caller retry on a phantom failure would
+	// replay a state change the audit already recorded. The loss of one notification
+	// is the accepted seam contract (rf11 re-reads make it recoverable).
+	// Same diagnosable loss (R3-...-002): the transition audited its event, so a
+	// log line is what turns "why did Hermes never get this?" into one grep.
 	if err := uc.notifyStateAlerts(ctx, config, string(ticket.State), destination, updated); err != nil {
-		return dto.TransitionTicketResult{}, err
+		log.Printf("crm-ai-business: alerta de estado no encolada para el ticket %s: %v", ticket.ID, err)
 	}
 
 	events, err := uc.tickets.ListTicketEvents(ctx, ticket.ID)

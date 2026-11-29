@@ -105,9 +105,9 @@ func TestRunAlertSweeperTicksAndStops(t *testing.T) {
 	sweeper := newFakeSweeper()
 	ctx, cancel := context.WithCancel(context.Background())
 
-	loop := scheduler.RunAlertSweeper(ctx, time.Millisecond, sweeper)
-	if loop == nil {
-		t.Fatal("RunAlertSweeper() = nil, se esperaba el lazo en marcha")
+	loop, err := scheduler.RunAlertSweeper(ctx, time.Millisecond, sweeper)
+	if err != nil {
+		t.Fatalf("RunAlertSweeper() error inesperado: %v", err)
 	}
 
 	waitForTicks(t, sweeper, 2)
@@ -142,7 +142,10 @@ func TestTickRecordsTheErrorAndKeepsTicking(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	loop := scheduler.RunAlertSweeper(ctx, time.Millisecond, sweeper)
+	loop, err := scheduler.RunAlertSweeper(ctx, time.Millisecond, sweeper)
+	if err != nil {
+		t.Fatalf("RunAlertSweeper() error inesperado: %v", err)
+	}
 	waitForTicks(t, sweeper, 3)
 
 	if loop.LastError() == nil {
@@ -174,7 +177,10 @@ func TestTickSurvivesAPanic(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	loop := scheduler.RunAlertSweeper(ctx, time.Millisecond, sweeper)
+	loop, err := scheduler.RunAlertSweeper(ctx, time.Millisecond, sweeper)
+	if err != nil {
+		t.Fatalf("RunAlertSweeper() error inesperado: %v", err)
+	}
 
 	// The first pass panics; the second one is held at the hurdle, so the state of
 	// the loop between them is observable instead of raced. Without the recovery the

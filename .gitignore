@@ -35,3 +35,4 @@ web/.astro/
 
 # Local Pi agent state (persona/config, machine-local)
 .pi/
+server

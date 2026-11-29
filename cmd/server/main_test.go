@@ -152,10 +152,10 @@ func TestResolveTickInterval(t *testing.T) {
 	})
 
 	for raw, want := range map[string]time.Duration{
-		"90s":   90 * time.Second,
-		"2m":    2 * time.Minute,
-		"1h":    time.Hour,
-		"500ms": 500 * time.Millisecond,
+		"90s": 90 * time.Second,
+		"2m":  2 * time.Minute,
+		"1h":  time.Hour,
+		"1s":  time.Second,
 	} {
 		t.Run("válido "+raw, func(t *testing.T) {
 			got, err := resolveTickInterval(raw)
@@ -166,8 +166,9 @@ func TestResolveTickInterval(t *testing.T) {
 	}
 
 	// "60" is the shape a deployment gets wrong (ParseDuration requires a unit), and
-	// "0s"/a negative interval would spin the loop: both refuse to start.
-	for _, raw := range []string{"no-es-una-duracion", "60", "0s", "-30s", " 60s"} {
+	// "0s"/negative/sub-second intervals spin or hammer the sweep: all refuse to
+	// start (the sub-second floor is rider R3-002 of review-d3ae28018c6f28db).
+	for _, raw := range []string{"no-es-una-duracion", "60", "0s", "-30s", " 60s", "500ms", "1ms"} {
 		t.Run("inválido "+raw+" falla cerrado", func(t *testing.T) {
 			if _, err := resolveTickInterval(raw); err == nil {
 				t.Fatalf("resolveTickInterval(%q) = nil error; se espera fail-closed", raw)

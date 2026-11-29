@@ -200,21 +200,26 @@ func TestCreateTicketEnqueuesTheNewTicketAlert(t *testing.T) {
 		}
 	})
 
-	t.Run("un fallo de la cola no pierde el ticket", func(t *testing.T) {
+	t.Run("un fallo de la cola no pierde el ticket ni miente", func(t *testing.T) {
 		store := engineStore(alertWorkflow())
 		alerts := newFakeAlerts()
 		alerts.insertErr = errors.New("cola no disponible")
 
-		// The ticket is written BEFORE the notification is enqueued (the two writes
-		// cannot share the ticket's transaction: internal/repository/tickets.go owns
-		// it and is not part of this unit's surfaces). What the failure must never do is
-		// roll back a ticket that was created for the sake of a notification.
-		if _, err := createTicketWithAlerts(t, store, alerts).Execute(context.Background(),
-			ticketCaller(clientA, auth.RoleClient), dto.CreateTicketCommand{Motive: "consulta", TicketType: "avisos"}); err == nil {
-			t.Fatal("Execute() = nil error, un fallo de la cola debe llegar al llamador")
+		// Rider R3-001 (review-d3ae28018c6f28db): the ticket is committed BEFORE the
+		// alert seams run, so returning an error would tell the caller an operation
+		// failed whose durable effect happened — a retrying client would create a
+		// duplicate ticket. The call answers what actually happened (the ticket) and
+		// only the notification may be lost (RF11 makes loss recoverable).
+		created, err := createTicketWithAlerts(t, store, alerts).Execute(context.Background(),
+			ticketCaller(clientA, auth.RoleClient), dto.CreateTicketCommand{Motive: "consulta", TicketType: "avisos"})
+		if err != nil {
+			t.Fatalf("Execute() = %v, un fallo de la cola no debe hacer fallar la creación", err)
 		}
 		if len(store.created) != 1 {
-			t.Fatalf("tickets creados = %+v, el ticket ya estaba escrito", store.created)
+			t.Fatalf("tickets creados = %+v, el ticket estaba escrito", store.created)
+		}
+		if created.Ticket.ID == "" {
+			t.Fatalf("resultado = %+v, se esperaba el ticket creado", created)
 		}
 	})
 
@@ -294,6 +299,25 @@ func TestTransitionTicketEnqueuesTheStateAlerts(t *testing.T) {
 		}
 		if len(alerts.inserted) != 0 {
 			t.Fatalf("alertas encoladas = %+v, sin target no hay a quién avisar", alerts.inserted)
+		}
+	})
+
+	t.Run("un fallo de la cola no miente sobre la transición (R3-001)", func(t *testing.T) {
+		store := engineStore(alertWorkflow())
+		alerts := newFakeAlerts()
+		alerts.insertErr = errors.New("cola no disponible")
+		store.seed(dto.TicketRecord{ID: "ticket-a", ClientID: clientA, TicketType: "avisos", State: "nuevo", AreaID: ventasArea})
+
+		// Same non-fatal rule as the creation: the transition is durable when the
+		// hooks run, and a phantom failure would invite the caller to retry an
+		// already-recorded state change.
+		updated, err := transitionWithAlerts(t, store, alerts).Execute(context.Background(),
+			ticketCaller(staffID, auth.RoleStaff), dto.TransitionCommand{TicketID: "ticket-a", State: "en-proceso"})
+		if err != nil {
+			t.Fatalf("Execute() = %v, un fallo de la cola no debe hacer fallar la transición", err)
+		}
+		if updated.Ticket.State != "en-proceso" {
+			t.Fatalf("state = %q, la transición estaba aplicada", updated.Ticket.State)
 		}
 	})
 
