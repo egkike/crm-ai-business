@@ -128,23 +128,26 @@ func (f *fakeTicketStore) GetTicket(_ context.Context, id string) (dto.TicketRec
 	return record, ok, nil
 }
 
-func (f *fakeTicketStore) ListTicketsByClient(_ context.Context, clientID string, includeClosed bool, limit, offset int) ([]dto.TicketRecord, error) {
+func (f *fakeTicketStore) ListTicketsByClient(_ context.Context, clientID string, includeClosed bool, visibility dto.TicketVisibility, limit, offset int) ([]dto.TicketRecord, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.page(clientID, includeClosed, limit, offset), nil
+	return f.page(clientID, includeClosed, visibility, limit, offset), nil
 }
 
 func (f *fakeTicketStore) ListTickets(_ context.Context, query dto.TicketQuery) ([]dto.TicketRecord, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.page(query.ClientID, query.IncludeClosed, query.Limit, query.Offset), nil
+	return f.page(query.ClientID, query.IncludeClosed, query.Visibility, query.Limit, query.Offset), nil
 }
 
 // page filters and sorts the stored tickets, assuming the caller holds the lock.
-func (f *fakeTicketStore) page(clientID string, includeClosed bool, limit, offset int) []dto.TicketRecord {
+func (f *fakeTicketStore) page(clientID string, includeClosed bool, visibility dto.TicketVisibility, limit, offset int) []dto.TicketRecord {
 	matches := make([]dto.TicketRecord, 0, len(f.tickets))
 	for _, ticket := range f.tickets {
 		if clientID != "" && ticket.ClientID != clientID {
+			continue
+		}
+		if !visibility.Unrestricted && ticket.AssignedTo != visibility.ViewerID && ticket.AssignedTo != "" {
 			continue
 		}
 		if !includeClosed && f.isClosed(ticket) {
@@ -409,6 +412,9 @@ func ticketListCallResult(t *testing.T, response rpcResponse) []ticketWire {
 	var result callToolResult
 	if err := json.Unmarshal(response.Result, &result); err != nil {
 		t.Fatalf("tools/call result ilegible: %v (%s)", err, response.Result)
+	}
+	if result.IsError {
+		t.Fatalf("la herramienta devolvió isError: %s", result.StructuredContent)
 	}
 
 	var page struct {

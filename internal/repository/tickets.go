@@ -70,6 +70,7 @@ SELECT ?, tt.id, ?, ?, ?, ? FROM ticket_types tt WHERE tt.name = ?`
 	selectTickets = `
 SELECT ` + ticketColumns + ticketSource + `
 WHERE (? = 1 OR ` + ticketIsOpen + `)
+  AND (? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?)
 ORDER BY t.updated_at DESC, t.id
 LIMIT ? OFFSET ?`
 
@@ -83,6 +84,7 @@ LIMIT ? OFFSET ?`
 SELECT ` + ticketColumns + ticketSource + `
 WHERE t.client_id = ?
   AND (? = 1 OR ` + ticketIsOpen + `)
+  AND (? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?)
 ORDER BY t.updated_at DESC, t.id
 LIMIT ? OFFSET ?`
 
@@ -261,48 +263,70 @@ func (r *TicketsRepo) GetTicket(ctx context.Context, id string) (dto.TicketRecor
 	return record, true, nil
 }
 
+// ListTickets returns the tickets of the query's filter. For the internal
+// queues the query carries the caller's RF8 visibility (dto.TicketVisibility),
+// which the WHERE applies as a second bound clause: an unrestricted caller
+// (owner/admin) reads the whole business, a bound staff reads the unassigned
+// pool plus their own assignments.
+func (r *TicketsRepo) ListTickets(ctx context.Context, query dto.TicketQuery) ([]dto.TicketRecord, error) {
+	return r.queryTickets(ctx, query)
+}
+
 // ListTicketsByClient returns the tickets of one client, most recently active
-// first.
-func (r *TicketsRepo) ListTicketsByClient(ctx context.Context, clientID string, includeClosed bool, limit, offset int) ([]dto.TicketRecord, error) {
+// first. visibility mirrors the RF8 narrowing of ListTickets so an internal
+// caller filtering by client stays identity-bound (RF8: "la misma regla aplica
+// a las tools MCP de listado"); a client's own list travels unrestricted — the
+// use case already bound that page to the caller's own client identity.
+func (r *TicketsRepo) ListTicketsByClient(ctx context.Context, clientID string, includeClosed bool, visibility dto.TicketVisibility, limit, offset int) ([]dto.TicketRecord, error) {
 	if clientID == "" {
 		return nil, errors.New("repositorio de tickets: se requiere el id del cliente")
 	}
-	return r.queryTickets(ctx, clientID, includeClosed, limit, offset)
+	return r.queryTickets(ctx, dto.TicketQuery{
+		ClientID:      clientID,
+		IncludeClosed: includeClosed,
+		Visibility:    visibility,
+		Limit:         limit,
+		Offset:        offset,
+	})
 }
 
-// ListTickets returns the tickets of every client (the internal views).
-func (r *TicketsRepo) ListTickets(ctx context.Context, query dto.TicketQuery) ([]dto.TicketRecord, error) {
-	return r.queryTickets(ctx, query.ClientID, query.IncludeClosed, query.Limit, query.Offset)
-}
-
-// queryTickets runs the shared list statement.
-func (r *TicketsRepo) queryTickets(ctx context.Context, clientID string, includeClosed bool, limit, offset int) ([]dto.TicketRecord, error) {
-	if limit <= 0 {
+// queryTickets runs the shared list statements, split by the same index seek
+// they always were. The visibility clause is BOUND, not built: the unrestricted
+// flag and the viewer id are placeholders, so no caller input shapes SQL text.
+func (r *TicketsRepo) queryTickets(ctx context.Context, query dto.TicketQuery) ([]dto.TicketRecord, error) {
+	if query.Limit <= 0 {
 		return nil, errors.New("repositorio de tickets: la lista requiere un límite positivo")
 	}
-	if offset < 0 {
+	if query.Offset < 0 {
 		return nil, errors.New("repositorio de tickets: la lista requiere un desplazamiento no negativo")
 	}
 
 	includeClosedFlag := 0
-	if includeClosed {
+	if query.IncludeClosed {
 		includeClosedFlag = 1
+	}
+
+	unrestrictedFlag := 0
+	if query.Visibility.Unrestricted {
+		unrestrictedFlag = 1
 	}
 
 	var (
 		rows *sql.Rows
 		err  error
 	)
-	if clientID == "" {
+	if query.ClientID == "" {
 		rows, err = r.db.QueryContext(ctx, selectTickets,
 			includeClosedFlag,
-			limit, offset,
+			unrestrictedFlag, query.Visibility.ViewerID,
+			query.Limit, query.Offset,
 		)
 	} else {
 		rows, err = r.db.QueryContext(ctx, selectTicketsByClient,
-			clientID,
+			query.ClientID,
 			includeClosedFlag,
-			limit, offset,
+			unrestrictedFlag, query.Visibility.ViewerID,
+			query.Limit, query.Offset,
 		)
 	}
 	if err != nil {
@@ -310,7 +334,7 @@ func (r *TicketsRepo) queryTickets(ctx context.Context, clientID string, include
 	}
 	defer func() { _ = rows.Close() }()
 
-	tickets := make([]dto.TicketRecord, 0, limit)
+	tickets := make([]dto.TicketRecord, 0, query.Limit)
 	for rows.Next() {
 		record, err := scanTicket(rows)
 		if err != nil {

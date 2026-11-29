@@ -261,6 +261,35 @@ type TicketNoteAppend struct {
 	Event NewTicketEvent
 }
 
+// TicketVisibility is the RF8 narrowing filter of an internal ticket list:
+// what the caller may see is computed by the application layer from the RESOLVED
+// caller (never by the transport) and travels inside the query so the
+// persistence layer stays address-space-free.
+//
+// Two views exist:
+//
+//   - Unrestricted (owner/admin): the whole business ("admin/owner ven todo").
+//   - Bound (staff): "sus asignados + los no asignados de sus áreas" (RF8).
+//
+// The bound view's unassigned clause is deliberately arealess-inclusive: the
+// seeded 'consulta' template declares no default area (PRD v1.12 §3.7), so a
+// strict "their areas only" reading would strand arealess new tickets where no
+// staff could ever see or take them (RF9). The arealess unassigned pool is the
+// shared pool every internal caller operates from.
+//
+// The zero value binds the list to the unassigned pool with no identity: the
+// store's fail-closed contract (an identity less view never opens the
+// business) makes an accidentally-unsupplied view see LESS, not more.
+type TicketVisibility struct {
+	// ViewerID is the internal UUID of the accounts row the list is bound to
+	// (the staff caller). Empty in the unrestricted view.
+	ViewerID string
+
+	// Unrestricted removes all narrowing: the caller manages the workflow
+	// (owner or admin, auth.Role.CanManageWorkflows).
+	Unrestricted bool
+}
+
 // TicketQuery is the filter of a ticket list.
 //
 // IncludeClosed defaults to false: the list views are the ACTIVE views, so a
@@ -275,6 +304,13 @@ type TicketQuery struct {
 	// filter" — which the application layer only ever allows for an internal
 	// caller.
 	ClientID string
+
+	// Visibility is the RF8 narrowing the application layer computed for the
+	// caller (see TicketVisibility). It is NEVER transported: the wire shape of
+	// the ticket tools carries no visibility argument (mcp decoders accept only
+	// their declared keys), so this field can only be filled by the use cases
+	// themselves.
+	Visibility TicketVisibility
 
 	// IncludeClosed includes the tickets whose conversation is closed.
 	IncludeClosed bool

@@ -152,12 +152,12 @@ func (f *fakeTickets) GetTicket(_ context.Context, id string) (dto.TicketRecord,
 	return record, ok, nil
 }
 
-func (f *fakeTickets) ListTicketsByClient(_ context.Context, clientID string, includeClosed bool, limit, offset int) ([]dto.TicketRecord, error) {
+func (f *fakeTickets) ListTicketsByClient(_ context.Context, clientID string, includeClosed bool, visibility dto.TicketVisibility, limit, offset int) ([]dto.TicketRecord, error) {
 	f.clientQueries = append(f.clientQueries, clientQuery{clientID: clientID, includeClosed: includeClosed, limit: limit, offset: offset})
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
-	return f.page(true, clientID, includeClosed, limit, offset), nil
+	return f.page(true, clientID, includeClosed, visibility, limit, offset), nil
 }
 
 func (f *fakeTickets) ListTickets(_ context.Context, query dto.TicketQuery) ([]dto.TicketRecord, error) {
@@ -165,14 +165,17 @@ func (f *fakeTickets) ListTickets(_ context.Context, query dto.TicketQuery) ([]d
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
-	return f.page(false, query.ClientID, query.IncludeClosed, query.Limit, query.Offset), nil
+	return f.page(false, query.ClientID, query.IncludeClosed, query.Visibility, query.Limit, query.Offset), nil
 }
 
 // page filters the stored tickets; byClient tells whether the client filter was
 // the explicit ListTicketsByClient call.
-func (f *fakeTickets) page(byClient bool, clientID string, includeClosed bool, limit, offset int) []dto.TicketRecord {
+func (f *fakeTickets) page(byClient bool, clientID string, includeClosed bool, visibility dto.TicketVisibility, limit, offset int) []dto.TicketRecord {
 	matches := make([]dto.TicketRecord, 0, len(f.tickets))
 	for _, ticket := range f.tickets {
+		if !visibility.Unrestricted && ticket.AssignedTo != visibility.ViewerID && ticket.AssignedTo != "" {
+			continue
+		}
 		if byClient && ticket.ClientID != clientID {
 			continue
 		}
