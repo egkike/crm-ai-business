@@ -6,6 +6,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/egkike/crm-ai-business/internal/scheduler"
 )
 
 // stubMCP lets the wiring tests observe what the composition mounts at
@@ -133,5 +136,42 @@ func TestLoopbackInvariant(t *testing.T) {
 	srv := newServer(4545, stubMCP())
 	if !strings.HasPrefix(srv.Addr, "127.0.0.1:") {
 		t.Fatalf("server addr = %q; se espera loopback invariante", srv.Addr)
+	}
+}
+
+// TestResolveTickInterval pins the fail-closed wiring rule of the scheduler knob
+// (RF11: "scheduler in-process (tick configurable)"): empty means the default, a Go
+// duration passes through, and anything the clock cannot read — including a bare
+// number, which is the mistake a deployment makes — refuses to start.
+func TestResolveTickInterval(t *testing.T) {
+	t.Run("empty usa el default", func(t *testing.T) {
+		got, err := resolveTickInterval("")
+		if err != nil || got != scheduler.DefaultTick {
+			t.Fatalf("resolveTickInterval(\"\") = %s, %v; se espera %s, nil", got, err, scheduler.DefaultTick)
+		}
+	})
+
+	for raw, want := range map[string]time.Duration{
+		"90s":   90 * time.Second,
+		"2m":    2 * time.Minute,
+		"1h":    time.Hour,
+		"500ms": 500 * time.Millisecond,
+	} {
+		t.Run("válido "+raw, func(t *testing.T) {
+			got, err := resolveTickInterval(raw)
+			if err != nil || got != want {
+				t.Fatalf("resolveTickInterval(%q) = %s, %v; se espera %s, nil", raw, got, err, want)
+			}
+		})
+	}
+
+	// "60" is the shape a deployment gets wrong (ParseDuration requires a unit), and
+	// "0s"/a negative interval would spin the loop: both refuse to start.
+	for _, raw := range []string{"no-es-una-duracion", "60", "0s", "-30s", " 60s"} {
+		t.Run("inválido "+raw+" falla cerrado", func(t *testing.T) {
+			if _, err := resolveTickInterval(raw); err == nil {
+				t.Fatalf("resolveTickInterval(%q) = nil error; se espera fail-closed", raw)
+			}
+		})
 	}
 }

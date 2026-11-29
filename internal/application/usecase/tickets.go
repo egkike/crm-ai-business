@@ -126,6 +126,59 @@ type ClientDirectory interface {
 	ClientExistsByID(ctx context.Context, id string) (bool, error)
 }
 
+// AlertWriter is the notification seam of the engine: the single write that turns a
+// configured on-enter/on-exit rule or a newly opened ticket into a PENDING alert
+// (RF11: "reglas on-enter/on-exit ... tickets nuevos por área").
+//
+// It is a one-method port instead of the whole domain.AlertStore because that is
+// all the engine may do with the queue: it enqueues, and it never reads, delivers
+// or marks anything. A use case reached from another adapter (the panel of F4)
+// therefore cannot page the queue through the ticket engine.
+//
+// The engine writes alerts DEFENSIVELY where the schema would refuse them: an alert
+// needs a target (the DDL's CHECK) and RF6 names the area, so a fact that has
+// nobody to notify is skipped instead of failing the operation that caused it.
+type AlertWriter interface {
+	// InsertAlert enqueues one alert exactly as it is given (domain.AlertStore's
+	// write, narrowed to the engine's need).
+	InsertAlert(ctx context.Context, alert domain.Alert) error
+}
+
+// TicketAlertOption is the wiring option of the two ticket use cases that produce
+// event-driven alerts (CreateTicket, TransitionTicket).
+//
+// It is an OPTION and not a constructor parameter because the alert writer is a
+// NOTIFICATION seam, not a port the engine's decisions depend on: a use case built
+// without it executes the same workflow, applies the same guards and audits the
+// same way — it simply enqueues nothing. The tests that pin those decisions are
+// built over doubles that have no queue, and cmd/server (the production
+// composition root) is the one that wires it.
+type TicketAlertOption func(*ticketAlerts)
+
+// ticketAlerts holds what the ticket use cases need to notify. It is one struct
+// instead of one field per use case so both use cases read the same option.
+type ticketAlerts struct {
+	writer AlertWriter
+}
+
+// WithAlertWriter returns the option that attaches the RF11 notification seam to a
+// ticket use case. It is the only way to give one a queue, and it lives beside the
+// ports because it wires one.
+func WithAlertWriter(writer AlertWriter) TicketAlertOption {
+	return func(alerts *ticketAlerts) { alerts.writer = writer }
+}
+
+// applyTicketOptions folds the options into the seam the use case holds.
+func applyTicketOptions(options []TicketAlertOption) *ticketAlerts {
+	seam := &ticketAlerts{}
+	for _, option := range options {
+		if option != nil {
+			option(seam)
+		}
+	}
+	return seam
+}
+
 const (
 	// DefaultTicketListLimit is the page size when the caller sends none: a
 	// small page keeps the agent's context short, and the list carries each
@@ -251,14 +304,16 @@ type CreateTicket struct {
 	tickets   TicketStore
 	clients   ClientDirectory
 	workflows domain.WorkflowConfigStore
+	alerts    *ticketAlerts
 }
 
 // NewCreateTicket wires the use case. A nil port is a fail-closed configuration
 // error: without persistence the use case could only fail, without the client
 // directory the internal "on behalf of" path could not tell a real client from a
 // typo, and without the workflow store the creation could not know the initial
-// state of the type it is opening.
-func NewCreateTicket(tickets TicketStore, clients ClientDirectory, workflows domain.WorkflowConfigStore) (*CreateTicket, error) {
+// state of the type it is opening. The alert writer arrives as an option (see
+// WithAlertWriter): it changes what the creation NOTIFIES, never what it decides.
+func NewCreateTicket(tickets TicketStore, clients ClientDirectory, workflows domain.WorkflowConfigStore, options ...TicketAlertOption) (*CreateTicket, error) {
 	if tickets == nil {
 		return nil, errors.New("tickets: se requiere un TicketStore para crear tickets")
 	}
@@ -268,7 +323,7 @@ func NewCreateTicket(tickets TicketStore, clients ClientDirectory, workflows dom
 	if workflows == nil {
 		return nil, errors.New("tickets: se requiere un WorkflowConfigStore para crear tickets")
 	}
-	return &CreateTicket{tickets: tickets, clients: clients, workflows: workflows}, nil
+	return &CreateTicket{tickets: tickets, clients: clients, workflows: workflows, alerts: applyTicketOptions(options)}, nil
 }
 
 // Execute opens a ticket for the caller, or for cmd.ClientID when the caller is
@@ -360,6 +415,23 @@ func (uc *CreateTicket) Execute(ctx context.Context, caller auth.Caller, cmd dto
 	}
 	if err := uc.tickets.CreateTicket(ctx, row); err != nil {
 		return dto.CreateTicketResult{}, fmt.Errorf("tickets: crear el ticket: %w", err)
+	}
+
+	// RF11: "tickets nuevos por área". The notification is enqueued only after the
+	// ticket exists (an alert about a ticket that was never written would be a lie)
+	// and only when the type declares an area to notify (see notifyNewTicket).
+	//
+	// The order of the two writes is the decision, and it is not symmetric: the
+	// ticket's own write (row + opening event) is one transaction owned by its
+	// adapter, and this notification is a SECOND write through a different driven
+	// port. They therefore cannot roll back together — the port that would have to
+	// join the transaction is the ticket adapter, which the alert seam does not touch
+	// — so the ticket lands first and the notification is the only thing a failure
+	// can lose: the caller receives the internal error, and what was created stays
+	// created. Losing a notification is recoverable (RF11 accumulates and Hermes
+	// re-reads); un-creating a ticket the client already saw is not.
+	if err := uc.notifyNewTicket(ctx, config, id); err != nil {
+		return dto.CreateTicketResult{}, err
 	}
 
 	created, found, err := uc.tickets.GetTicket(ctx, id)
@@ -687,13 +759,15 @@ type TransitionTicket struct {
 	tickets   TicketStore
 	workflows domain.WorkflowConfigStore
 	rotation  AreaRotator
+	alerts    *ticketAlerts
 }
 
 // NewTransitionTicket wires the use case. Every port is fail-closed: without the
 // workflow store there is no engine (only a fixed vocabulary, which F2 retired),
 // and without the rotation the round-robin rule of a configured transition could
-// not resolve an assignee.
-func NewTransitionTicket(tickets TicketStore, workflows domain.WorkflowConfigStore, rotation AreaRotator) (*TransitionTicket, error) {
+// not resolve an assignee. The alert writer arrives as an option (see
+// WithAlertWriter).
+func NewTransitionTicket(tickets TicketStore, workflows domain.WorkflowConfigStore, rotation AreaRotator, options ...TicketAlertOption) (*TransitionTicket, error) {
 	if tickets == nil {
 		return nil, errors.New("tickets: se requiere un TicketStore para transicionar tickets")
 	}
@@ -703,7 +777,7 @@ func NewTransitionTicket(tickets TicketStore, workflows domain.WorkflowConfigSto
 	if rotation == nil {
 		return nil, errors.New("tickets: se requiere un AreaRotator para transicionar tickets")
 	}
-	return &TransitionTicket{tickets: tickets, workflows: workflows, rotation: rotation}, nil
+	return &TransitionTicket{tickets: tickets, workflows: workflows, rotation: rotation, alerts: applyTicketOptions(options)}, nil
 }
 
 // Execute moves the ticket through the transition the workflow declares.
@@ -816,6 +890,15 @@ func (uc *TransitionTicket) Execute(ctx context.Context, caller auth.Caller, cmd
 	}
 	if !found {
 		return dto.TransitionTicketResult{}, fmt.Errorf("tickets: el ticket %s no se encontró después de transicionarlo", ticket.ID)
+	}
+
+	// RF11: the on-exit/on-enter rules of the states this transition left and
+	// entered, enqueued against the ticket as it is stored AFTER the guarded write
+	// (so the round-robin assignee is the target). Same ordering rule and same reason
+	// as the creation: the state change is committed first, and the notification is
+	// the only thing a failure can lose.
+	if err := uc.notifyStateAlerts(ctx, config, string(ticket.State), destination, updated); err != nil {
+		return dto.TransitionTicketResult{}, err
 	}
 
 	events, err := uc.tickets.ListTicketEvents(ctx, ticket.ID)

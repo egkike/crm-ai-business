@@ -152,6 +152,12 @@ is ambiguous, stop and hand back with the evidence.
 Receipt-driven development is ON for this repository. This section is the enforcement
 summary — the native lifecycle owns the mechanics; these rules bind the agent.
 
+0. **Read the runbook first.** Before ANY native review lifecycle call, load the global
+   memory runbook (Engram `mem_search "rdd-runbook"` → observation
+   `rdd-runbook/native-review-operational-rules`): byte-exact bindings, run-first,
+   identifiers by reading. It is the consolidated discipline of every recorded RDD
+   failure; skipping it repeats them.
+
 1. **The assess is never skipped.** After authorized source-mutating implementation is
    complete and normalized — and before reporting it complete — run the native review
    assess over the candidate. Reporting a work unit complete without its assess is a

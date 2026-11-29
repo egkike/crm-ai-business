@@ -1,0 +1,189 @@
+// Package scheduler is the in-process tick loop of RF11: "scheduler in-process
+// (tick configurable) inserta alertas pendientes por: deadlines vencidos (overdue)
+// ... El backend jamás envía mensajes por sí mismo; si Hermes cae, las alertas se
+// acumulan y se entregan a su vuelta".
+//
+// The package owns exactly three things, and they are the three a timer needs:
+//
+//   - the CLOCK: how often a pass runs, and the fact that the instant of a pass is
+//     the same for everything it compares,
+//   - the LIFETIME: one goroutine, stopped by the context the composition root
+//     cancels on the same SIGINT/SIGTERM that shuts the HTTP server down,
+//   - the RESILIENCE: a panic inside one pass is recovered, recorded and followed by
+//     the next pass. A dead goroutine would silently stop delivering every alert
+//     this process will ever produce, which is the opposite of what RF11 promises.
+//
+// It owns no business rule. What a pass DOES (the scan, the dedupe, the target
+// precedence) is the application layer's (usecase.AlertSweeper), reached through the
+// Sweeper port: the loop can be tested with a double that returns counts and errors,
+// and the semantics can be tested without a timer.
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+)
+
+// DefaultTick is the interval a deployment gets when it configures none: one minute
+// ("tick configurable"). It is the pessimistic reading of RF6's overdue rule — a
+// deadline is expressed in HOURS, so a sixty-second delay costs nothing — and it is
+// short enough that an alert accumulated during a restart is delivered promptly.
+const DefaultTick = time.Minute
+
+// Sweeper is the one job a tick runs (satisfied by *usecase.AlertSweeper).
+//
+// It returns how many alerts the pass CREATED, which is what a log line needs (a
+// deduped candidate is not news), and an error that stops neither the loop nor the
+// process.
+type Sweeper interface {
+	// Sweep runs one full pass over everything the tick is responsible for.
+	Sweep(ctx context.Context) (created int, err error)
+}
+
+// AlertSweeper is the loop itself: the interval, the job and the record of what the
+// last pass answered.
+type AlertSweeper struct {
+	sweeper  Sweeper
+	interval time.Duration
+
+	mu      sync.Mutex
+	lastErr error
+	ticks   int
+	swept   int
+
+	// done is closed when Run returns, so the composition root (and a test) can wait
+	// for the goroutine instead of guessing.
+	done chan struct{}
+}
+
+// NewAlertSweeper validates and builds the loop. A nil job or a non-positive
+// interval is a wiring error: a loop that cannot run must fail where it is
+// constructed, not start a goroutine that quietly does nothing.
+func NewAlertSweeper(sweeper Sweeper, interval time.Duration) (*AlertSweeper, error) {
+	if sweeper == nil {
+		return nil, errors.New("scheduler: se requiere un Sweeper para el lazo de alertas")
+	}
+	if interval <= 0 {
+		return nil, fmt.Errorf("scheduler: el intervalo del lazo debe ser positivo (%s)", interval)
+	}
+	return &AlertSweeper{sweeper: sweeper, interval: interval, done: make(chan struct{})}, nil
+}
+
+// RunAlertSweeper builds the loop and starts it on its own goroutine — the shape the
+// composition root expects: one goroutine beside the listener, sharing its lifetime.
+//
+// An invalid configuration does not start anything and says so in the log: the
+// process keeps serving the MCP surface (which is where the alerts are READ from),
+// and the tick knob is validated fail-closed in cmd/server before this is reached,
+// so the branch is the defensive half of that rule rather than its enforcement.
+func RunAlertSweeper(ctx context.Context, interval time.Duration, sweeper Sweeper) *AlertSweeper {
+	loop, err := NewAlertSweeper(sweeper, interval)
+	if err != nil {
+		log.Printf("scheduler: no se inicia el lazo de alertas: %v", err)
+		return nil
+	}
+	go loop.Run(ctx)
+	return loop
+}
+
+// Run is the loop. It returns when ctx is done, and it is meant to be called once,
+// on its own goroutine.
+//
+// The FIRST pass runs immediately instead of waiting for the first interval: a
+// restart must catch the deadlines that expired while the process was down (and the
+// accumulation RF11 promises is exactly that backlog). Every later pass runs on the
+// ticker.
+func (s *AlertSweeper) Run(ctx context.Context) {
+	defer close(s.done)
+
+	ticker := time.NewTicker(s.interval)
+	defer ticker.Stop()
+
+	s.tick(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.tick(ctx)
+		}
+	}
+}
+
+// Wait blocks until Run has returned. A loop that was never started never returns,
+// which is the honest behaviour of a method that waits for a goroutine: the
+// composition root starts it before waiting, and a test does the same.
+func (s *AlertSweeper) Wait() { <-s.done }
+
+// LastError returns the error (or the recovered panic) of the last failing pass, nil
+// once a pass succeeds again.
+func (s *AlertSweeper) LastError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastErr
+}
+
+// Ticks returns how many passes have started.
+func (s *AlertSweeper) Ticks() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ticks
+}
+
+// Swept returns how many alerts the successful passes created in total.
+func (s *AlertSweeper) Swept() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.swept
+}
+
+// tick runs one pass with the two guards a periodic job needs.
+//
+// The panic recovery is the RF11 requirement, not politeness: the loop is the only
+// producer of overdue alerts, and a panic in the use case (a nil map, a bad type
+// assertion) would otherwise take the whole process down — including the MCP surface
+// Hermes is connected to. The recovered value is recorded as the last error and the
+// loop keeps its cadence.
+func (s *AlertSweeper) tick(ctx context.Context) {
+	s.mu.Lock()
+	s.ticks++
+	s.mu.Unlock()
+
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			s.record(fmt.Errorf("el barrido de alertas entró en pánico: %v", recovered))
+		}
+	}()
+
+	if err := ctx.Err(); err != nil {
+		// The shutdown is already in progress: running one more pass would use a
+		// cancelled context and report its cancellation as a failure.
+		return
+	}
+
+	created, err := s.sweeper.Sweep(ctx)
+	if err != nil {
+		s.record(err)
+		return
+	}
+
+	s.mu.Lock()
+	s.lastErr = nil
+	s.swept += created
+	s.mu.Unlock()
+}
+
+// record stores the failure of a pass and logs it. The log is the only observability
+// this process has (no metrics, no panel yet), and it is deliberately silent about
+// the data: an error text from the repository names tables, never ticket ids or
+// people (AGENTS.md: never log raw PII).
+func (s *AlertSweeper) record(err error) {
+	s.mu.Lock()
+	s.lastErr = err
+	s.mu.Unlock()
+	log.Printf("scheduler: %v", err)
+}

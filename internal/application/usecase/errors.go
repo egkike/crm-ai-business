@@ -71,6 +71,27 @@ const (
 	CodeInvalidWorkflowArea       = domain.CodeInvalidWorkflowArea
 )
 
+// The alert-queue classes (F2 T6, RF11: the tools `get_pending_alerts` and
+// `mark_alert_as_sent`).
+//
+// These two are BORN here instead of in internal/domain/errors.go, and the
+// difference is not a filing decision: every domain code names a rejected DOMAIN
+// invariant (a config that does not validate, a state the workflow does not
+// declare), and the entity that owns the queue — domain.Alert — carries no
+// Validate: the schema's own CHECKs are its invariants (a closed kind vocabulary, a
+// mandatory target, a JSON payload). What these two reject is the CALL, not the
+// entity: an empty id and an id no row carries. They move to the domain the day an
+// alert rule becomes a domain rule, together with the Validate that phrases it.
+const (
+	// CodeInvalidAlert: the delivery report names no alert at all (empty or
+	// whitespace-only id).
+	CodeInvalidAlert ErrorCode = "invalid_alert"
+
+	// CodeAlertNotFound: the delivery report names an alert no row carries. It is
+	// the semantic answer to a mistyped id, never an internal error.
+	CodeAlertNotFound ErrorCode = "alert_not_found"
+)
+
 // The sentinel semantic failures of the registration seam, re-exported as the
 // same values (errors.Is keeps working across the move).
 var (
