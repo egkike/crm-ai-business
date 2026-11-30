@@ -242,11 +242,13 @@ mcp "+5491155500001" '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"n
 
 Esperado: el ticket en `nuevo` (el `initial_state` de la config, no un estado cableado en el
 código), con el `area_id` del área por defecto y su evento `creado` con actor y timestamp.
+La respuesta trae el `id` del ticket: es el valor que los pasos de §5 usan donde dice `<id>`
+(en la corrida real de esta demo: `b8909690-6841-4fc0-bbbe-a9b6efa2a743`).
 
 ### 5. Las transiciones respetan el rol declarado
 
 ```bash
-# el cliente no transiciona: la tool no está en su tools/list y la llamada se rechaza
+# el cliente no transiciona: doble capa — la tool no aparece en su tools/list, y si se la llama igual, el RBAC re-assertado en el use case la rechaza (-32000, data.code = "role_not_allowed": lo produce el use case, no la mera lista filtrada)
 mcp "+5491155500001" '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"transition_ticket","arguments":{"ticket_id":"<id>","state":"resuelto"}}}'
 # → -32000, data.code = "role_not_allowed"
 
@@ -293,11 +295,11 @@ mcp "+5491100000000" '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"
 Salida real (compactada): una alerta `nuevo-ticket` pendiente, dirigida al área del ticket:
 
 ```json
-{"alerts":[{"id":"fbb6fa44-…","kind":"nuevo-ticket","area_id":"e96fb0cc-85ac-4f9c-9efe-6c7288706538","state":"pending","sent_at":""}],"limit":20,"offset":0}
+{"alerts":[{"id":"fbb6fa44-b473-4a5b-9d75-337623428df2","kind":"nuevo-ticket","area_id":"e96fb0cc-85ac-4f9c-9efe-6c7288706538","state":"pending","sent_at":""}],"limit":20,"offset":0}
 ```
 
 ```bash
-mcp "+5491100000000" '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"mark_alert_as_sent","arguments":{"alert_id":"fbb6fa44-…"}}}'
+mcp "+5491100000000" '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"mark_alert_as_sent","arguments":{"alert_id":"fbb6fa44-b473-4a5b-9d75-337623428df2"}}}'
 # → la misma alerta con "state":"sent" y sent_at completo
 
 mcp "+5491100000000" '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"get_pending_alerts","arguments":{}}}'

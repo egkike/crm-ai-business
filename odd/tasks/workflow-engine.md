@@ -431,7 +431,9 @@ Routes refined with the explorer code map (2026-11-27, evidence path:line):
   — staff Santi (member of Ventas DoD) sees the unassigned ticket of his area with
   `include_closed:true`; the default listing hides the closed one; a client calling
   `list_tickets` → `-32000 role_not_allowed`. (6) **RF11 skeleton** — ticket creation
-  enqueued a 'nuevo-ticket' pending alert (`fbb6fa44-…`); `get_pending_alerts` showed it;
+  enqueued a 'nuevo-ticket' pending alert (`fbb6fa44-b473-4a5b-9d75-337623428df2` — full
+  ids and the reproducible calls live in `docs/demo.md` §Demo F2, which this entry
+  summarizes); `get_pending_alerts` showed it;
   `mark_alert_as_sent` → `sent`; the queue is empty right after — no re-delivery.
   (7) **RF19 in its PRD 1.13 INTERIM form** — single-operator Telegram bot, static
   `X-Caller-Id` header, 20 tools discovered, tcpdump 8/8 gateway requests carrying the
