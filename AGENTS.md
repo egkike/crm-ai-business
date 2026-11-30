@@ -379,6 +379,19 @@ Unlike the predecessor, this project has an authenticated web panel. Enforced pa
 
 ### Secrets & PII
 
+- ❌ **Test identities are commit-forbidden (enforced in CI):** the owner's real phone,
+  email, Telegram user id, internal bot username and every channel credential used for
+  testing NEVER go into the repo — not in docs, not in examples, not in feature-log
+  evidence (mask phones to last-4 like the audit convention; use `${VAR}` placeholders
+  for config values; generic fake data for demos). The `ci` workflow's `forbidden identifiers
+  scan` step extracts every phone/email/bot-username/credential-shaped candidate from the
+  tracked tree and hash-compares against `.github/forbidden-hashes.txt` (hashes only —
+  adding a new banned identifier means appending its sha256 there, never the literal),
+  plus structural bans on real `TELEGRAM_*_TOKEN`/`ALLOWED_USERS`-style assignments. A
+  detection fails the required `ci` check and blocks the merge. To add a NEW real identifier
+  to the blocklist: `printf '%s' "<valor>" | sha256sum`, append the hash with a descriptive
+  comment, never typing the value into any committed file.
+
 - ❌ NEVER hardcode credentials; secrets live in `.env` (never committed) with a
   `.env.example` template.
 - ❌ NEVER log tokens, passwords, or raw PII.

@@ -1,0 +1,13 @@
+# Forbidden identifier hashes (sha256, one per line, lowercase hex).
+#
+# The scan step (scripts/scan-forbidden-identifiers.sh) extracts candidate
+# phones/emails/bot usernames/channel-config assignments from every tracked
+# file, hashes the candidates, and fails the build when a hash below appears.
+# Only hashes live here: the literals they represent are the owner's real
+# test identities and must never be committed in any form.
+#
+# Labels are descriptive only and do not identify the values.
+69b18d2a22fba8a47aa8caffb963cc375c3eb1d465a141401d31360d0ecd4df6  # owner phone (E.164)
+b7f79c2becbfe366011394ee597288c68d4985793c8fc7456bcb041591a5bdf6  # owner email (lowercased)
+a7e7e6aa7a3c34ae0443641c78793f829298d1a5f66bbe4a7736938a42dad848  # owner telegram user id
+13d22f15e6ec2011925c2abd95544a69cacd8b380cfa32f6b39349c0c226df1f  # internal bot username
