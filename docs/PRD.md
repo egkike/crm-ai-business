@@ -1,9 +1,9 @@
 # PRD: CRM-AI-Business
 
-> **Estado**: Aprobado (owner, 2026-11-26) — revisión v1.12 en curso
+> **Estado**: Aprobado (owner, 2026-11-26) — revisión v1.13 en curso
 > **Owner**: Kike
-> **Versión**: 1.12
-> **Última actualización**: 2026-11-27
+> **Versión**: 1.13
+> **Última actualización**: 2026-11-30
 
 ---
 
@@ -890,7 +890,7 @@ conversacional.
 | # | Dependencia | Tipo | Estado | Owner |
 |---|-------------|------|--------|-------|
 | D1 | Hermes runtime instalado como vecino same-host | Bloqueante | Pendiente (al iniciar F1) | Kike |
-| D2 | Contrato de gateway per-sender (`X-Caller-Id` verbatim, rechazo pre-tool-call, request_contact en Telegram) | Bloqueante | Resuelta como patrón (proyecto de referencia) | Kike |
+| D2 | Contrato de gateway per-sender (`X-Caller-Id` verbatim, rechazo pre-tool-call, request_contact en Telegram) | Bloqueante | **Corregida (2026-11-30)**: el patrón recuperado del proyecto de referencia fue el header **estático** escrito en la config de Hermes (verificado 2026-11-30); la inyección per-sender sigue pendiente del inyector upstream (evolución #91427/#136010 — ver 1.13) | Kike |
 | D3 | Bot de Telegram creado y token seguro (`.env`) | Bloqueante | Pendiente (F2) | Kike |
 | D4 | mcp-appointments-crm como referencia de ADRs, installer y usecases | Paralela | Resuelta | Kike |
 | D5 | GitHub Releases/Actions para distribución | Paralela | Resuelta | Kike |
@@ -966,3 +966,4 @@ conversacional.
 | 2026-11-26 | 1.10 | Kike (con el Gentleman) | Canal e-mail definido (revisión post-aprobación, T7a/T7b): flujo canal-agnóstico (caller-id = correo del sender); cadencia casi inmediata (poll ~5 min configurable — el e-mail se comporta como chat lento); adjuntos out of scope v1 (evolución condicionada a multimodalidad de Hermes); pairing del canal e-mail sin verificación previa → verificar en F1 con el bridge real. |
 | 2026-11-26 | 1.11 | Kike (con el Gentleman) | Conocimiento de catálogo orientado al agente (pre-T4, para que el schema nazca con los campos): `catalog_items` gana `use_cases` (qué problemas resuelve — alimenta el [RESULTADO] de RF23 y el FTS) y `limitations` (qué NO cubre — honestidad pre-venta, menos reclamos); RF4 aclara que el FTS indexa description+use_cases+limitations y anota el `get_catalog_item` opcional de detalle para T7. |
 | 2026-11-27 | 1.12 | Kike (con el Gentleman) | Acceso remoto al panel: Tailcat (`github.com/tailscale/tailcat` — túneles WireGuard userspace de Tailscale, sin cuentas, root ni puertos entrantes) agregada como receta opt-in **recomendada para staff sin SSH** (§3.2, §3.3, RF21, F6, R6, §9.1); la dirección es bearer capability → la receta obliga `--allow` de claves de cliente y canal privado; evolución futura documentada: embeber la librería Go como modo de túnel del panel, condicionada al vencimiento de la asunción §3.3. |
+| 2026-11-30 | 1.13 | Kike (con el Gentleman) | **Revisión de la definición de canales (D2 corregida).** El contrato per-sender de §3.8 sigue siendo la arquitectura objetivo, pero la verificación del proyecto de referencia no la respalda: lo probado fue un `X-Caller-Id` **estático** escrito por su propia TUI en la config de Hermes (`internal/admin/hermes.go`), indistinguible del per-sender con un único emisor (self-chat). Hermes v0.23.4 no inyecta identidad por emisor en su cliente MCP (headers solo desde config + `_bearer_auth_headers`); las evoluciones upstream son `NousResearch/hermes-agent#91427` (`params._meta` con el user id de sesión) y `#136010` (metadata de transporte confiable de Telegram). Decisiones del owner (verbatim): «Inicialmente yo había pedido que usemos solo el canal de Whatsapp con el X-Caller-Id que es el que si funciona, el canal de Telegram es opcional y solo funcionaría con el Bot como el proyecto anterior. A este también agregamos el canal email» / «En el proyecto anterior mcp Si conectamos Whatsapp y lo probamos y SI funcinaba correctamente con X-Caller-Id. Luego lo desconectamos porque es mi nro personal y no queria dejarlo ahi. Detente y revisemos la definicion de canales en el PRD». Registrado: (a) **interino para F2** — el bot interno de Telegram del equipo se opera con header estático y operador único (el dueño), verificado end-to-end el 2026-11-30 (20 tools descubiertas, captura de tráfico real con `X-Caller-Id`, conversación de catálogo, allowlist endurecida); receta completa en `docs/pairing.md` §4; (b) **evolución documentada** — inyección per-sender con `request_contact` y binding por `telegram_user_id` con aprobación del Owner/Admin (D6 + Q33b); (c) **canales de clientes (WhatsApp/e-mail) condicionados al inyector per-sender** — no operables hasta entonces. Los RF no cambian: RF19 sigue siendo el objetivo y la corrección vive en la dependencia y en `docs/pairing.md`. |

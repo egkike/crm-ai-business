@@ -108,7 +108,7 @@ Quotes are VERBATIM from docs/PRD.md v1.12 — the RF text is the spec; never pa
 | T4 | S2, S3 | tools MCP de administración Owner: save/get config íntegro fail-closed (R4-001), doble gate destructivas, áreas CRUD + delete (R4-002), discovery de tipos | 43d874a + 9f09007 + 900b0e2 |
 | T5 | S4 | visibilidad RF8 en listados MCP (staff: propios + no asignados de sus áreas) | 6fd4782 |
 | T6 | S6, S2 | scheduler in-process: overdue + on-enter/on-exit + nuevo-ticket → `alerts`; `get_pending_alerts`/`mark_alert_as_sent` | chained C1/C2/C3 (this batch) |
-| T7 | S7, S5 | seam de resolución Telegram (request_contact → accounts) + docs pairing bot interno (D3: token owner) | — |
+| T7 | S7, S5 | seam de resolución Telegram (request_contact → accounts) + docs pairing bot interno (D3: token owner) | b7a4709 (docs unit; seam llegó en F1, ver L25) |
 | T8 | S8 | docs + demo F2 + DoD verificado + pipeline completo | — |
 
 Routes refined with the explorer code map (2026-11-27, evidence path:line):
@@ -373,3 +373,42 @@ Routes refined with the explorer code map (2026-11-27, evidence path:line):
   protocol, owner-directed: every session loads
   rdd-runbook/native-review-operational-rules before any native review
   call).
+- **L25** (2026-11-30, decision + evidence): T7 channel review — the channel definition,
+  not the backend, was wrong. Owner decisions (verbatim): «Inicialmente yo había pedido que
+  usemos solo el canal de Whatsapp con el X-Caller-Id que es el que si funciona, el canal de
+  Telegram es opcional y solo funcionaría con el Bot como el proyecto anterior. A este
+  también agregamos el canal email» / «En el proyecto anterior mcp Si conectamos Whatsapp y
+  lo probamos y SI funcinaba correctamente con X-Caller-Id. Luego lo desconectamos porque es
+  mi nro personal y no queria dejarlo ahi. Detente y revisemos la definicion de canales en el
+  PRD». Decision recorded (option A): **static `X-Caller-Id` header in the Hermes config +
+  PRD corrected** — the exact mechanism the predecessor validated, single-operator gated by
+  the Telegram channel's allowed-users list; per-sender stays the documented evolution.
+  Root cause of the wrong record: the predecessor's «verified» WhatsApp identity was a
+  STATIC header its own TUI wrote into the Hermes config
+  (`internal/admin/hermes.go:37,689-690`), indistinguishable from per-sender while the only
+  emitter was the owner's self-chat; the per-sender contract (ADR-0018 D2,
+  `gateway-contract.md` §1) was never implemented in the Hermes runtime — v0.23.4's MCP
+  client reads headers only from config (+`_bearer_auth_headers`), and upstream #91427
+  (`params._meta` session user id) / #136010 (trusted Telegram transport metadata) are the
+  open evolutions. Interim delivered and verified end-to-end today: binary from main @
+  0608bac (CGO_ENABLED=0 linux/amd64, sha256 local == VM) under a user-level unit
+  (`WantedBy=default.target`, `MCP_DB_PATH`/`MCP_REGISTRATION_RATE_LIMIT=10`/
+  `MCP_SCHEDULER_TICK=60s`), orphan predecessor symlink removed; healthz `{"status":"ok"}`
+  and `GET /mcp` → 405; `hermes mcp add` + static
+  `mcp_servers.crm-ai-business.headers.X-Caller-Id: "+5492617132740"` (double-quoted) →
+  `hermes mcp test` discovered **20 tools** (0 before the header: fail-closed discovery);
+  allowlist hardened on the telegram platform (disabled `terminal`, `file`, `code_execution`,
+  `web`, `browser`, `image_gen`, `tts`, `connections`, `vision`, `session_search`,
+  `delegation`, `cronjob`, `computer_use`; remaining `skills`, `todo`, `memory`, `clarify`);
+  owner account seeded by SQL into `accounts` (`setup --create-owner` is F4) and verified by
+  curl; real `tcpdump -i lo -A port 3001` capture: 8 gateway requests, ALL carrying
+  `X-Caller-Id: +5492617132740`, agent called `search_catalog` ×6 and `list_areas` ×1 and
+  answered «catálogo vacío» against the fresh DB (no predecessor-memory answers). Per-sender
+  evolution recorded in the PRD (D2 corrected, 1.13) and as `telegram_user_id` binding
+  (§3.8 Q33b, D6). **T7's repo deliverable is this docs+skill unit** — the resolution seam
+  shipped in F1 and the backend needs no change; S7's note holds (the gateway rejects, the
+  backend supplies the seam and the tools; the Telegram bot wiring is documentation/pairing,
+  D3 token owner). Files: `docs/pairing.md` (§1–2 doctrine vs mechanism, §4 real recipe +
+  §4.8 evolution, §6–7 aligned), `docs/PRD.md` (D2 row + changelog 1.13, no RF text
+  touched), `skills/recepcionista-negocio/SKILL.md` (internal-bot section), this Log. No Go
+  code changed.
