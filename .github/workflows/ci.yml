@@ -59,3 +59,11 @@ jobs:
 
       - name: go test -race
         run: go test -v -race ./...
+
+      # The scale ceiling probe carries a !race build tag: under -race it is
+      # skipped (the race detector turns a latency measurement into a race-
+      # overhead measurement, which pushed the 200ms budget over the edge on
+      # slow runners — issue #72). This step proves the declared ceiling on
+      # real latency, without the race detector.
+      - name: go test ceiling probe (no -race)
+        run: go test -count=1 -run '^TestScaleCeiling$' -v ./internal/db
