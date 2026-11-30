@@ -148,9 +148,14 @@ mcp_servers:
   crm-ai-business:
     url: http://127.0.0.1:3001/mcp
     headers:
-      X-Caller-Id: "+5492617132740"
+      X-Caller-Id: "${OWNER_PHONE}"
 ```
 
+- **`OWNER_PHONE` vive en `~/.hermes/.env`** (junto al token del bot): es material de
+  instalación, nunca se commitea. Hermes resuelve los placeholders `${VAR}` de los
+  headers desde el entorno al conectar (verificado en v0.23.5: con este header
+  interpolado el discovery devuelve las 20 tools). Si tu versión no interpola, escribí
+  el teléfono literal en la config — pero nunca en un repo.
 - **El valor va entre comillas dobles**, como string: un teléfono sin comillas puede
   interpretarse como número y romper el YAML; el predecesor fijó la misma convención.
 - El teléfono debe coincidir **byte-exact** con `accounts.phone` (canal WhatsApp), sin
@@ -208,12 +213,12 @@ la base del servidor:
 
 ```sql
 INSERT INTO accounts (id, name, phone, email, role, is_active)
-VALUES (<uuid>, 'Dueño', '+5492617132740', 'dueno@example.com', 'owner', 1);
+VALUES (<uuid>, 'Dueño', '<tu-teléfono-verbatim>', 'dueno@example.com', 'owner', 1);
 ```
 
 - `phone` byte-exact y `email` en minúsculas (identificador de login UNIQUE).
-- Verificá la resolución por HTTP antes de seguir: un `curl` al `/mcp` con
-  `X-Caller-Id: +5492617132740` descubre el catálogo interno (20 tools); un teléfono
+- Verificá la resolución por HTTP antes de seguir: un `curl` al `/mcp` con tu teléfono
+  como `X-Caller-Id` descubre el catálogo interno (20 tools); un teléfono
   desconocido recibe `-32000`.
 
 ### 4.7 Checklist de verificación del bot interno
@@ -222,7 +227,7 @@ VALUES (<uuid>, 'Dueño', '+5492617132740', 'dueno@example.com', 'owner', 1);
 - [ ] `sha256sum` del binario local == el de la VM.
 - [ ] `hermes mcp test crm-ai-business` → **20 herramientas**; sin el header, **0**.
 - [ ] Captura de tráfico real (`sudo tcpdump -i lo -A port 3001`) durante una conversación:
-      **todos** los requests del gateway llevan `X-Caller-Id: +5492617132740` (User-Agent
+      **todos** los requests del gateway llevan tu teléfono como `X-Caller-Id` (User-Agent
       `python-httpx…`). Es la prueba de que la identidad viaja y de cuál es el mecanismo.
 - [ ] Conversación de negocio: pedí el catálogo y la herramienta debe responder con datos
       **de esta base** (una base nueva responde «catálogo vacío» — correcto; nunca respuestas
