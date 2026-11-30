@@ -67,3 +67,13 @@ jobs:
       # real latency, without the race detector.
       - name: go test ceiling probe (no -race)
         run: go test -count=1 -run '^TestScaleCeiling$' -v ./internal/db
+
+      # The owner's real test identities (phone, email, telegram ids, bot
+      # credentials) must never be committed: this scan extracts every
+      # phone/email/bot-username/credential-shaped candidate from the tracked
+      # tree, hash-compares them against .github/forbidden-hashes.txt (hashes
+      # only — the literals never live in this repo), and structurally bans
+      # any real channel credential assignment. A detection fails this
+      # required check and blocks the merge (issue #80).
+      - name: forbidden identifiers scan
+        run: bash .github/scripts/scan-forbidden-identifiers.sh
