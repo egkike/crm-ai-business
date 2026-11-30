@@ -1,3 +1,15 @@
+//go:build !race
+
+// The scale ceiling probe is excluded from -race builds: the race detector
+// instruments every memory access, so a latency measured under -race is
+// race overhead plus latency, not the product's latency (issue #72: the same
+// code passed CI on a fast runner and failed 2/2 on main with medians
+// 222ms/208ms against the 200ms budget — runner variance at the budget edge,
+// not a query regression: every other probe ran in 2-6ms). CI runs this probe
+// in its own step WITHOUT -race (ci.yml, "go test ceiling probe (no -race)"),
+// which keeps the declared 200ms ceiling asserted on real latency. The rest
+// of the package's correctness tests still run under -race.
+
 package db_test
 
 import (
