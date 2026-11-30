@@ -95,14 +95,30 @@ for f in "${files[@]}"; do
     | grep -oE '[0-9]{8,12}$' | sort -u || true)
 
   # --- 5. Structural ban: real channel credentials / channel config values.
-  #      Keys match with or without the TELEGRAM_ prefix, case-insensitive
-  #      (R3-003); quoted literals are real values and FAIL (R1/R3-001);
+  #      The KEY (text before '=') must END in a credential-ish segment:
+  #      *_token / token, or one of the allowlist/channel keys — this excludes
+  #      false positives like max_tokens=4096 or num_tokens=200 (plural,
+  #      review finding R3-001). Keys match with or without the TELEGRAM_
+  #      prefix, case-insensitive (R3-003); full-line comments are skipped
+  #      (R3-003) — real ids in comments are still caught by the hash/token
+  #      sections above. QUOTED literals are real values and FAIL (R1);
   #      only empty, ${VAR} and <...> placeholders pass. ---
   while IFS= read -r line; do
+    # Skip full-line comments: documentation examples, not config.
+    if [[ "$line" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+    key="${line%%=*}"
+    key="${key//[[:space:]]/}"
+    key_lc="$(tr '[:upper:]' '[:lower:]' <<<"$key")"
+    if [[ ! "$key_lc" =~ (^|_)token$ && ! "$key_lc" =~ (^|_)(allowed_users|home_channel|allowed_chat_id)$ ]]; then
+      continue
+    fi
     value="${line#*=}"
-    # Strip surrounding quotes (double and single) from the value.
-    value="${value#\"}"; value="${value%\"}"
-    value="${value#\'}"; value="${value%\'}"
+    # Strip ALL leading/trailing quote characters, however nested
+    # (review finding R3-002).
+    while [[ "$value" == \"* || "$value" == \'* ]]; do value="${value:1}"; done
+    while [[ "$value" == *\" || "$value" == *\' ]]; do value="${value%?}"; done
     if [[ -z "$value" || "$value" == \$* || "$value" == \<* ]]; then
       continue
     fi
