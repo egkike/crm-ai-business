@@ -395,14 +395,16 @@ Routes refined with the explorer code map (2026-11-27, evidence path:line):
   (`WantedBy=default.target`, `MCP_DB_PATH`/`MCP_REGISTRATION_RATE_LIMIT=10`/
   `MCP_SCHEDULER_TICK=60s`), orphan predecessor symlink removed; healthz `{"status":"ok"}`
   and `GET /mcp` → 405; `hermes mcp add` + static
-  `mcp_servers.crm-ai-business.headers.X-Caller-Id: "+5492617132740"` (double-quoted) →
+  `mcp_servers.crm-ai-business.headers.X-Caller-Id: "+54…2740"` (double-quoted; the
+  owner's phone masked to its last 4 digits per the project's PII convention — the
+  recipe in `docs/pairing.md` §4.4 now uses the `${OWNER_PHONE}` placeholder) →
   `hermes mcp test` discovered **20 tools** (0 before the header: fail-closed discovery);
   allowlist hardened on the telegram platform (disabled `terminal`, `file`, `code_execution`,
   `web`, `browser`, `image_gen`, `tts`, `connections`, `vision`, `session_search`,
   `delegation`, `cronjob`, `computer_use`; remaining `skills`, `todo`, `memory`, `clarify`);
   owner account seeded by SQL into `accounts` (`setup --create-owner` is F4) and verified by
   curl; real `tcpdump -i lo -A port 3001` capture: 8 gateway requests, ALL carrying
-  `X-Caller-Id: +5492617132740`, agent called `search_catalog` ×6 and `list_areas` ×1 and
+  `X-Caller-Id: +54…2740`, agent called `search_catalog` ×6 and `list_areas` ×1 and
   answered «catálogo vacío» against the fresh DB (no predecessor-memory answers). Per-sender
   evolution recorded in the PRD (D2 corrected, 1.13) and as `telegram_user_id` binding
   (§3.8 Q33b, D6). **T7's repo deliverable is this docs+skill unit** — the resolution seam
