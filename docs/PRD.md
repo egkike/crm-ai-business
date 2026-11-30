@@ -891,7 +891,7 @@ conversacional.
 |---|-------------|------|--------|-------|
 | D1 | Hermes runtime instalado como vecino same-host | Bloqueante | Pendiente (al iniciar F1) | Kike |
 | D2 | Contrato de gateway per-sender (`X-Caller-Id` verbatim, rechazo pre-tool-call, request_contact en Telegram) | Bloqueante | **Corregida (2026-11-30)**: el patrón recuperado del proyecto de referencia fue el header **estático** escrito en la config de Hermes (verificado 2026-11-30); la inyección per-sender sigue pendiente del inyector upstream (evolución #91427/#136010 — ver 1.13) | Kike |
-| D3 | Bot de Telegram creado y token seguro (`.env`) | Bloqueante | Pendiente (F2) | Kike |
+| D3 | Bot de Telegram creado y token seguro (`.env`) | Bloqueante | **Corregida (2026-11-30)**: bot creado, pareado y verificado end-to-end (ver 1.13) | Kike |
 | D4 | mcp-appointments-crm como referencia de ADRs, installer y usecases | Paralela | Resuelta | Kike |
 | D5 | GitHub Releases/Actions para distribución | Paralela | Resuelta | Kike |
 | D6 | Evolución upstream de #147647 (boundary nativo por plataforma) | Paralela | Pendiente (seguimiento) | Upstream Hermes |

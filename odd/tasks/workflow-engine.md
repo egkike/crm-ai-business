@@ -108,8 +108,8 @@ Quotes are VERBATIM from docs/PRD.md v1.12 — the RF text is the spec; never pa
 | T4 | S2, S3 | tools MCP de administración Owner: save/get config íntegro fail-closed (R4-001), doble gate destructivas, áreas CRUD + delete (R4-002), discovery de tipos | 43d874a + 9f09007 + 900b0e2 |
 | T5 | S4 | visibilidad RF8 en listados MCP (staff: propios + no asignados de sus áreas) | 6fd4782 |
 | T6 | S6, S2 | scheduler in-process: overdue + on-enter/on-exit + nuevo-ticket → `alerts`; `get_pending_alerts`/`mark_alert_as_sent` | chained C1/C2/C3 (this batch) |
-| T7 | S7, S5 | seam de resolución Telegram (request_contact → accounts) + docs pairing bot interno (D3: token owner) | b7a4709 (docs unit; seam llegó en F1, ver L25) |
-| T8 | S8 | docs + demo F2 + DoD verificado + pipeline completo | — |
+| T7 | S7, S5 | seam de resolución Telegram (request_contact → accounts) + docs pairing bot interno (D3: token owner) | 06e2d4e (squash PR #71; seam llegó en F1, ver L25) |
+| T8 | S8 | docs + demo F2 + DoD verificado + pipeline completo | — (this unit) |
 
 Routes refined with the explorer code map (2026-11-27, evidence path:line):
 
@@ -412,3 +412,44 @@ Routes refined with the explorer code map (2026-11-27, evidence path:line):
   §4.8 evolution, §6–7 aligned), `docs/PRD.md` (D2 row + changelog 1.13, no RF text
   touched), `skills/recepcionista-negocio/SKILL.md` (internal-bot section), this Log. No Go
   code changed.
+- **L26** (2026-11-30, evidence): T8 — F2 closes, **DoD VERIFIED**, everything exercised
+  through the public `/mcp` interface (the same calls Hermes makes) against the DEPLOYED
+  binary on ubuntu-server-kike (user unit `crm-ai-business.service`, DB
+  `~/.local/share/crm-ai-business/crm.db`). Evidence, 8 points: (1) **RF6 fail-closed** —
+  `save_workflow_config` with a transition to the nonexistent state 'fantasma' → `-32002`
+  «el estado de destino 'fantasma' no existe en el workflow.» (`invalid_workflow_transition`),
+  and `get_workflow_config('demo-dod')` afterwards → `-32002 unknown_ticket_type`: nothing
+  partially written. (2) **RF6 valid save + round-trip** — type 'demo-dod', default_area
+  'Ventas DoD', initial 'nuevo', states [nuevo(on_enter_alert), resuelto], transitions
+  [nuevo→resuelto min_role=staff round_robin]; `get_workflow_config` reads it back complete
+  (`created: false`). (3) **RF7** — `create_area('Ventas DoD')` → id
+  `e96fb0cc-85ac-4f9c-9efe-6c7288706538`; `assign_area_staff` (area addressed BY NAME,
+  account by UUID) → members ['Santi Staff']. (4) **RF9 config-driven** — `create_ticket`
+  (client Ana Demo, type 'demo-dod') born 'nuevo' in Ventas DoD; transition as client →
+  `-32000 role_not_allowed`; nuevo→resuelto as owner applied; undeclared resuelto→nuevo →
+  `-32002` «esa transición no está declarada en el workflow del tipo 'demo-dod'.» (5) **RF8**
+  — staff Santi (member of Ventas DoD) sees the unassigned ticket of his area with
+  `include_closed:true`; the default listing hides the closed one; a client calling
+  `list_tickets` → `-32000 role_not_allowed`. (6) **RF11 skeleton** — ticket creation
+  enqueued a 'nuevo-ticket' pending alert (`fbb6fa44-…`); `get_pending_alerts` showed it;
+  `mark_alert_as_sent` → `sent`; the queue is empty right after — no re-delivery.
+  (7) **RF19 in its PRD 1.13 INTERIM form** — single-operator Telegram bot, static
+  `X-Caller-Id` header, 20 tools discovered, tcpdump 8/8 gateway requests carrying the
+  caller id, real chat answered from the live CRM. (8) **THE CHAT SEAL** (DoD «workflow
+  configurable end-to-end por chat sin tocar código») — the owner drove the full ticket
+  cycle from his real Telegram: capture shows 8 requests with his `X-Caller-Id` calling
+  `get_workflow_config`, `list_ticket_types`, `create_ticket`, `transition_ticket` and
+  `list_tickets`; ticket `9246862a-7fd5-439e-bea1-c0bc30cf1a2b` born 'nuevo' 22:49:00 and
+  transitioned to 'resuelto' with `closed_at` 22:49:02, plus the earlier catalog
+  conversation (`search_catalog` ×6, «catálogo vacío» on a fresh DB). Parity tests (DoD 3)
+  were already green on main @ 295f068 (run 46529774980: `-race` suite plus the ceiling
+  probe without `-race` per issue #72) and were not rerun for this docs unit.
+  **Spec S8** covered — deliverables 1–4 are the engine this DoD drives (the seed
+  templates and the internal bot deliverable were evidenced in T2/T7); DoD 1 by point 8,
+  DoD 2 by points 1–8 (RF19 in the 1.13 interim form), DoD 3 by the suite. Docs
+  delivered by this unit: `docs/demo.md` §«Demo F2» (reproducible script with the real
+  outputs, the chat-seal paragraph, playground-data cleanup note), PRD §8.2 **D3
+  corrected** (bot created, paired and verified — 1.13 already carries the pairing
+  evidence, so no new changelog row and no RF text touched). Hygiene: T7's commit cell
+  corrected to the squash `06e2d4e` (PR #71) — `b7a4709` was the pre-amend branch SHA,
+  superseded by the squash.
