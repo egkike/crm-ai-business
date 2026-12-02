@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -169,5 +170,98 @@ func TestAppliedVersionsMatchesRows(t *testing.T) {
 	}
 	if state.count != len(migrations) || state.highest != len(migrations) {
 		t.Fatalf("estado = %+v, se esperaba 1..%d aplicado", state, len(migrations))
+	}
+}
+
+// TestMigrationV6CreatesBookingSchema pins the F3 step on a real v5 file: the
+// three booking tables land on a database that already holds product data, the
+// new business_profile columns arrive nullable without disturbing the row that
+// was already configured, and reopening the file applies nothing twice.
+//
+// It is the "works on an existing file, not just on a fresh one" evidence L3 of
+// odd/tasks/bookings.md demands for migration 6.
+func TestMigrationV6CreatesBookingSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crm.db")
+	v5 := openAtVersion(t, path, 5)
+
+	// Data that predates the step: a client, a bookable staff account and a
+	// configured business profile with one of its own thresholds.
+	mustExec(t, v5, `INSERT INTO clients (id, phone) VALUES (?, ?)`, uuidLike(700), "+5491100000700")
+	mustExec(t, v5, `INSERT INTO accounts (id, email, role) VALUES (?, ?, ?)`, uuidLike(701), "staff@example.com", "staff")
+	mustExec(t, v5, `INSERT INTO business_profile (id, name, inactivity_days) VALUES (?, ?, ?)`, 1, "Taller Kike", 30)
+	if err := v5.Close(); err != nil {
+		t.Fatalf("cerrar la base en v5: %v", err)
+	}
+
+	// The production entry point applies the pending step over the existing file.
+	upgraded, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("Open() sobre una base en v5 error inesperado: %v", err)
+	}
+
+	if got := queryValue(t, upgraded, `SELECT MAX(version) FROM schema_migrations`); got != "6" {
+		t.Fatalf("versión aplicada = %s, se esperaba 6", got)
+	}
+
+	for _, table := range []string{"schedules", "hours_exceptions", "bookings"} {
+		if got := queryValue(t, upgraded,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table); got != "1" {
+			t.Fatalf("la migración 6 no creó la tabla %q (count=%s)", table, got)
+		}
+	}
+
+	// The pre-existing rows survive and the new columns are born NULL, which is
+	// "not configured" — never zero minutes.
+	if got := queryValue(t, upgraded, `SELECT name FROM business_profile WHERE id = 1`); got != "Taller Kike" {
+		t.Fatalf("nombre del perfil = %q, se esperaba el valor previo a la migración", got)
+	}
+	if got := queryValue(t, upgraded, `SELECT inactivity_days FROM business_profile WHERE id = 1`); got != "30" {
+		t.Fatalf("inactivity_days = %q, se esperaba 30 (el paso no toca la configuración previa)", got)
+	}
+	if got := queryValue(t, upgraded, `
+SELECT COUNT(*) FROM business_profile
+WHERE service_min IS NULL AND onsite_min IS NULL AND delivery_min IS NULL AND default_delivery_min IS NULL`); got != "1" {
+		t.Fatalf("las duraciones por clase no nacieron NULL (count=%s)", got)
+	}
+	if got := queryValue(t, upgraded, `SELECT COUNT(*) FROM clients`); got != "1" {
+		t.Fatalf("clientes tras la migración = %s, se esperaba 1", got)
+	}
+
+	// The accounts that predate the step are NOT bookable: the flag arrives with
+	// the default 0 and the buffer stays NULL, so no existing staff member appears
+	// on an agenda until someone declares them bookable.
+	if got := queryValue(t, upgraded, `SELECT is_bookable FROM accounts WHERE id = ?`, uuidLike(701)); got != "0" {
+		t.Fatalf("is_bookable de una cuenta previa = %s, se esperaba 0", got)
+	}
+	if got := queryValue(t, upgraded,
+		`SELECT COUNT(*) FROM accounts WHERE id = ? AND buffer_min IS NULL`, uuidLike(701)); got != "1" {
+		t.Fatalf("buffer_min de una cuenta previa debe quedar NULL, count=%s", got)
+	}
+	mustExec(t, upgraded, `UPDATE accounts SET is_bookable = ?, buffer_min = ? WHERE id = ?`, 1, 30, uuidLike(701))
+
+	// The new schema is usable on the upgraded file, with the account and the
+	// client that were already there.
+	mustExec(t, upgraded, `INSERT INTO schedules (account_id, weekday, start_min, end_min) VALUES (?, ?, ?, ?)`,
+		uuidLike(701), 1, 540, 780)
+	mustExec(t, upgraded, `
+INSERT INTO bookings (id, client_id, account_id, kind, starts_at, ends_at, address)
+VALUES (?, ?, ?, ?, ?, ?, ?)`, uuidLike(702), uuidLike(700), uuidLike(701), "delivery",
+		"2026-12-01T10:00:00.000Z", "2026-12-01T11:00:00.000Z", "Av. Siempreviva 742")
+	if err := upgraded.Close(); err != nil {
+		t.Fatalf("cerrar la base migrada: %v", err)
+	}
+
+	// Idempotency: reopening the same file applies nothing a second time.
+	again, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("reabrir la base migrada error inesperado: %v", err)
+	}
+	t.Cleanup(func() { _ = again.Close() })
+
+	if got := queryValue(t, again, `SELECT COUNT(*) FROM schema_migrations`); got != "6" {
+		t.Fatalf("migraciones aplicadas tras reabrir = %s, se esperaban 6", got)
+	}
+	if got := queryValue(t, again, `SELECT COUNT(*) FROM bookings`); got != "1" {
+		t.Fatalf("reservas tras reabrir = %s, se esperaba 1 (el paso no se reaplica)", got)
 	}
 }
