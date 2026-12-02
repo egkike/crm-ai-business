@@ -21,8 +21,10 @@
 # ("${VAR}" as text, not as an expansion) — that is the whole point of S2.
 set -uo pipefail
 
-HARNESS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-GUARD="$(dirname "$HARNESS")/scan-forbidden-identifiers.sh"
+# One derivation, two names (S14): the harness lives next to the guard it drives.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARNESS="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
+GUARD="$SCRIPT_DIR/scan-forbidden-identifiers.sh"
 SANDBOX="$(mktemp -d)"
 REPO="$SANDBOX/repo"
 OUT="$SANDBOX/out"
@@ -225,6 +227,24 @@ begin
 fixture '@BotFather mints the token; a bot named demo_assistant_bot is a placeholder.'
 check pass "S3: BotFather stays skipped"
 
+echo "== S11/S13: the quote edges the reviewers flagged are pinned =="
+
+begin
+fixture "$(assign TELEGRAM_BOT_TOKEN '"a # b')"
+check fail "S11a: an opening quote that never closes stays a literal"
+
+begin
+fixture "$(assign TELEGRAM_BOT_TOKEN '"a # b"')"
+check fail "S11b: a closed quoted literal with an inner ' #'"
+
+begin
+fixture "$(squoted TELEGRAM_BOT_TOKEN 'a # b')"
+check fail "S11c: a single-quoted value that never closes stays a literal"
+
+begin
+fixture "$(spaced TELEGRAM_BOT_TOKEN '" # x')"
+check fail "S13: a quoted fragment whose '#' looked like a comment"
+
 echo "== S8: the harness itself carries no credential shape =="
 
 begin
@@ -234,16 +254,31 @@ check pass "S8: guard run over the harness file reports zero detections"
 echo "== S9 meta: a silent non-zero exit is not a detection =="
 
 # Adjudication proof: a guard that exits 1 without printing a marker must make
-# `check fail` report a MISS (the subshell keeps the counters of this meta-case
-# out of the suite totals).
-if ( begin
-     printf '#!/usr/bin/env bash\nexit 1\n' > "$REPO/.github/scripts/scan-forbidden-identifiers.sh"
-     fixture 'nothing to scan'
-     check fail "silent non-zero exit" ) >/dev/null 2>&1; then
+# `check fail` report a MISS. The meta-case gets its OWN sandbox (S12), so the
+# suite's `$REPO` is never touched and the order of this case stops mattering;
+# the subshell keeps its counters out of the suite totals.
+meta_begin() {
+  REPO="$SANDBOX/meta"
+  OUT="$SANDBOX/meta-out"
+  rm -rf "$REPO"
+  mkdir -p "$REPO/.github/scripts"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$REPO/.github/scripts/scan-forbidden-identifiers.sh"
+  git -C "$REPO" init -q
+  : > "$REPO/.github/forbidden-hashes.txt"
+  : > "$REPO/docs.md"
+}
+
+if ( meta_begin; check fail "silent non-zero exit" ) >/dev/null 2>&1; then
   bail "S9: silent non-zero exit is rejected" "a non-zero exit without a marker counted as a detection"
 else
   pass "S9: silent non-zero exit is rejected"
 fi
+
+# S12: the meta-case above must leave the suite's own sandbox intact, so a real
+# detection still works afterwards — no dependence on "S9 is the last case".
+begin
+fixture "$(assign TELEGRAM_BOT_TOKEN "$LOCAL_LITERAL")"
+check fail "S12: the suite sandbox still holds the real guard after the meta-case"
 
 printf '\n%d passed, %d failed\n' "$passes" "$fails"
 [[ "$fails" -eq 0 ]]
