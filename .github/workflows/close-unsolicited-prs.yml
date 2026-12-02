@@ -15,8 +15,7 @@
 name: close-unsolicited-prs
 
 on:
-    # pull_request, not pull_request_target: GitHub blocks the latter by default in
-  # public repositories since 2026-12-02 (issue #93).
+  pull_request_target:
     types: [opened, reopened]
 
 permissions:

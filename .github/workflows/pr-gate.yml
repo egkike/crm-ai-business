@@ -20,22 +20,11 @@
 name: pr-gate
 
 on:
-  # REGIME CHANGE (2026-12-02, issue #93): GitHub ships a default Actions event
-  # policy that blocks pull_request_target in PUBLIC repositories. Blocked runs
-  # end in startup_failure with zero jobs and no annotations, so the gate never
-  # produced its required check and every PR was BLOCKED. This repository is
-  # public, so the gate moved to pull_request, which is not blocked.
-  #
-  # TRADE-OFF, stated where it can be read: pull_request runs the workflow file
-  # from the PR's merge commit, so a PR can edit this file and neuter its own
-  # gate. The mitigation is NOT a step in this file (it would fail every
-  # workflow fix, including its own): it is the owner reviewing the diff, plus
-  # the hardened path in issue #93 — an explicit Actions event policy that
-  # allows pull_request_target, or a workflow_run-based gate, which GitHub
-  # always reads from the default branch.
-  pull_request:
-    branches: [main]
-    types: [opened, edited, synchronize, labeled, unlabeled]
+  # workflow_run: se lee siempre del default branch (un PR no puede editar su gate) y no
+  # está bloqueado en repos públicos como pull_request_target (issue #93).
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
   issues:
     types: [unlabeled]
 
@@ -59,13 +48,11 @@ permissions:
   contents: read
   issues: read
   pull-requests: read
+  checks: write
 
 jobs:
   issue-gate:
-    # Both event names on purpose: the gate now runs on pull_request (issue #93),
-    # and this condition keeps it working if the event policy is later enabled and
-    # the workflow moves back to pull_request_target.
-    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+    if: github.event_name == 'workflow_run'
     name: Validate issue linkage, approval, and type label
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -74,11 +61,12 @@ jobs:
       - name: Validate issue linkage, approval, and type label
         env:
           GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ github.event.pull_request.number }}
+          NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
         run: |
           set -eu
 
           fail() { echo "::error::$*" >&2; exit 1; }
+          [ -n "${NUMBER:-}" ] || fail "El run de ci no corresponde a un pull request."
 
           body="$(gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json body -q '.body // ""')"
           [ -n "$body" ] || fail "PR body is empty: link an approved issue with 'Closes #N'."
@@ -118,6 +106,14 @@ jobs:
             fail "PR must carry EXACTLY ONE 'type:*' label (found $count: $(printf '%s' "$types" | tr '\n' ' '))"
 
           echo "pr-gate: OK — linked issues: $(printf '%s' "$issues" | tr '\n' ' '); labels ok."
+
+      - name: Publish the required check
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONCLUSION: ${{ job.status == 'success' && 'success' || 'failure' }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/check-runs" -f name="Validate issue linkage, approval, and type label" -f head_sha="${{ github.event.workflow_run.head_sha }}" -f status=completed -f conclusion="$CONCLUSION"
 
   approval-revocation-alarm:
     name: Re-flag linked open PRs when status:approved is revoked
