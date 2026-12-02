@@ -261,10 +261,10 @@ Esquema definitivo por feature ODD de la fase; la forma canónica acordada:
 | `accounts` | Owner/Admin/Staff — única fuente de identidad (login del panel y caller MCP) | `id` = **UUID interno**, `phone` **UNIQUE nullable** (resolución Telegram, verbatim del canal; sin teléfono la cuenta existe pero no puede usar el bot interno), `email` **UNIQUE NOT NULL** (identificador de login; obligatorio en el alta), `password_hash` (argon2id), `role`, `is_active`, `is_bookable`, `buffer_min` opcional (traslado/preparación aplicado entre reservas), `telegram_pending` (futuro binding) |
 | `areas` | Áreas de atención configurables | nombre, staff miembros (N:M con `accounts`) |
 | `clients` | Clientes finales | `id` = **UUID interno** (FKs estables ante cambios y merges), `phone` **UNIQUE nullable** (verbatim del canal WhatsApp), `email` **UNIQUE nullable** sobre `lower(email)`, `display_name`, notas, `default_address` opcional + `default_lat`/`default_lng` nullable (ubicación compartida por WhatsApp; la live location nunca se almacena). Registro por canal: WhatsApp-first crea con `phone`; e-mail-first crea con `email` |
-| `business_profile` | Perfil del negocio | nombre, descripción, canales (`messenger_platform`, `messenger_id`), **`phone` (llamadas, distinto del `messenger_id`) + `email` + `website_url` + `social_links` (mapa red→URL, ej. Instagram/Facebook) — datos de contacto y web que Hermes comparte al Cliente que los pide**, **`address` + `lat`/`lng` opcionales + `maps_url`** (ubicación compartible: Hermes la pasa al Cliente que la pide, conduciendo hacia el turno), `online_store_url` opcional (fallback de venta online), `default_delivery_min` opcional (ventana de duración para delivery), config de fidelización (umbral de inactividad, umbral de seguimiento de leads) |
-| `catalog_items` | Catálogo unificado | `kind` (producto\|servicio), nombre, `description` (qué es, corto), `use_cases` **nullable** (qué problemas resuelve, para quién — alimenta el `[RESULTADO]` de RF23 y el FTS), `limitations` **nullable** (qué NO cubre — honestidad pre-venta), precio, `sales_url` nullable (deep-link de compra online), `duration_min` solo para servicios (reservables) |
+| `business_profile` | Perfil del negocio | nombre, descripción, canales (`messenger_platform`, `messenger_id`), **`phone` (llamadas, distinto del `messenger_id`) + `email` + `website_url` + `social_links` (mapa red→URL, ej. Instagram/Facebook) — datos de contacto y web que Hermes comparte al Cliente que los pide**, **`address` + `lat`/`lng` opcionales + `maps_url`** (ubicación compartible: Hermes la pasa al Cliente que la pide, conduciendo hacia el turno), `online_store_url` opcional (fallback de venta online), `service_min`/`onsite_min`/`delivery_min` (duración por clase de cita — el default del agendamiento, RF10; `default_delivery_min` queda como alias de compatibilidad de `delivery_min`), config de fidelización (umbral de inactividad, umbral de seguimiento de leads) |
+| `catalog_items` | Catálogo unificado | `kind` (producto\|servicio), nombre, `description` (qué es, corto), `use_cases` **nullable** (qué problemas resuelve, para quién — alimenta el `[RESULTADO]` de RF23 y el FTS), `limitations` **nullable** (qué NO cubre — honestidad pre-venta), precio, `sales_url` nullable (deep-link de compra online), `duration_min` opcional solo para servicios — cuando está cargado **sobrescribe** la duración de su clase de cita al agendar (RF10); no es requisito para ser reservable |
 | `schedules` / `hours_exceptions` | Horarios semanales y excepciones de staff agendable | por `account_id` bookable |
-| `bookings` | Reservas | client + staff agendable + datetime + estado (activa/cancelada/reprogramada); `kind` (servicio\|domicilio\|delivery) + `address` (obligatoria en domicilio/delivery) + `lat`/`lng` opcionales (congeladas de la ubicación del Cliente); duración: del servicio del catálogo (servicio/domicilio) o `default_delivery_min` (delivery, ítem vendido como contexto) |
+| `bookings` | Reservas | client + staff agendable + datetime + estado (activa/cancelada/reprogramada); `kind` (servicio\|domicilio\|delivery) + `address` (obligatoria en domicilio/delivery) + `lat`/`lng` opcionales (congeladas de la ubicación del Cliente); duración: configurada por clase de cita (`service_min`/`onsite_min`/`delivery_min` en `business_profile`); `catalog_items.duration_min` del ítem **sobrescribe** la de su clase cuando está cargado (el ítem es contexto, no la única fuente) |
 | `ticket_types` | Tipos de ticket configurables | nombre, `default_area_id`; plantillas seed **'venta'** y **'consulta'** provistas ('venta': nuevo → contactado → presupuestado → cerrado/perdido, área Ventas con round-robin, evento 'link enviado'; 'consulta': nuevo → atendido → resuelto, sin área fija) |
 | `ticket_states` | Estados por tipo | nombre, `deadline_hours` opcional, reglas on-enter/on-exit declarativas |
 | `ticket_transitions` | Transiciones válidas | estado origen → destino, rol autorizado, auto-assign round-robin opcional |
@@ -495,27 +495,43 @@ de referencia):
 - **Descripción**: staff con `is_bookable` tiene horarios semanales, excepciones y
   `buffer_min` opcional (traslado/preparación entre reservas). Slots disponibles se calculan
   contra duración, horarios, excepciones, buffer y reservas activas. **Clases de cita**
-  (`bookings.kind`): **servicio** presencial (duración del catálogo), **domicilio**
-  (asistencia técnica, con `address` obligatoria) y **delivery** (ventana
-  `default_delivery_min` del negocio, ítem vendido como contexto, con `address`). Búsqueda
-  de disponibilidad por **staff específico o por área** (cualquier staff agendable del
-  área; el sistema elige por earliest-slot o round-robin configurado). Dirección:
-  `bookings.address` con pre-carga opcional desde `clients.default_address` (+
-  coordenadas si el Cliente compartió su ubicación por WhatsApp; la live location nunca
-  se almacena). Crear/
-  cancelar/reprogramar desde chat (cliente) o panel; agenda legible por el propio staff.
+  (`bookings.kind`): **servicio** presencial, **domicilio** (asistencia técnica, con
+  `address` obligatoria) y **delivery** (ventana del negocio, ítem vendido como contexto, con
+  `address`). **Duración del agendamiento**: el negocio configura la duración de cada clase
+  (`service_min`, `onsite_min`, `delivery_min`); cuando el ítem del catálogo lleva
+  `duration_min`, ese valor **sobrescribe** la duración de su clase (el ítem manda si está
+  cargado; sin él, manda la clase). Búsqueda de disponibilidad por **staff específico o por
+  área** (cualquier staff agendable del área; el sistema elige por earliest-slot o round-robin
+  configurado). Dirección: `bookings.address` con pre-carga opcional desde
+  `clients.default_address` (+ coordenadas si el Cliente compartió su ubicación por WhatsApp;
+  la live location nunca se almacena). **Excepciones en ambas direcciones**:
+  `hours_exceptions` declara **bloqueos** (cierran un rango que el horario semanal abría —
+  vacaciones, feriados) y **ventanas extra** (abren un rango que el semanal no cubría — un
+  sábado especial); el disponible de un día es `horario semanal ∪ ventanas extra − bloqueos`,
+  y ante solapamiento **el bloqueo gana**. **Sin overbooking**: dos reservas **activas** no
+  pueden solaparse para el mismo staff agendable; el intento se rechaza con error semántico y
+  no escribe nada. Crear/cancelar/reprogramar desde chat (cliente) o panel; agenda legible por
+  el propio staff.
 - **Prioridad**: Must (F3)
 - **Criterios de Aceptación**:
-  - [ ] Dado un staff agendable con horario 9–13 y una reserva existente 10–10:30, cuando
-    se buscan slots de 30 min ese día, entonces 10:00 no aparece y 10:30 sí.
+  - [ ] Dado un staff agendable con horario 9–13, `service_min=30` y una reserva existente
+    10–10:30, cuando se buscan slots de 30 min ese día, entonces 10:00 no aparece y 10:30 sí.
   - [ ] Dado un staff con `buffer_min=30` y una reserva hasta las 10:00, cuando se buscan
     slots ese día, entonces no se ofrece ninguno antes de las 10:30.
+  - [ ] Dado un ítem del catálogo con `duration_min=45` y `service_min=30`, cuando se agenda
+    una cita de clase servicio con ese ítem, entonces la reserva dura 45 y el slot se calcula
+    con 45; con un ítem sin `duration_min`, la misma cita dura 30.
+  - [ ] Dado un staff cuyo horario semanal no incluye el sábado y una ventana extra el sábado
+    10–14, cuando se buscan slots ese sábado, entonces aparecen los de 10–14 y ninguno fuera
+    de ese rango; una ventana extra solapada con un bloqueo no ofrece slots.
+  - [ ] Dado un staff con una reserva activa 10–10:30, cuando otro cliente pide ese horario,
+    entonces se rechaza con error semántico y no se crea ninguna reserva.
   - [ ] Dado un cliente que pide "que venga un técnico a mi casa", cuando Hermes busca
     disponibilidad por área, entonces obtiene el próximo slot de cualquier staff agendable
     del área y la reserva se crea con `kind=domicilio` y la dirección del cliente.
   - [ ] Dado un delivery de un producto vendido sin tienda online, cuando Hermes agenda
     con el repartidor (staff agendable), entonces la reserva se crea con `kind=delivery`,
-    la ventana `default_delivery_min` y el ítem como contexto — nunca con la duración del
+    la ventana de `delivery_min` y el ítem como contexto — nunca con la duración del
     producto.
   - [ ] Dado un Cliente que comparte su ubicación por WhatsApp y pide un técnico, cuando
     Hermes agenda la visita, entonces la reserva congela dirección y coordenadas y
@@ -965,5 +981,6 @@ conversacional.
 | 2026-11-26 | 1.9 | Kike (con el Gentleman) | Datos de contacto del negocio (revisión post-aprobación, T6): `business_profile` gana `phone` (llamadas, distinto del messenger_id), `email`, `website_url` (web institucional, distinta de `online_store_url`) y `social_links` (red→URL); Hermes los comparte con conducción (RF23). |
 | 2026-11-26 | 1.10 | Kike (con el Gentleman) | Canal e-mail definido (revisión post-aprobación, T7a/T7b): flujo canal-agnóstico (caller-id = correo del sender); cadencia casi inmediata (poll ~5 min configurable — el e-mail se comporta como chat lento); adjuntos out of scope v1 (evolución condicionada a multimodalidad de Hermes); pairing del canal e-mail sin verificación previa → verificar en F1 con el bridge real. |
 | 2026-11-26 | 1.11 | Kike (con el Gentleman) | Conocimiento de catálogo orientado al agente (pre-T4, para que el schema nazca con los campos): `catalog_items` gana `use_cases` (qué problemas resuelve — alimenta el [RESULTADO] de RF23 y el FTS) y `limitations` (qué NO cubre — honestidad pre-venta, menos reclamos); RF4 aclara que el FTS indexa description+use_cases+limitations y anota el `get_catalog_item` opcional de detalle para T7. |
+| 2026-12-02 | 1.14 | Kike (con el Gentleman) | Decisiones de producto de F3 antes de abrir la feature (RF10): (1) **duración configurable por clase de cita** con **override por ítem** — `service_min`/`onsite_min`/`delivery_min` en `business_profile` son el default y `catalog_items.duration_min` sobrescribe cuando está cargado; (2) **sin overbooking** — dos reservas activas no pueden solaparse para el mismo staff agendable, rechazo semántico y sin escritura; (3) **excepciones en ambas direcciones** — `hours_exceptions` con bloqueos y ventanas extra, disponible = `semanal ∪ extra − bloqueos` y el bloqueo gana. Criterios de RF10 ampliados de 6 a 9; §3 actualizado (business_profile, catalog_items, bookings). |
 | 2026-11-27 | 1.12 | Kike (con el Gentleman) | Acceso remoto al panel: Tailcat (`github.com/tailscale/tailcat` — túneles WireGuard userspace de Tailscale, sin cuentas, root ni puertos entrantes) agregada como receta opt-in **recomendada para staff sin SSH** (§3.2, §3.3, RF21, F6, R6, §9.1); la dirección es bearer capability → la receta obliga `--allow` de claves de cliente y canal privado; evolución futura documentada: embeber la librería Go como modo de túnel del panel, condicionada al vencimiento de la asunción §3.3. |
 | 2026-11-30 | 1.13 | Kike (con el Gentleman) | **Revisión de la definición de canales (D2 corregida).** El contrato per-sender de §3.8 sigue siendo la arquitectura objetivo, pero la verificación del proyecto de referencia no la respalda: lo probado fue un `X-Caller-Id` **estático** escrito por su propia TUI en la config de Hermes (`internal/admin/hermes.go`), indistinguible del per-sender con un único emisor (self-chat). Hermes v0.23.4 no inyecta identidad por emisor en su cliente MCP (headers solo desde config + `_bearer_auth_headers`); las evoluciones upstream son `NousResearch/hermes-agent#91427` (`params._meta` con el user id de sesión) y `#136010` (metadata de transporte confiable de Telegram). Decisiones del owner (verbatim): «Inicialmente yo había pedido que usemos solo el canal de Whatsapp con el X-Caller-Id que es el que si funciona, el canal de Telegram es opcional y solo funcionaría con el Bot como el proyecto anterior. A este también agregamos el canal email» / «En el proyecto anterior mcp Si conectamos Whatsapp y lo probamos y SI funcinaba correctamente con X-Caller-Id. Luego lo desconectamos porque es mi nro personal y no queria dejarlo ahi. Detente y revisemos la definicion de canales en el PRD». Registrado: (a) **interino para F2** — el bot interno de Telegram del equipo se opera con header estático y operador único (el dueño), verificado end-to-end el 2026-11-30 (20 tools descubiertas, captura de tráfico real con `X-Caller-Id`, conversación de catálogo, allowlist endurecida); receta completa en `docs/pairing.md` §4; (b) **evolución documentada** — inyección per-sender con `request_contact` y binding por `telegram_user_id` con aprobación del Owner/Admin (D6 + Q33b); (c) **canales de clientes (WhatsApp/e-mail) condicionados al inyector per-sender** — no operables hasta entonces. Los RF no cambian: RF19 sigue siendo el objetivo y la corrección vive en la dependencia y en `docs/pairing.md`. |

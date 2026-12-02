@@ -209,6 +209,42 @@ var migrations = []migration{
 		},
 		seeds: workflowSeedStatements(),
 	},
+	{
+		// Migration 6: bookings on bookable staff (RF10, PRD §3.7) — the F3 schema.
+		//
+		// Additive only: the two bookable-staff columns of accounts (is_bookable,
+		// buffer_min), three new tables (weekly availability, exceptions in both
+		// directions, and the appointments themselves) plus the four nullable
+		// duration columns of business_profile. Every table references rows that
+		// exist since migration 1 (accounts, clients, catalog_items), so the step has
+		// no ordering constraint beyond its own creation order; the accounts ALTERs
+		// still run first because the rest of the feature keys on "who is bookable"
+		// and on the staff's buffer.
+		//
+		// What the file deliberately does NOT express: the no-overbooking rule ("dos
+		// reservas activas no pueden solaparse para el mismo staff agendable"). It is
+		// a range exclusion over a filtered subset — SQLite has no exclusion
+		// constraint — so it is enforced by the insert of the booking store inside one
+		// transaction (domain.BookingStore contract, T3), which reports the collision
+		// and writes nothing. The file makes every input that check needs storable
+		// and indexable.
+		version: 6,
+		statements: []string{
+			ddlAccountsIsBookable,
+			ddlAccountsBufferMin,
+			ddlSchedules,
+			ddlHoursExceptions,
+			ddlHoursExceptionsAccountDateIndex,
+			ddlBookings,
+			ddlBookingsAccountStartIndex,
+			ddlBookingsClientIndex,
+			ddlBookingsStateIndex,
+			ddlBusinessProfileServiceMin,
+			ddlBusinessProfileOnsiteMin,
+			ddlBusinessProfileDeliveryMin,
+			ddlBusinessProfileDefaultDeliveryMin,
+		},
+	},
 }
 
 // Timestamps: ISO-8601 UTC with millisecond precision. Lexicographic order
@@ -220,10 +256,12 @@ const timestampDefault = `strftime('%Y-%m-%dT%H:%M:%fZ','now')`
 // caller resolution (PRD §3.7, §3.8).
 //
 // Deferred columns, and why:
-//   - is_bookable (INTEGER) and buffer_min (INTEGER) — F3 (bookings): they only
-//     mean something once schedules and the slot calculation exist.
 //   - telegram_pending — future Telegram binding by telegram_user_id with
 //     Owner/Admin approval; F1 resolves the internal bot by phone.
+//
+// The two bookable-staff columns of RF10 (is_bookable, buffer_min) are NOT
+// deferred any more: they arrived with migration 6 (F3) and are added by their
+// own ALTERs in that step, never by editing this declaration.
 //
 // password_hash is nullable on purpose: the column exists in F1 so the schema
 // is stable, but only F4's `setup --create-owner` writes an argon2id hash. A
@@ -303,8 +341,12 @@ CREATE UNIQUE INDEX clients_email_lower_uniq ON clients (lower(email))`
 //   - messenger_platform, messenger_id — channel pairing config lives in
 //     Hermes' runtime configuration; the F6 install documentation owns it, and
 //     its CHECK enum would be dead weight until then.
-//   - default_delivery_min — F3 (delivery bookings): it is the duration window
-//     of a delivery booking, which does not exist before bookings do.
+//
+// The per-class appointment durations (service_min/onsite_min/delivery_min) and
+// their compatibility alias default_delivery_min arrived with migration 6 (F3,
+// RF10): they are the default duration of each booking class and mean nothing
+// before bookings exist. Like every later column of this table, they are added
+// by their own ALTER and never by editing this step.
 const ddlBusinessProfile = `
 CREATE TABLE business_profile (
     id                 INTEGER PRIMARY KEY CHECK (id = 1),
@@ -932,3 +974,229 @@ func flagInt(flag bool) any {
 	}
 	return 0
 }
+
+// --- F3: bookings on bookable staff (migration 6, RF10) ---------------------
+//
+// RF10 (PRD §3.7) gives a bookable staff account weekly availability, exceptions
+// in both directions and an optional buffer between appointments, and turns a
+// client's appointment into a row. Three tables and four nullable profile
+// columns; no seed data, because availability is configured by the business and
+// never shipped with the binary.
+//
+// The slot arithmetic itself is domain code (T2: `semanal ∪ ventanas extra −
+// bloqueos`): the file only has to make every fact it needs storable and every
+// invariant it cannot compute checkable.
+
+// ddlAccountsIsBookable adds the staff flag RF10 keys the whole feature on:
+// "staff con `is_bookable` tiene horarios semanales, excepciones y `buffer_min`
+// opcional". A non-bookable account (the default) can still be assigned tickets;
+// it simply has no agenda, so no schedule, no exception and no booking names it.
+//
+// It is an integer flag with the schema's usual 0/1 CHECK rather than a nullable
+// boolean, so every row has an answer: an account configured before F3 is not
+// bookable until someone says so, which is the fail-closed direction of a
+// migration that adds a capability to existing rows.
+const ddlAccountsIsBookable = `
+ALTER TABLE accounts ADD COLUMN is_bookable INTEGER NOT NULL DEFAULT 0 CHECK (is_bookable IN (0, 1))`
+
+// ddlAccountsBufferMin adds the optional buffer between appointments (RF10:
+// "traslado/preparación entre reservas"). NULL means "no buffer configured" and 0
+// is an explicit "no gap needed", which is why the column is nullable instead of
+// defaulted to zero.
+//
+// It belongs to the staff and not to a schedule window: the same person needs the
+// same preparation time between any two appointments. The 1440-minute bound is one
+// day — a longer buffer would make every slot of every day unreachable.
+const ddlAccountsBufferMin = `
+ALTER TABLE accounts ADD COLUMN buffer_min INTEGER CHECK (buffer_min IS NULL OR (buffer_min BETWEEN 0 AND 1440))`
+
+// ddlSchedules is the weekly availability of one bookable staff account: one row
+// per opening window, repeated for each weekday it applies to.
+//
+//   - weekday is 0..6 with 0 = DOMINGO — the numbering time.Weekday uses, so the
+//     domain never re-maps it: 0 domingo, 1 lunes, … 6 sábado.
+//   - start_min / end_min are minutes since midnight of that weekday, so one
+//     window is the half-open interval [start_min, end_min). The start must fall
+//     inside the day (< 1440) and the end may be 1440, which is how "hasta las
+//     24:00" is stored. end_min > start_min makes a zero-length or inverted
+//     window unstorable.
+//   - The PRIMARY KEY (account_id, weekday, start_min) carries the set semantics
+//     the membership table uses: one account cannot open the same weekday twice
+//     at the same minute, so the weekly schedule is saved as a whole (delete +
+//     insert inside one transaction) without a duplicated row surviving anywhere.
+//     There is no surrogate id because nothing references a schedule row, and no
+//     timestamps because a row's whole content is the window it opens.
+//   - ON DELETE CASCADE: a schedule IS the account's availability, so it is
+//     meaningless once the account is gone.
+//
+// The optional buffer between appointments (RF10) is NOT here: it belongs to the
+// staff (accounts.buffer_min), not to one window.
+const ddlSchedules = `
+CREATE TABLE schedules (
+    account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    weekday    INTEGER NOT NULL CHECK (weekday BETWEEN 0 AND 6),
+    start_min  INTEGER NOT NULL CHECK (start_min >= 0 AND start_min < 1440),
+    end_min    INTEGER NOT NULL CHECK (end_min <= 1440),
+    PRIMARY KEY (account_id, weekday, start_min),
+    CHECK (end_min > start_min)
+)`
+
+// ddlHoursExceptions is RF10's "excepciones en ambas direcciones":
+//
+//   - kind 'bloqueo' CLOSES a range the weekly schedule opened (vacaciones, un
+//     feriado);
+//   - kind 'extra' OPENS a range the weekly schedule did not cover (un sábado
+//     especial).
+//
+// The available time of a day is `horario semanal ∪ ventanas extra − bloqueos`,
+// and on overlap THE BLOCK WINS. The union/subtraction is the domain's job (T2);
+// the file only has to keep every exception storable without inventing meaning,
+// which is why both directions share one table and one range shape.
+//
+//   - start_date / end_date are inclusive calendar dates (YYYY-MM-DD). A
+//     single-day exception repeats the date in both columns, so no reader has to
+//     special-case a NULL end. The GLOB check pins the shape the lexicographic
+//     range comparison and the domain's date arithmetic rely on; an impossible
+//     but well-formed date (2026-02-31) is rejected by domain.HoursException
+//     instead of by a second copy of the calendar here.
+//   - start_min / end_min are the optional window, in the same minutes-since-
+//     midnight scale as schedules. Both NULL means THE WHOLE DAY, which only a
+//     block may be: an extra with no window would open nothing.
+//   - ON DELETE CASCADE for the same reason as schedules.
+//
+// Blocks win by rule, not by storage order: two exceptions may legitimately
+// overlap (an extra inside a blocked vacation), and the slot calculation resolves
+// the conflict toward the block.
+const ddlHoursExceptions = `
+CREATE TABLE hours_exceptions (
+    id         TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
+    account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL CHECK (kind IN ('bloqueo','extra')),
+    start_date TEXT NOT NULL CHECK (start_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+    end_date   TEXT NOT NULL CHECK (end_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+    start_min  INTEGER CHECK (start_min IS NULL OR (start_min >= 0 AND start_min < 1440)),
+    end_min    INTEGER CHECK (end_min IS NULL OR (end_min > 0 AND end_min <= 1440)),
+    created_at TEXT NOT NULL DEFAULT (` + timestampDefault + `),
+    updated_at TEXT NOT NULL DEFAULT (` + timestampDefault + `),
+    CHECK (end_date >= start_date),
+    CHECK ((start_min IS NULL) = (end_min IS NULL)),
+    CHECK (start_min IS NULL OR end_min > start_min),
+    CHECK (kind = 'bloqueo' OR (start_min IS NOT NULL AND end_min IS NOT NULL))
+)`
+
+// ddlHoursExceptionsAccountDateIndex serves the only exception read there is: the
+// exceptions of one account that touch a date window (the day the slots of a
+// booking request are computed for).
+const ddlHoursExceptionsAccountDateIndex = `
+CREATE INDEX hours_exceptions_account_date_idx ON hours_exceptions (account_id, start_date)`
+
+// ddlBookings is one appointment (PRD §3.7 `bookings`, RF10).
+//
+//   - kind is the closed RF10 vocabulary: 'servicio' (presencial, at the
+//     business), 'domicilio' (technical assistance at the client's place) and
+//     'delivery' (a sold item delivered inside a business window).
+//   - starts_at / ends_at are ISO-8601 UTC instants in the schema's own format
+//     (millisecond precision, trailing Z), so lexicographic order equals
+//     chronological order and the overlap query of the store compares text. The
+//     domain rejects any instant that is not UTC for exactly that reason.
+//   - state is the closed vocabulary of RF10: 'activa' occupies its window,
+//     'cancelada' frees it again, and 'reprogramada' marks a row that was
+//     superseded by a reschedule (it keeps its original window as history and
+//     never blocks: only an active booking collides). A superseded row is never
+//     reused — a later reschedule supersedes the current active row — so the
+//     'reprogramada' rows of one appointment form its chain of history.
+//   - address is mandatory for 'domicilio' and 'delivery' and FORBIDDEN for
+//     'servicio', which happens at the business: a service appointment that
+//     carried a client address would be a domicilio with the wrong kind. The
+//     CHECK trims before comparing, so a blank string is not "an address".
+//   - lat / lng are the optional coordinates FROZEN from a location the client
+//     shared over WhatsApp (RF10: "la live location nunca se almacena"). They
+//     travel as a pair and only with an address, because a lone latitude cannot
+//     describe where the staff has to go.
+//   - catalog_item_id is the optional context item (RF10: a delivery "ítem
+//     vendido como contexto"). ON DELETE SET NULL: the item is context, so
+//     removing it from the catalogue must never delete an appointment.
+//   - client_id and account_id are ON DELETE RESTRICT, mirroring tickets: a
+//     client is merged (merge_clients), never deleted, and the bookable staff an
+//     appointment was made with is history that must not vanish under it.
+//   - The duration of a booking is its [starts_at, ends_at) window; it is
+//     resolved when the booking is created (RF10: the item's duration_min
+//     overrides the class default of business_profile) and is therefore not a
+//     column: storing it twice would let the two disagree.
+//
+// The no-overbooking rule is NOT a constraint of this table (see migration 6):
+// it is a range exclusion over the active subset, enforced by the store's insert
+// inside one transaction.
+const ddlBookings = `
+CREATE TABLE bookings (
+    id              TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
+    client_id       TEXT NOT NULL REFERENCES clients (id) ON DELETE RESTRICT,
+    account_id      TEXT NOT NULL REFERENCES accounts (id) ON DELETE RESTRICT,
+    kind            TEXT NOT NULL CHECK (kind IN ('servicio','domicilio','delivery')),
+    starts_at       TEXT NOT NULL,
+    ends_at         TEXT NOT NULL,
+    state           TEXT NOT NULL DEFAULT 'activa' CHECK (state IN ('activa','cancelada','reprogramada')),
+    address         TEXT,
+    lat             REAL CHECK (lat IS NULL OR (lat >= -90 AND lat <= 90)),
+    lng             REAL CHECK (lng IS NULL OR (lng >= -180 AND lng <= 180)),
+    catalog_item_id TEXT REFERENCES catalog_items (id) ON DELETE SET NULL,
+    notes           TEXT,
+    created_at      TEXT NOT NULL DEFAULT (` + timestampDefault + `),
+    updated_at      TEXT NOT NULL DEFAULT (` + timestampDefault + `),
+    CHECK (ends_at > starts_at),
+    CHECK (kind <> 'servicio' OR address IS NULL),
+    CHECK (kind = 'servicio' OR (address IS NOT NULL AND length(trim(address)) > 0)),
+    CHECK ((lat IS NULL) = (lng IS NULL)),
+    CHECK (lat IS NULL OR (address IS NOT NULL AND length(trim(address)) > 0))
+)`
+
+// ddlBookingsAccountStartIndex serves both reads the slot calculation performs:
+// "the active bookings of this staff inside the window" (the overlap guard and
+// the occupancy of a day) and "this staff's agenda, in time order" (RF10: "agenda
+// legible por el propio staff").
+const ddlBookingsAccountStartIndex = `
+CREATE INDEX bookings_account_start_idx ON bookings (account_id, starts_at)`
+
+// ddlBookingsClientIndex serves the client's own history and its agenda, in time
+// order.
+const ddlBookingsClientIndex = `
+CREATE INDEX bookings_client_idx ON bookings (client_id, starts_at)`
+
+// ddlBookingsStateIndex serves the state filter of every booking read: the
+// occupancy query only looks at 'activa', and the lists separate cancelled and
+// rescheduled history from what is still on the calendar.
+const ddlBookingsStateIndex = `
+CREATE INDEX bookings_state_idx ON bookings (state, starts_at)`
+
+// The per-class appointment durations of RF10 (business_profile). Each class has
+// its own default and the item may override it when the provider carries a
+// duration, so the class default is configuration, not a constant.
+//
+// A missing (NULL) value means "this class is not configured", which the domain
+// reports as a rejection when a booking of that class is attempted; it never
+// means zero minutes. The upper bound is one day, the bound
+// domain.MaxBookingDurationMin enforces in Go (a booking is a day-shaped window,
+// so a class default longer than a day is a typo that could never fit).
+const ddlBusinessProfileServiceMin = `
+ALTER TABLE business_profile ADD COLUMN service_min INTEGER CHECK (service_min IS NULL OR (service_min BETWEEN 1 AND 1440))`
+
+// ddlBusinessProfileOnsiteMin is the default duration of a 'domicilio' booking
+// (technical assistance, which travels).
+const ddlBusinessProfileOnsiteMin = `
+ALTER TABLE business_profile ADD COLUMN onsite_min INTEGER CHECK (onsite_min IS NULL OR (onsite_min BETWEEN 1 AND 1440))`
+
+// ddlBusinessProfileDeliveryMin is the default window of a 'delivery' booking.
+const ddlBusinessProfileDeliveryMin = `
+ALTER TABLE business_profile ADD COLUMN delivery_min INTEGER CHECK (delivery_min IS NULL OR (delivery_min BETWEEN 1 AND 1440))`
+
+// ddlBusinessProfileDefaultDeliveryMin keeps the column name the pre-F3 data
+// model reserved for the delivery window (PRD §3.7: "default_delivery_min queda
+// como alias de compatibilidad de delivery_min").
+//
+// It is stored, never derived, and it is NOT a second source of truth: the read
+// of the delivery default prefers delivery_min and falls back to this alias when
+// delivery_min is NULL (domain.BookingProfileStore documents the fold). Writing
+// the alias is only the compatibility path; a new configuration writes
+// delivery_min.
+const ddlBusinessProfileDefaultDeliveryMin = `
+ALTER TABLE business_profile ADD COLUMN default_delivery_min INTEGER CHECK (default_delivery_min IS NULL OR (default_delivery_min BETWEEN 1 AND 1440))`

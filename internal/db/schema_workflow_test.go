@@ -73,8 +73,12 @@ func TestMigrationV5ConvertsConsultaTickets(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = upgraded.Close() })
 
-	if got := queryValue(t, upgraded, `SELECT MAX(version) FROM schema_migrations`); got != "5" {
-		t.Fatalf("versión aplicada = %s, se esperaba 5", got)
+	// The head is compared against the last known step instead of a literal, so the
+	// intent of this test — the production entry point applies EVERY pending step
+	// over a real v4 file, not just the one it pins — survives the next migration
+	// (F3's migration 6 was the first one to move it).
+	if got, want := queryValue(t, upgraded, `SELECT MAX(version) FROM schema_migrations`), strconv.Itoa(migrations[len(migrations)-1].version); got != want {
+		t.Fatalf("versión aplicada = %s, se esperaba %s", got, want)
 	}
 
 	// PRD §3.7 / S9: 'consulta' es nuevo → atendido → resuelto. La plantilla debe
