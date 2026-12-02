@@ -70,7 +70,7 @@ excepciones en ambas direcciones. PRD 1.14.
 
 | ID | Specs | Work unit | Commit |
 |---|---|---|---|
-| T1 | S1, S2 | migración v6 + dominio: `bookings`, `schedules`, `hours_exceptions` (bloqueo/extra), minutos por clase en `business_profile`; entidades con `Validate`, ports de repositorio | — |
+| T1 | S1, S2 | migración v6 + dominio: `bookings`, `schedules`, `hours_exceptions` (bloqueo/extra), minutos por clase en `business_profile`; entidades con `Validate`, ports de repositorio | 4 slices: `a81cf79` (PRD 1.14 + este doc) · `b00f4b1` (migración v6) · `aecf9eb` (entidad `Booking`) · `3d44319` (schedules, excepciones, duración efectiva, ports) |
 | T2 | S1 | cálculo de slots (dominio puro): `semanal ∪ extra − bloqueos`, `buffer_min`, duración efectiva (clase, con override del ítem); tabla de casos de borde | — |
 | T3 | S1 | use cases: crear/cancelar/reprogramar con la invariante de no-solapamiento (rechazo semántico, sin escritura), resolución por staff o por área (earliest-slot / round-robin), doble RBAC | — |
 | T4 | S1 | tools MCP de reservas: `get_availability`, `create_booking`, `cancel_booking`, `reschedule_booking`, `list_agenda` + wiring y mapa RBAC | — |
@@ -91,3 +91,26 @@ excepciones en ambas direcciones. PRD 1.14.
   `business_profile` y agrega FKs desde `bookings`) + item 3 (los tools MCP de reservas son
   contrato que Hermes consume)`. Verificación: migración testeada sobre DB v5 real, tests por
   capa, verifier independiente y review nativo por work unit.
+- **L4** — T1 entregado en **4 slices** (2.336 líneas autoradas en total: el unit de
+  migración + dominio no entra en un slice de ~400 líneas, y separar cada concepto de sus
+  tests dejaría commits sin evidencia). Cortes: (1) PRD 1.14 + este documento; (2) migración
+  v6 (schema + invariantes de tabla + migración sobre archivo v5 real + la aserción del head
+  vuelta head-proof); (3) entidad `Booking` con sus validaciones y tabla de casos; (4)
+  `ScheduleEntry`/`HoursException`/`EffectiveDuration` y los tres ports de repositorio. RED
+  observado en cada slice: `falta la tabla "schedules"/"hours_exceptions"/"bookings"`,
+  `no such table: bookings`, `no such column: default_delivery_min`, y el paquete `domain`
+  fallando el build con `undefined: Booking`. GREEN del bar completo: `gofmt` limpio,
+  `go vet` limpio, `golangci-lint 0 issues`, `go build` ok, `go test -race ./...` verde en los
+  8 paquetes (319 PASS, 0 FAIL).
+- **L5** — Dos hallazgos del worker que cambiaron el alcance, confirmados por el parent antes
+  de aceptar: (a) `accounts.is_bookable` y `accounts.buffer_min` **no existían** en el schema
+  (solo estaban documentados como diferidos a F3), así que se pliegan en **v6** en lugar de
+  arrastrar una v7; (b) `schema_workflow_test.go` pinneaba el head de migraciones al literal
+  `5` — se volvió head-proof (`migrations[len(migrations)-1].version`) conservando la
+  intención de F2. `default_delivery_min` tampoco existía: se crea en v6 como alias de
+  compatibilidad de `delivery_min` (se lee sólo cuando `delivery_min` es NULL).
+- **L6** — Contratos que T3 hereda y debe implementar en el adapter, no re-decidir: el
+  no-solapamiento se enforca en el write (sólo filas `activa` colisionan) y reprogramar
+  supersede la fila vieja a `reprogramada` e inserta una nueva `activa`, de modo que
+  cancelar libera el slot y la historia no se reutiliza. `buffer_min` acepta hasta 1440, lo
+  que por configuración haría inalcanzable un día entero: es política de T2/T5, no de schema.
