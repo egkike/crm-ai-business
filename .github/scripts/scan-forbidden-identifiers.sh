@@ -18,6 +18,18 @@
 #      literal — bare OR QUOTED — fails. Only empty values, ${VAR} and <...>
 #      placeholders are allowed. Channel credentials never belong in a repo.
 #
+# Every accepted assignment form is classified: `KEY=value`, `KEY = value` and
+# `KEY="value"` all reach the ban (a spaced assignment is the most common
+# env-file shape), placeholders stay valid behind indentation and inline
+# comments, and full-line comments are scanned too — a real literal hidden in a
+# comment is still a commit (review advisories R1-comment-skip-gap, R3-001,
+# R3-002 of review-fdd47ebfb2131f6d-v12-fix; feature doc
+# odd/tasks/ci-guard-hardening.md, specs S1-S4).
+#
+# Contract pinned by .github/scripts/test-scan-forbidden-identifiers.sh: the
+# required `ci` job runs that self-test before this scan, so a regex edit here
+# cannot silently lose a detection or invent a false positive.
+#
 # The repo's fake demo identities (e.g. the masked +54…2740 form, demo
 # numbers, dueno@example.com) are not in the hash blocklist and pass.
 
@@ -36,6 +48,15 @@ ALLOW_LITERALS=(
 fail=0
 
 hash_of() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+
+# Strip surrounding whitespace from a value (S2: `KEY = ${VAR}` and indented
+# placeholders are valid env-file forms, not literals).
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
 
 is_forbidden() {
   local value="$1" h
@@ -75,11 +96,13 @@ for f in "${files[@]}"; do
   done < <(grep -hoE '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}' "$f" 2>/dev/null \
     | tr '[:upper:]' '[:lower:]' | sort -u || true)
 
-  # --- 3. Telegram bot usernames (case-insensitive, lowercased before
-  #      hashing — review finding R3-005) ---
+  # --- 3. Telegram bot usernames (case-insensitive) ---
   while IFS= read -r bot; do
-    [[ "$bot" == "botfather" ]] && continue
-    if is_forbidden "$bot"; then
+    # Normalize locally: the skip must not depend on the order of the upstream
+    # pipe (review R3-002 / spec S3).
+    bot_lc="$(tr '[:upper:]' '[:lower:]' <<<"${bot#@}")"
+    [[ "$bot_lc" == "botfather" ]] && continue
+    if is_forbidden "$bot_lc"; then
       note_failure "Forbidden bot username (hash match) in ${f}"
     fi
   done < <(grep -hoiE '@?[a-zA-Z0-9_]{5,}bot\b' "$f" 2>/dev/null | sed 's/^@//' \
@@ -99,15 +122,16 @@ for f in "${files[@]}"; do
   #      *_token / token, or one of the allowlist/channel keys — this excludes
   #      false positives like max_tokens=4096 or num_tokens=200 (plural,
   #      review finding R3-001). Keys match with or without the TELEGRAM_
-  #      prefix, case-insensitive (R3-003); full-line comments are skipped
-  #      (R3-003) — real ids in comments are still caught by the hash/token
-  #      sections above. QUOTED literals are real values and FAIL (R1);
-  #      only empty, ${VAR} and <...> placeholders pass. ---
+  #      prefix, case-insensitive (R3-003). FULL-LINE COMMENTS ARE SCANNED
+  #      (review advisory R1-comment-skip-gap / spec S1): a real literal in a
+  #      comment is just as committed as one in an assignment. The feeder
+  #      accepts spaces around '=' so `KEY = value` cannot slip past (spec S4),
+  #      and the value is normalized before the placeholder test: an inline
+  #      comment and the surrounding whitespace are dropped first, so
+  #      `KEY=  # reason` and an indented `${VAR}` stay valid (spec S2).
+  #      QUOTED literals are real values and FAIL (R1); only empty, ${VAR} and
+  #      <...> placeholders pass. ---
   while IFS= read -r line; do
-    # Skip full-line comments: documentation examples, not config.
-    if [[ "$line" =~ ^[[:space:]]*# ]]; then
-      continue
-    fi
     key="${line%%=*}"
     key="${key//[[:space:]]/}"
     key_lc="$(tr '[:upper:]' '[:lower:]' <<<"$key")"
@@ -115,15 +139,21 @@ for f in "${files[@]}"; do
       continue
     fi
     value="${line#*=}"
+    # A trailing comment is documentation, not a value. Drop it only when it
+    # starts after whitespace, so a literal that itself contains '#' keeps its
+    # tail and stays visible to the ban.
+    value="${value%%[[:space:]]#*}"
+    value="$(trim "$value")"
     # Strip ALL leading/trailing quote characters, however nested
     # (review finding R3-002).
     while [[ "$value" == \"* || "$value" == \'* ]]; do value="${value:1}"; done
     while [[ "$value" == *\" || "$value" == *\' ]]; do value="${value%?}"; done
+    value="$(trim "$value")"
     if [[ -z "$value" || "$value" == \$* || "$value" == \<* ]]; then
       continue
     fi
     note_failure "Real channel credential/config assignment in ${f}: keys must reference \${VAR} placeholders, never literal values"
-  done < <(grep -hiE '(telegram_)?[A-Za-z0-9_]*(token|allowed_users|home_channel|allowed_chat_id)[[:space:]]*=[^[:space:]]' "$f" 2>/dev/null || true)
+  done < <(grep -hiE '(telegram_)?[A-Za-z0-9_]*(token|allowed_users|home_channel|allowed_chat_id)[[:space:]]*=[[:space:]]*' "$f" 2>/dev/null || true)
 
   # --- 6. Telegram token shape (id:AA...) anywhere ---
   if grep -qE '[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}' "$f" 2>/dev/null; then

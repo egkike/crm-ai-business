@@ -388,9 +388,13 @@ Unlike the predecessor, this project has an authenticated web panel. Enforced pa
   tracked tree and hash-compares against `.github/forbidden-hashes.txt` (hashes only —
   adding a new banned identifier means appending its sha256 there, never the literal),
   plus structural bans on real `TELEGRAM_*_TOKEN`/`ALLOWED_USERS`-style assignments. A
-  detection fails the required `ci` check and blocks the merge. To add a NEW real identifier
-  to the blocklist: `printf '%s' "<valor>" | sha256sum`, append the hash with a descriptive
-  comment, never typing the value into any committed file.
+  detection fails the required `ci` check and blocks the merge. Its regexes are pinned by
+  `.github/scripts/test-scan-forbidden-identifiers.sh`, which the same job runs first: every
+  fixture is generated at runtime in a throwaway sandbox, so the self-test holds no literal
+  either — edit the guard and that matrix must stay green (no lost detection, no placeholder
+  form turned into a false positive; feature doc `odd/tasks/ci-guard-hardening.md`). To add a
+  NEW real identifier to the blocklist: `printf '%s' "<valor>" | sha256sum`, append the hash
+  with a descriptive comment, never typing the value into any committed file.
 
 - ❌ NEVER hardcode credentials; secrets live in `.env` (never committed) with a
   `.env.example` template.

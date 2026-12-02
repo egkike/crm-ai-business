@@ -68,6 +68,13 @@ jobs:
       - name: go test ceiling probe (no -race)
         run: go test -count=1 -run '^TestScaleCeiling$' -v ./internal/db
 
+      # The guard's own contract is pinned by a self-test (feature doc
+      # odd/tasks/ci-guard-hardening.md): every fixture is generated at runtime
+      # inside a throwaway `git init` sandbox, so no credential literal lives in
+      # this tree and a regex edit cannot silently lose a detection.
+      - name: forbidden identifiers guard self-test
+        run: bash .github/scripts/test-scan-forbidden-identifiers.sh
+
       # The owner's real test identities (phone, email, telegram ids, bot
       # credentials) must never be committed: this scan extracts every
       # phone/email/bot-username/credential-shaped candidate from the tracked
