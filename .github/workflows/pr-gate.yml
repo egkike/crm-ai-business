@@ -20,10 +20,20 @@
 name: pr-gate
 
 on:
-  # pull_request_target takes this definition from the base commit, so PR
-  # edits can never replace the validation steps to bypass the gate. The
-  # steps only read PR/issue metadata via gh; no PR code is checked out.
-  pull_request_target:
+  # REGIME CHANGE (2026-12-02, issue #93): GitHub ships a default Actions event
+  # policy that blocks pull_request_target in PUBLIC repositories. Blocked runs
+  # end in startup_failure with zero jobs and no annotations, so the gate never
+  # produced its required check and every PR was BLOCKED. This repository is
+  # public, so the gate moved to pull_request, which is not blocked.
+  #
+  # TRADE-OFF, stated where it can be read: pull_request runs the workflow file
+  # from the PR's merge commit, so a PR can edit this file and neuter its own
+  # gate. The mitigation is NOT a step in this file (it would fail every
+  # workflow fix, including its own): it is the owner reviewing the diff, plus
+  # the hardened path in issue #93 — an explicit Actions event policy that
+  # allows pull_request_target, or a workflow_run-based gate, which GitHub
+  # always reads from the default branch.
+  pull_request:
     branches: [main]
     types: [opened, edited, synchronize, labeled, unlabeled]
   issues:
