@@ -1157,3 +1157,43 @@ func assertSlots(t *testing.T, got, want []string) {
 		}
 	}
 }
+
+// TestBookingSelectionRejectsStaffAndAreaTogether pins the review finding
+// R3-silent-area-when-staff-set: the carrier documents that the area must be empty when
+// the staff is set, so a request naming both is REFUSED instead of silently dropping one
+// of two explicit arguments.
+func TestBookingSelectionRejectsStaffAndAreaTogether(t *testing.T) {
+	t.Run("create refuses both and writes nothing", func(t *testing.T) {
+		fixture := newBookingFixture(t)
+
+		_, err := fixture.uc.CreateBooking(context.Background(),
+			bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+				Kind:     domain.KindService,
+				StartsAt: at(10, 0),
+				StaffID:  anaStaff,
+				Area:     "ventas",
+			})
+
+		assertSemantic(t, err, usecase.CodeUnknownBookingSelection,
+			"indicá el staff o el área, no los dos: elegí uno de los dos criterios para agendar.")
+		if len(fixture.bookings.rows) != 0 {
+			t.Fatalf("reservas almacenadas = %d, se esperaba ninguna", len(fixture.bookings.rows))
+		}
+	})
+
+	t.Run("availability refuses both", func(t *testing.T) {
+		fixture := newBookingFixture(t)
+
+		_, err := fixture.uc.GetAvailability(context.Background(),
+			bookingCaller(bookingClient, auth.RoleClient), usecase.AvailabilityQuery{
+				Kind:    domain.KindService,
+				StaffID: anaStaff,
+				Area:    "ventas",
+				From:    atTime(9, 0),
+				To:      atTime(17, 0),
+			})
+
+		assertSemantic(t, err, usecase.CodeUnknownBookingSelection,
+			"indicá el staff o el área, no los dos: elegí uno de los dos criterios para agendar.")
+	})
+}

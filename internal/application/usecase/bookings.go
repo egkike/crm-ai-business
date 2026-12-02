@@ -525,6 +525,19 @@ func (uc *Bookings) effectiveDuration(ctx context.Context, kind domain.BookingKi
 	return domain.EffectiveDuration(kind, classMinutes, itemDurationMin)
 }
 
+// staffAndAreaConflicting reports a request that names an explicit staff AND an area at
+// once. The carrier documents "must be empty when StaffID is set"; without this guard the
+// precedence would silently discard one of two explicit arguments and the caller could
+// never learn which one won (review finding R3-silent-area-when-staff-set).
+func staffAndAreaConflicting(staffID, area string) bool {
+	return strings.TrimSpace(staffID) != "" && strings.TrimSpace(area) != ""
+}
+
+func conflictingSelectionError() error {
+	return newSemanticError(CodeUnknownBookingSelection,
+		"indicá el staff o el área, no los dos: elegí uno de los dos criterios para agendar.")
+}
+
 // resolveStaff answers WHICH bookable staff takes the appointment.
 func (uc *Bookings) resolveStaff(
 	ctx context.Context,
@@ -532,6 +545,9 @@ func (uc *Bookings) resolveStaff(
 	startsAt, endsAt string,
 	durationMin int,
 ) (string, error) {
+	if staffAndAreaConflicting(request.StaffID, request.Area) {
+		return "", conflictingSelectionError()
+	}
 	if staffID := strings.TrimSpace(request.StaffID); staffID != "" {
 		if _, found, err := uc.deps.Staff.BookableStaff(ctx, staffID); err != nil {
 			return "", fmt.Errorf("reservas: verificar el staff agendable: %w", err)
@@ -839,6 +855,9 @@ func (uc *Bookings) GetAvailability(ctx context.Context, caller auth.Caller, que
 // availabilityCandidates resolves the staff the availability is computed for: the
 // explicit bookable account, or the area's bookable members in rotation order.
 func (uc *Bookings) availabilityCandidates(ctx context.Context, query AvailabilityQuery) ([]string, error) {
+	if staffAndAreaConflicting(query.StaffID, query.Area) {
+		return nil, conflictingSelectionError()
+	}
 	if staffID := strings.TrimSpace(query.StaffID); staffID != "" {
 		if _, found, err := uc.deps.Staff.BookableStaff(ctx, staffID); err != nil {
 			return nil, fmt.Errorf("reservas: verificar el staff agendable: %w", err)
