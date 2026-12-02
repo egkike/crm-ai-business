@@ -309,6 +309,25 @@ by agents. Issues follow the ask-first protocol:
   the ruleset existed; from ruleset activation on, every change — documentation included
   — travels by issue-linked pull request.
 
+### The Actions event-policy regime (2026-12-02, issue #93)
+
+GitHub ships a default **Actions event policy** that blocks `pull_request_target` in PUBLIC
+repositories. A blocked run ends in `startup_failure` with **zero jobs and no annotations**, so
+it produces **no check run**: a required check defined by such a workflow leaves every PR
+`BLOCKED` while `ci` (which uses `pull_request`) stays green. This repository is public, so:
+
+- `pr-gate.yml` runs on **`pull_request`** and keeps enforcing the three conditions. The
+  trade-off is explicit in its header: the file now comes from the PR's merge commit, so a PR
+  can edit its own gate; the mitigation is the owner reading the diff, not a step in the same
+  file (a "PR must not touch workflows" guard would fail every workflow fix, including its
+  own).
+- `close-unsolicited-prs.yml` stays on `pull_request_target` and is **inert** while the event
+  is blocked: it needs a write token to close fork PRs, which `pull_request` does not grant
+  for forks.
+- The hardened path (either an explicit event policy that allows `pull_request_target`, or a
+  `workflow_run`-based gate, which GitHub always reads from the default branch) is tracked in
+  issue #93.
+
 ### The main-ci-gate ruleset
 
 The ruleset (id **28186137** — environment-specific: if the ruleset is ever recreated,
