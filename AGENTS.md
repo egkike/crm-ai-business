@@ -328,12 +328,18 @@ without a bypass. The accepted cost is the third column — a PR from this repos
 `pr-gate.yml`. The owner reviews that file; the repo is single-owner, which is what makes the
 trade tolerable.
 
-**To get the un-editable gate back (owner action, no API exists — `actions/permissions/events`
-and the org endpoints answer 404):** create an **Actions event policy that explicitly allows
-`pull_request_target`** in the repository's Actions settings, then move `pr-gate.yml` back to
-`pull_request_target` (the job's `if:` already accepts both names). `close-unsolicited-prs.yml`
-stays on `pull_request_target` and is inert until then: closing a fork PR needs a write token,
-which `pull_request` does not grant for forks.
+**The un-editable gate cannot be recovered in this repository (verified 2026-12-02, issue
+#100).** GitHub exposes the event policy only where the Actions settings page renders one; this
+repository's page offers Actions permissions, retention, fork-PR approval and workflow
+permissions — no event policy — and both `actions/permissions/events` and the org endpoints
+answer 404. So `pull_request` is the **permanent** shape of this gate, not a stopgap: the
+self-edit surface in the third column is accepted, and the control that carries it is the owner
+reading `pr-gate.yml` in the diff of any PR that touches it. Revisit only if GitHub exposes the
+policy for personal repositories, or if the repository moves to an organization or plan that
+does; then move `pr-gate.yml` back to `pull_request_target` (the job's `if:` already accepts
+both names). `close-unsolicited-prs.yml` stays on `pull_request_target` and is inert for the
+same reason: closing a fork PR needs a write token, which `pull_request` does not grant for
+forks.
 
 ### The main-ci-gate ruleset
 
