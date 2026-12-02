@@ -29,6 +29,12 @@ const (
 	// MinutesPerDay is the exclusive upper bound of a start minute and the
 	// inclusive upper bound of an end minute: an entry may open at 23:59 and close
 	// at 24:00 (1440), which is how "hasta las 24:00" is expressed.
+	//
+	// It is the ONE definition of "a day, in minutes" in the domain: the weekly
+	// windows and the exception windows are measured with it, the duration bound of
+	// a booking derives from it (MaxBookingDurationMin), the buffer bound of a staff
+	// account uses it, and the schema's 1..1440 and 0..1440 CHECKs of
+	// business_profile and accounts.buffer_min mirror it. Nothing restates 1440.
 	MinutesPerDay = 24 * 60
 
 	// exceptionDateLayout is the only accepted calendar-date shape (YYYY-MM-DD).

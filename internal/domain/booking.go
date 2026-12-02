@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 )
 
 // Booking is one appointment between a client and a bookable staff account
@@ -38,10 +37,13 @@ type Booking struct {
 	// which profile default applies.
 	Kind BookingKind
 
-	// StartsAt and EndsAt are the window of the appointment as ISO-8601 UTC
-	// instants (the schema's format: millisecond precision, trailing Z). UTC is
-	// enforced, not normalized: the overlap query compares the stored text, so
-	// lexicographic order has to equal chronological order.
+	// StartsAt and EndsAt are the window of the appointment in the canonical
+	// stored form (InstantLayout: UTC, millisecond precision, trailing Z). The
+	// canonical form is ENFORCED, not normalized: the overlap query compares the
+	// stored text, so lexicographic order has to equal chronological order, and an
+	// entity that silently rewrote what it was given would hide the caller's bug
+	// until the first double booking. A caller holding another spelling of the same
+	// moment normalizes it first with NormalizeInstant.
 	StartsAt string
 	EndsAt   string
 
@@ -167,7 +169,13 @@ func (s BookingState) Label() string {
 // availability), so a duration longer than a day cannot be scheduled anywhere —
 // it is a typo, and accepting it would silently configure an appointment no slot
 // can ever hold. The bound is inclusive on both ends: 1 and 1440 are valid.
-const MaxBookingDurationMin = 24 * 60
+//
+// It has exactly ONE definition in Go: MinutesPerDay, the same constant the
+// weekly windows and the exception windows are measured with and the number the
+// schema's 1..1440 CHECKs of business_profile pin. Deriving it instead of writing
+// 24*60 again is what keeps the Go bound and those CHECKs from drifting apart
+// (advisory R2-001 of the T1 review).
+const MaxBookingDurationMin = MinutesPerDay
 
 // The booking validation classes. They are the machine-readable contract a
 // transport (and the F4 panel) branches on; the Spanish prose travels in the
@@ -276,41 +284,34 @@ func (b Booking) validateKindAndState() error {
 	return nil
 }
 
-// validateWindow enforces that the window is two UTC instants that end after
-// they start.
+// validateWindow enforces that the window is two CANONICAL instants that end
+// after they start.
+//
+// The canonical requirement is not cosmetic: the overlap guard compares the stored
+// TEXT, which is only chronological if every writer produced the same shape — the
+// same zone AND the same precision, because "10:00:00.5Z" and "10:00:00.500Z" are
+// the same moment written as two different strings. The tolerance for other
+// spellings lives at the boundary (NormalizeInstant), so a caller that forgot to
+// normalize learns it here, with a Spanish message, instead of at the first double
+// booking.
 func (b Booking) validateWindow() error {
-	starts, err := parseBookingInstant(b.StartsAt)
+	starts, err := parseCanonicalInstant(b.StartsAt)
 	if err != nil {
-		return NewSemanticError(CodeInvalidBookingTime,
-			"el inicio de la reserva no es un instante UTC válido (formato esperado: 2026-01-31T14:00:00.000Z).")
+		return NewSemanticError(CodeInvalidBookingTime, fmt.Sprintf(
+			"el inicio de la reserva no es un instante UTC canónico (formato esperado: %s).",
+			expectedInstantExample))
 	}
-	ends, err := parseBookingInstant(b.EndsAt)
+	ends, err := parseCanonicalInstant(b.EndsAt)
 	if err != nil {
-		return NewSemanticError(CodeInvalidBookingTime,
-			"el fin de la reserva no es un instante UTC válido (formato esperado: 2026-01-31T14:30:00.000Z).")
+		return NewSemanticError(CodeInvalidBookingTime, fmt.Sprintf(
+			"el fin de la reserva no es un instante UTC canónico (formato esperado: %s).",
+			expectedInstantExample))
 	}
 	if !ends.After(starts) {
 		return NewSemanticError(CodeInvalidBookingTime,
 			"la reserva debe terminar después de empezar.")
 	}
 	return nil
-}
-
-// parseBookingInstant parses one stored instant and requires UTC.
-//
-// The UTC requirement is not cosmetic: the overlap guard compares the stored
-// text, which is only chronological if every writer normalized the zone. An
-// offset other than Z is rejected rather than converted, so a caller that forgot
-// to normalize learns it now instead of at the first double booking.
-func parseBookingInstant(value string) (time.Time, error) {
-	parsed, err := time.Parse(time.RFC3339Nano, value)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("instante inválido: %w", err)
-	}
-	if parsed.Location() != time.UTC {
-		return time.Time{}, errors.New("el instante no está en UTC")
-	}
-	return parsed, nil
 }
 
 // validatePlace enforces the address and coordinate rules of the class.
