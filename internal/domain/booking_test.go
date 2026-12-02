@@ -183,6 +183,62 @@ func TestBookingValidateWindow(t *testing.T) {
 	})
 }
 
+// TestBookingValidateWindowRequiresCanonicalInstants pins the acceptance rule of
+// the window after the T1 review (advisory R3-mixed-instant-precision): the entity
+// is a STORED-ROW contract, so it accepts exactly the canonical form (UTC,
+// millisecond precision, trailing Z) and rejects every other spelling of the same
+// moment. The tolerance lives in NormalizeInstant, at the boundary, where the
+// caller's value becomes the text the column will hold.
+func TestBookingValidateWindowRequiresCanonicalInstants(t *testing.T) {
+	// Each value names the canonical noon as a different text, so the rejection can
+	// only be about the shape and never about the moment.
+	nonCanonical := []struct {
+		name  string
+		value string
+	}{
+		{"sin fracción", "2026-12-01T10:00:00Z"},
+		{"fracción de un dígito", "2026-12-01T10:00:00.5Z"},
+		{"fracción de seis dígitos", "2026-12-01T10:00:00.500000Z"},
+		{"offset, aunque el instante sea UTC", "2026-12-01T12:00:00.000+02:00"},
+		{"offset negativo", "2026-12-01T07:00:00.000-03:00"},
+	}
+
+	for _, tc := range nonCanonical {
+		t.Run("inicio "+tc.name+" es rechazado", func(t *testing.T) {
+			booking := validBooking()
+			booking.StartsAt = tc.value
+			rejectCode(t, booking.Validate(), CodeInvalidBookingTime)
+		})
+
+		t.Run("fin "+tc.name+" es rechazado", func(t *testing.T) {
+			booking := validBooking()
+			// The start is canonical and earlier, so only the SHAPE of the end can
+			// trigger the rejection (never the order of the window).
+			booking.StartsAt = "2026-12-01T09:00:00.000Z"
+			booking.EndsAt = tc.value
+			rejectCode(t, booking.Validate(), CodeInvalidBookingTime)
+		})
+	}
+
+	t.Run("la forma canónica con milisegundos es aceptada", func(t *testing.T) {
+		booking := validBooking()
+		booking.StartsAt = "2026-12-01T10:00:00.500Z"
+		booking.EndsAt = "2026-12-01T11:00:00.000Z"
+		if err := booking.Validate(); err != nil {
+			t.Fatalf("una ventana canónica fue rechazada: %v", err)
+		}
+	})
+
+	t.Run("el rechazo muestra la forma esperada", func(t *testing.T) {
+		booking := validBooking()
+		booking.StartsAt = "2026-12-01T10:00:00.5Z"
+		err := booking.Validate()
+		if err == nil || !strings.Contains(err.Error(), "2026-01-31T14:00:00.000Z") {
+			t.Fatalf("el rechazo debe mostrar el formato canónico esperado, obtuve %v", err)
+		}
+	})
+}
+
 func TestBookingValidateAddress(t *testing.T) {
 	t.Run("domicilio sin dirección es rechazado", func(t *testing.T) {
 		booking := validBooking()

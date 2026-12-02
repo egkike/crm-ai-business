@@ -71,7 +71,7 @@ excepciones en ambas direcciones. PRD 1.14.
 | ID | Specs | Work unit | Commit |
 |---|---|---|---|
 | T1 | S1, S2 | migración v6 + dominio: `bookings`, `schedules`, `hours_exceptions` (bloqueo/extra), minutos por clase en `business_profile`; entidades con `Validate`, ports de repositorio | 4 slices: `a81cf79` (PRD 1.14 + este doc) · `b00f4b1` (migración v6) · `aecf9eb` (entidad `Booking`) · `3d44319` (schedules, excepciones, duración efectiva, ports) |
-| T2 | S1 | cálculo de slots (dominio puro): `semanal ∪ extra − bloqueos`, `buffer_min`, duración efectiva (clase, con override del ítem); tabla de casos de borde | — |
+| T2 | S1 | cálculo de slots (dominio puro): `semanal ∪ extra − bloqueos`, `buffer_min`, duración efectiva (clase, con override del ítem); tabla de casos de borde | 3 slices: `dcc991d` (changelog 1.14 en orden) · `4766f06` (instante canónico + bound único) · `7cdc15a` (slots) |
 | T3 | S1 | use cases: crear/cancelar/reprogramar con la invariante de no-solapamiento (rechazo semántico, sin escritura), resolución por staff o por área (earliest-slot / round-robin), doble RBAC | — |
 | T4 | S1 | tools MCP de reservas: `get_availability`, `create_booking`, `cancel_booking`, `reschedule_booking`, `list_agenda` + wiring y mapa RBAC | — |
 | T5 | S1 | tools de administración del staff agendable: horario semanal, ventanas extra y bloqueos (Owner/Admin, validación íntegra) | — |
@@ -114,3 +114,27 @@ excepciones en ambas direcciones. PRD 1.14.
   supersede la fila vieja a `reprogramada` e inserta una nueva `activa`, de modo que
   cancelar libera el slot y la historia no se reutiliza. `buffer_min` acepta hasta 1440, lo
   que por configuración haría inalcanzable un día entero: es política de T2/T5, no de schema.
+- **L7** — T2 entregado en 3 slices (1.399 líneas). El bloqueante que el review de T1 marcó
+  (`R3-mixed-instant-precision`) se cerró primero: `NormalizeInstant` acepta cualquier
+  precisión u offset RFC3339 y emite la forma exacta que guarda el schema (UTC,
+  milisegundos, `Z` = `strftime('%Y-%m-%dT%H:%M:%fZ')`), y `Booking.Validate` ahora **exige**
+  esa forma en vez de tolerar fragmentos. Verificado contra el repositorio: todas las marcas
+  de tiempo se escriben con ese `strftime`, así que el endurecimiento no rompe ninguna
+  lectura. Los dígitos sub-milisegundo se truncan (nunca se redondean) y el lector tolerante
+  queda para filas ya en disco.
+- **L8** — Lectura del buffer, confirmada con aritmética antes de aceptarla: cada reserva se
+  infla `buffer_min` de **ambos lados**, y eso da exactamente **un** buffer entre dos turnos
+  consecutivos (la reserva candidata también necesita su buffer de cada lado). No duplica la
+  espera. Corolario documentado: antes del primer turno del día hay buffer, que es lo que
+  corresponde si el buffer representa traslado/preparación del staff.
+- **L9** — Evidencia de T2: RED observado en cada pieza (`undefined: InstantLayout` /
+  `NormalizeInstant`, build fail de `slots_test` por `undefined: SlotQuery`, y 7 subtests de
+  `Booking` rojos por el formato laxo). GREEN: **335 PASS, 0 FAIL** con `-race` en los 8
+  paquetes (`gofmt`/`vet`/`golangci-lint 0 issues`/`build` limpios). Primer verde de slots
+  destapó dos defectos en los fixtures del propio worker (comparación nil vs vacío y una fila
+  que omitía 10:30 teniendo razón la implementación) — corregidos.
+- **L10** — Deudas registradas para el próximo touch: DST de *fall-back* (hora repetida) no
+  está pinneado (el dedupe lo cubre, falta el test); `buffer_min=1440` sigue siendo aceptado
+  por la config (política de T5, no aritmética de slots); y el contrato de filtrado por rango
+  de `BookingStore.BookingsByAccount`/`ScheduleStore.ListExceptions` no está probado en T2
+  (slots re-verifica por día, así que un input más ancho es correcto pero más lento).

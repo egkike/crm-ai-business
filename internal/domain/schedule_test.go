@@ -15,6 +15,25 @@ import (
 // minutes is a pointer helper for the optional exception window.
 func minutes(v int) *int { return &v }
 
+// TestDurationBoundsAreOneDay pins the single source of the "one day, in
+// minutes" bound (advisory R2-001 of the T1 review): the duration of a booking and
+// the minute windows of a schedule are the SAME 1440 the schema's CHECKs pin, so
+// the Go constant and the DDL cannot drift apart without this test failing. A
+// refactor that reintroduces a second literal fails here even though both values
+// happen to agree today.
+func TestDurationBoundsAreOneDay(t *testing.T) {
+	if MinutesPerDay != 1440 {
+		t.Fatalf("MinutesPerDay = %d, el schema fija 1440 en sus CHECKs", MinutesPerDay)
+	}
+	if MaxBookingDurationMin != MinutesPerDay {
+		t.Fatalf("MaxBookingDurationMin = %d debe ser la misma cota que MinutesPerDay = %d",
+			MaxBookingDurationMin, MinutesPerDay)
+	}
+	// The rejection of the duration rule speaks in the same unit the DDL pins.
+	err := validateDuration("la duración de prueba", MinutesPerDay+1)
+	rejectCode(t, err, CodeInvalidBookingDuration)
+}
+
 // classMinutes is the configured default of every appointment class, as the
 // profile store returns it.
 func classMinutes() map[BookingKind]int {
