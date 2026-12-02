@@ -309,26 +309,31 @@ by agents. Issues follow the ask-first protocol:
   the ruleset existed; from ruleset activation on, every change — documentation included
   — travels by issue-linked pull request.
 
-### The Actions event-policy block (2026-12-02, issue #93)
+### The Actions event-policy block (2026-12-02, issues #93/#98)
 
 GitHub ships a default **Actions event policy** that blocks `pull_request_target` in PUBLIC
 repositories. A blocked run ends in `startup_failure` with **zero jobs and no annotations**, so
-it creates **no check run** and a required check defined by such a workflow leaves every PR
-`BLOCKED` while `ci` (which uses `pull_request`) stays green. This repository is public.
+it creates **no check run**. This repository is public.
 
-The workflows are at their designed baseline (`pr-gate.yml` and `close-unsolicited-prs.yml` on
-`pull_request_target`, which is what makes the gate un-editable by the PR under review). While
-the event is blocked they do not start, so **the gate cannot produce its required check and
-merges are blocked**. Moving the gate to `pull_request` was attempted and reverted: it makes
-the gate self-neuterable (the file would come from the PR) and it cannot close fork PRs.
+What the three shapes actually do here (all three were shipped and observed):
 
-Two fixes, either one unblocks delivery:
+| Gate trigger | Produces the required check? | Editable by the PR? |
+|---|---|---|
+| `pull_request_target` | no — blocked, no run at all | no (read from base) |
+| `pull_request` | **yes** — its job is the check suite the ruleset accepts | yes (file comes from the merge commit) |
+| `workflow_run` (on `ci`) | **no** — it can only publish a check-run via API, and the ruleset answers *"Required status check … is expected"* | no (read from default branch) |
 
-1. **Enable the event policy** (owner, GitHub UI — there is no API: `actions/permissions/events`
-   and the org endpoints answer 404): create an Actions event policy that explicitly allows
-   `pull_request_target`. Everything then works as designed with no trade-off.
-2. **Migrate the gate to `workflow_run`** (triggered by `ci`): GitHub always reads that workflow
-   from the default branch, so the gate stays un-editable by the PR and is not blocked.
+So the gate runs on **`pull_request`** today: it is the only shape that satisfies the ruleset
+without a bypass. The accepted cost is the third column — a PR from this repository could edit
+`pr-gate.yml`. The owner reviews that file; the repo is single-owner, which is what makes the
+trade tolerable.
+
+**To get the un-editable gate back (owner action, no API exists — `actions/permissions/events`
+and the org endpoints answer 404):** create an **Actions event policy that explicitly allows
+`pull_request_target`** in the repository's Actions settings, then move `pr-gate.yml` back to
+`pull_request_target` (the job's `if:` already accepts both names). `close-unsolicited-prs.yml`
+stays on `pull_request_target` and is inert until then: closing a fork PR needs a write token,
+which `pull_request` does not grant for forks.
 
 ### The main-ci-gate ruleset
 
