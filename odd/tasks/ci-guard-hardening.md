@@ -89,6 +89,39 @@ un cambio acá toca la superficie de entrega, por eso el work unit lleva self-te
   placeholder, which the baseline scan also passed) so the accepted doc guidelines rely only
   on the implicit baseline case.»
 
+- **S11** — *Advisory `R3-001` (reliability, SUGGESTION)*: «The quote-aware extraction handles
+  a value containing multiple leading quote characters (e.g. `KEY="'a # b'"`) by treating the
+  outer quote as a delimiter pair, but the subsequent nested-quote-stripping loop only peels
+  terminal quotes — the inward peel is asymmetric and depends on the closing quote being found
+  inside `rest`, so a value whose first quote is never closed (e.g. `KEY="a # b`) falls through
+  to `value="$rest"` and then has only its trailing quote stripped, leaving `a # b` as the
+  tested content — which is more correct behavior than the pre-patch code but is not pinned by
+  any fixture in the harness.»
+
+- **S12** — *Advisory `R3-002` (reliability, WARNING)*: «The S9 meta-case executes `begin`
+  inside a subshell that captures the suite-level counters, but `begin` mutates the real
+  `$REPO` sandbox state; the subshell-protected theoretical intent (keeping counters out of
+  suite totals) is advertised in the comment, yet the subshell also discards the sandbox reset
+  performed by `begin`, leaving the suite closing guard scans to run against a sandbox whose
+  guard script has been overwritten with the fake `exit 1` stub if any later case reused it.
+  The suite exits right after this meta-case in the visible layout, so no observable suite
+  failure results — but the ordering invariant (S9 must be last) is implicit and unpinned.»
+
+- **S13** — *Advisory `R3-003` (reliability, WARNING)*: «The pure-comment detection treats a
+  value whose text before the first `#` is whitespace-only as EMPTY (spec S2), for every key
+  the feeder matches. This is the documented S2c behavior, but it applies equally when the '#'
+  appears inside what was previously a quoted literal position (e.g. `KEY= " # x`): the quoted
+  form is never reached because the whole value is dropped as a comment. This is stricter than
+  baseline for the same input; since the baseline also trimmed before the comment strip in some
+  interleavings, and the request itself asked for 'comment-only value is empty', it matches the
+  requested behavior — flagged only as an edge worth a fixture, not a defect.»
+
+- **S14** — *Advisory `R2-harness-path-double-derivation` (readability, SUGGESTION)*: «The
+  HARNESS variable is built as an absolute directory plus basename of the same BASH_SOURCE,
+  then GUARD re-derives the directory with dirname of that absolute path — three
+  transformations where one would do, and the reader must trace basename/dirname round-trips
+  to see that HARNESS is simply the test file's own path and GUARD sits next to it.»
+
 ## Tasks
 
 | ID | Specs | Work unit | Commit |
@@ -99,6 +132,8 @@ un cambio acá toca la superficie de entrega, por eso el work unit lleva self-te
 | T4 | S5, S7 | guard: extracción del valor sensible a comillas (el `#` dentro de un valor entrecomillado es contenido, no comentario) + comentario de sección 5 reducido al contrato con punteros | this commit |
 | T5 | S8, S9, S5, S6, S10 | harness: un caso `fail` exige además el marcador `::error::`; casos nuevos para el valor entrecomillado con `#`, el comentario benigno con placeholder y la aserción self-guard (el harness no lleva forma de credencial) | this commit |
 | T6 | S6, S10 | guía de documentación benigna en AGENTS.md §Secrets & PII + las seis filas del backlog cerradas | this commit |
+| T7 | S11, S13 | pins: comilla de apertura sin cierre, comilla-comentario, literal entrecomillado cerrado | this commit |
+| T8 | S12, S14 | harness: sandbox propio para el meta-caso y un caso posterior que prueba que el sandbox real sigue intacto; una sola derivación del path | this commit |
 
 ## Log
 
@@ -194,3 +229,41 @@ un cambio acá toca la superficie de entrega, por eso el work unit lleva self-te
   ninguna de las dos cosas la habría detectado el suite sin los casos nuevos. El patrón que
   funcionó: caso primero (RED), fix después, y el self-guard para que el harness no pueda
   mentirse a sí mismo.
+- **L15** — Pedido del owner (verbatim): «Arregla los 4 advisories non-blocking de review».
+  Los cuatro textos se citan desde el relay del review aprobado `review-9902a726152d3b0a`.
+  Triage: S11 y S13 **no piden cambio de comportamiento** (se midió: `TOKEN="a # b`,
+  `TOKEN='a # b`, `TOKEN= " # x` y `TOKEN="a # b"` ya fallan correctamente) — son pins. S12 sí
+  es un defecto de diseño del harness: el meta-caso dejaba el stub `exit 1` en `$REPO` y el
+  suite sobrevivía solo porque ese caso era el último. S14 es estructural (tres
+  transformaciones de path donde alcanza una).
+- **L16** — *(Corregido en L19: este párrafo afirmaba un RED que no existe.)* RED/GREEN de este
+  unit: **no hubo RED observable**. El pin posterior al meta-caso pasa también con el layout
+  anterior, porque cada caso arranca con `begin`. El meta corre en un sandbox propio
+  (`$SANDBOX/meta`), así que el orden deja de importar y el caso posterior verifica el guard
+  real.
+- **L17** — Hallazgo del triage de S12, con la prueba: la versión **anterior** del meta-caso
+  también pasa la suite completa (31/31) si se le agrega un caso posterior, porque **cada caso
+  arranca con `begin`**, que reconstruye `$REPO` y vuelve a copiar el guard real. Es decir, el
+  modo de falla que describe R3-002 **no es alcanzable** con el layout actual: el invariante
+  «S9 va último» no estaba roto, solo no estaba escrito. Se aplica el aislamiento igual
+  (sandbox propio para el meta: menos estado compartido, y el caso posterior lo prueba), y se
+  registra acá que no hubo RED observable — inventarlo habría sido mentir sobre la evidencia.
+  Igual criterio para S11/S13: se midió que los cuatro bordes de comilla ya fallan
+  correctamente antes de este unit; son pins, no fixes.
+- **L18** — Evidencia de verificación: suite **31/31**; `shellcheck` limpio; scan del árbol
+  limpio; contrafáctico de S12 ejecutado en un `mktemp -d` (nunca en el repo) y descartado.
+  Pipeline Go verde como piso (el unit no toca Go).
+- **L19** — El verifier independiente refutó lo que L16 afirmaba: reprodujo el contrafáctico
+  (meta-caso viejo + caso posterior) e instrumentó el sandbox — el stub **sí** queda en `$REPO`
+  después del meta (`guard_is_stub_after_meta=YES`) y aun así el suite pasa 31/31, porque `begin`
+  reconstruye el sandbox. Conclusión: el RED que L16 registraba **no existe**; L16 y L17 se
+  contradecían y el doc quedaba con la afirmación falsa. L16 queda corregido arriba y el episodio
+  se registra como el segundo autoengaño del mismo patrón en este trabajo: implementar el fix y
+  su caso juntos hace desaparecer el RED, y solo una contraprueba externa lo revela.
+- **L20** — Dos correcciones más del verifier: (a) el mensaje de commit decía «the four quote
+  edges» cuando solo había tres pinneados — se agregó el que faltaba (`S11c`, comilla simple sin
+  cerrar) para que la afirmación sea verdadera y no al revés; (b) el mecanismo que describe el
+  texto del advisory S13 no coincide con el código actual (la comilla de apertura hace que el
+  test de comentario puro no dispare, así que el valor llega a la extracción quote-aware y se
+  testea su contenido `# x`): el advisory es impreciso en la prosa, la detección pinneada es real
+  y el doc lo cita verbatim según el canon.
