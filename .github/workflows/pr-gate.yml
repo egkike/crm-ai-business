@@ -62,7 +62,10 @@ permissions:
 
 jobs:
   issue-gate:
-    if: github.event_name == 'pull_request_target'
+    # Both event names on purpose: the gate now runs on pull_request (issue #93),
+    # and this condition keeps it working if the event policy is later enabled and
+    # the workflow moves back to pull_request_target.
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
     name: Validate issue linkage, approval, and type label
     runs-on: ubuntu-latest
     timeout-minutes: 10
