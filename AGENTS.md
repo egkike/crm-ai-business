@@ -392,7 +392,10 @@ Unlike the predecessor, this project has an authenticated web panel. Enforced pa
   `.github/scripts/test-scan-forbidden-identifiers.sh`, which the same job runs first: every
   fixture is generated at runtime in a throwaway sandbox, so the self-test holds no literal
   either — edit the guard and that matrix must stay green (no lost detection, no placeholder
-  form turned into a false positive; feature doc `odd/tasks/ci-guard-hardening.md`). To add a
+  form turned into a false positive; feature doc `odd/tasks/ci-guard-hardening.md`).
+  Documentation counts too: comments are scanned and a quoted value is a literal, so an
+  example assignment uses a whole placeholder — never a fake-but-real-looking value, not even
+  inside a comment or a fenced snippet. To add a
   NEW real identifier to the blocklist: `printf '%s' "<valor>" | sha256sum`, append the hash
   with a descriptive comment, never typing the value into any committed file.
 

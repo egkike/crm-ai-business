@@ -21,7 +21,8 @@
 # ("${VAR}" as text, not as an expansion) — that is the whole point of S2.
 set -uo pipefail
 
-GUARD="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scan-forbidden-identifiers.sh"
+HARNESS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+GUARD="$(dirname "$HARNESS")/scan-forbidden-identifiers.sh"
 SANDBOX="$(mktemp -d)"
 REPO="$SANDBOX/repo"
 OUT="$SANDBOX/out"
@@ -44,6 +45,7 @@ assign() { printf '%s=%s\n' "$1" "$2"; }              # KEY=value
 spaced() { printf '%s = %s\n' "$1" "$2"; }            # KEY = value
 indented() { printf '  %s\n' "$(assign "$1" "$2")"; } # "  KEY=value"
 commented() { printf '# %s\n' "$1"; }                 # "# KEY=value"
+squoted() { printf "%s='%s'\n" "$1" "$2"; }            # KEY='value' (no expansion)
 
 begin() {
   # run_guard()'s capture file: created explicitly (reviewer finding R3-001).
@@ -51,6 +53,7 @@ begin() {
   rm -rf "$REPO"
   mkdir -p "$REPO/.github/scripts"
   cp "$GUARD" "$REPO/.github/scripts/"
+  cp "$HARNESS" "$REPO/.github/scripts/"   # S8: the guard scans the harness too
   git -C "$REPO" init -q
   : > "$REPO/.github/forbidden-hashes.txt"
   : > "$REPO/docs.md"
@@ -66,16 +69,23 @@ run_guard() {
 pass() { passes=$((passes + 1)); printf 'ok   %s\n' "$1"; }
 bail() { fails=$((fails + 1)); printf 'FAIL %s\n     %s\n' "$1" "$2"; }
 
-check() { # check <fail|pass> <case name>
+# check <fail|pass> <case name>; returns 0 when the expectation held, 1 otherwise
+# (the return value lets the meta-case below prove the adjudication itself).
+check() {
   local expect="$1" name="$2" rc=0 hit
   run_guard
   rc=$?
   hit="$(grep -m1 '::error::' "$OUT" || true)"
   if [[ "$expect" == fail ]]; then
-    if [[ "$rc" -ne 0 ]]; then pass "$name"; else bail "$name" "expected the guard to FAIL, it exited 0 (no detection)"; fi
-  else
-    if [[ "$rc" -eq 0 ]]; then pass "$name"; else bail "$name" "expected the guard to PASS, it exited $rc: ${hit}"; fi
+    # S9: a non-zero exit alone is NOT a detection — an environmental failure in
+    # the sandbox exits non-zero with nothing scanned. Demand the marker too.
+    if [[ "$rc" -ne 0 && -n "$hit" ]]; then pass "$name"; return 0; fi
+    bail "$name" "expected FAIL with an ::error:: marker; got rc=$rc marker='${hit}'"
+    return 1
   fi
+  if [[ "$rc" -eq 0 ]]; then pass "$name"; return 0; fi
+  bail "$name" "expected PASS, the guard exited $rc: ${hit}"
+  return 1
 }
 
 echo "== baseline contract: placeholders, comments and the documented fakes pass =="
@@ -113,6 +123,57 @@ begin
 fixture "$(assign TELEGRAM_BOT_TOKEN '${BOT_TOKEN}')  # rotated monthly" \
         "$(spaced TELEGRAM_ALLOWED_USERS '<owner id>')   # pairing doc"
 check pass "S2b: placeholder followed by an inline comment"
+
+echo "== S5: a quoted value keeps its content; placeholders are whole-value =="
+
+begin
+fixture "$(assign TELEGRAM_BOT_TOKEN "\"<x> # note\"")"
+check fail "S5a: quoted value with an inner ' #' stays a literal"
+
+begin
+fixture "$(squoted TELEGRAM_BOT_TOKEN '${VAR} # note')"
+check fail "S5b: single-quoted value with an inner ' #' stays a literal"
+
+begin
+fixture "$(assign TELEGRAM_BOT_TOKEN '${VAR}abc')"
+check fail "S5c: a placeholder followed by junk is a literal"
+
+begin
+fixture "$(assign TELEGRAM_BOT_TOKEN '${VAR}')  # note outside the quotes" \
+        "$(assign TELEGRAM_ALLOWED_USERS '<owner id>')   # outside too"
+check pass "S5d: a trailing comment outside the value still passes"
+
+echo "== S2c: a value that is only a comment is EMPTY, not a literal =="
+
+begin
+fixture "$(assign TELEGRAM_BOT_TOKEN '    # rotated by hand')" \
+        "$(spaced TELEGRAM_ALLOWED_USERS '  # see the pairing recipe')"
+check pass "S2c: empty value documented by an inline comment"
+
+echo "== S5e-h: the placeholder forms are exactly braced, bare and angle =="
+
+begin
+fixture "$(assign TELEGRAM_BOT_TOKEN '${BOT')"
+check fail "S5e: unterminated brace is not a placeholder"
+
+begin
+fixture "$(assign TELEGRAM_BOT_TOKEN '$BOT}')"
+check fail "S5f: stray closing brace is not a placeholder"
+
+begin
+fixture "$(assign TELEGRAM_BOT_TOKEN '${BOT_2}')"
+check pass "S5g: braced placeholder with digits passes"
+
+begin
+fixture "$(assign TELEGRAM_BOT_TOKEN '${BOT#a}')"
+check fail "S5h: shell parameter expansion is not a placeholder"
+
+echo "== S10: a benign comment assignment with a placeholder passes =="
+
+begin
+fixture "$(commented "$(assign TELEGRAM_ALLOWED_USERS '${OWNER_TG_ID}')")" \
+        "$(commented "$(spaced TELEGRAM_BOT_TOKEN '${BOT_TOKEN}')")"
+check pass "S10: comment-shaped assignments with placeholders"
 
 echo "== structural ban still fails closed on real values =="
 
@@ -163,6 +224,26 @@ check fail "shape: telegram token"
 begin
 fixture '@BotFather mints the token; a bot named demo_assistant_bot is a placeholder.'
 check pass "S3: BotFather stays skipped"
+
+echo "== S8: the harness itself carries no credential shape =="
+
+begin
+fixture 'nothing credential-shaped lives in the harness fixtures.'
+check pass "S8: guard run over the harness file reports zero detections"
+
+echo "== S9 meta: a silent non-zero exit is not a detection =="
+
+# Adjudication proof: a guard that exits 1 without printing a marker must make
+# `check fail` report a MISS (the subshell keeps the counters of this meta-case
+# out of the suite totals).
+if ( begin
+     printf '#!/usr/bin/env bash\nexit 1\n' > "$REPO/.github/scripts/scan-forbidden-identifiers.sh"
+     fixture 'nothing to scan'
+     check fail "silent non-zero exit" ) >/dev/null 2>&1; then
+  bail "S9: silent non-zero exit is rejected" "a non-zero exit without a marker counted as a detection"
+else
+  pass "S9: silent non-zero exit is rejected"
+fi
 
 printf '\n%d passed, %d failed\n' "$passes" "$fails"
 [[ "$fails" -eq 0 ]]

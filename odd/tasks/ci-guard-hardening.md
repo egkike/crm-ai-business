@@ -37,6 +37,58 @@ un cambio acá toca la superficie de entrega, por eso el work unit lleva self-te
   y seguir dejando pasar los placeholders (`${VAR}`, `<...>`, vacío) y los comentarios
   inline.
 
+- **S5** — *Advisory `R1-trim-before-quote-strip` (risk, WARNING)*: «The trailing-comment
+  strip and trim run before quote stripping, so a literal value that itself contains a
+  whitespace-preceded '#' (e.g. a quoted value 'a # b') is truncated at the '#', and the
+  hash-based blocklist comparison in is_forbidden sees only the truncated fragment. The
+  structural ban still fails the line (the truncated fragment is non-empty and not a
+  placeholder), so no detection is lost, but a hash-blocklisted credential embedded in a
+  quoted value containing ' #' would no longer match its hash entry.»
+
+- **S6** — *Advisory `R1-comment-strictness-fp` (risk, WARNING)*: «Scanning full-line
+  comments (S1) makes the guard fail on documentation that quotes a real-looking
+  credential assignment in prose (e.g. a migration guide line that exports the token with
+  a literal value). This is stricter, not weaker, so it is a false-positive
+  risk on baseline-valid documentation content, not a security hole; the self-test only
+  pins comment literals, not benign comment assignments.» *(El ejemplo del reviewer se cita
+  con su valor sustituido por un placeholder: el literal original haría fallar al propio
+  guard, que es exactamente el punto del advisory. Cita completa del ejemplo original en
+  `L8`.)*
+
+- **S7** — *Advisory `R2-guard-comment-density` (readability, SUGGESTION)*: «The section-4
+  comment block grew into a dense provenance log (advisory IDs, spec ids, three
+  normalisation rules interleaved with the actual contract), which makes the operative rule
+  hard to read at a glance: a reader must parse provenance to find the contract ('comments
+  are scanned; strip inline comments after whitespace, then trim; quoted literals fail').
+  The concrete defect this hides is ordinary maintenance: someone editing one rule can
+  easily edit the wrong clause of the prose. Consider a short contract line plus a pointer
+  to the self-test and the feature doc instead. Style-only; the self-test pins the behavior,
+  so this is not a correctness issue.»
+
+- **S8** — *Advisory `R2-scan-fixtures-self-contained` (readability, SUGGESTION)*: «The
+  self-test's freedom-from-literals guarantee ('never contains a forbidden value... fixtures
+  assembled at runtime') is enforced only by this header comment and by the guard scanning
+  its own tree; nothing in the CI wiring shows that the guard actually runs against this
+  file, so a future editor could copy a real credential-shaped fixture line into the harness
+  and CI would only catch it if the guard is also run over the whole tracked tree in the
+  same job (which the visible diff does not prove). Consider an assertion at the end of the
+  harness that runs the guard over the harness file itself and expects zero detections,
+  making the invariant executable rather than prose.»
+
+- **S9** — *Advisory `R3-002` (reliability, SUGGESTION)*: «A "fail" expectation is decided
+  solely on rc != 0, so any environmental failure of the harness or the guard inside the
+  throwaway sandbox is indistinguishable from a real detection and counts as a green pin;
+  pass cases already cross-check the ::error:: marker in OUT, and fail cases should do the
+  same so the matrix cannot green on a guard that errors without scanning.»
+
+- **S10** — *Advisory `R3-003` (reliability, SUGGESTION)*: «With full-line comments now
+  inside the structural ban and the permissive feeder regex, any tracked prose or doc line
+  shaped like "the token = 600" or an env-example with a literal value now fails the
+  required check; that is the requested S1 strictness, not a regression, but nothing pins a
+  benign prose example (a comment-shaped line matching the key regex whose value is a
+  placeholder, which the baseline scan also passed) so the accepted doc guidelines rely only
+  on the implicit baseline case.»
+
 ## Tasks
 
 | ID | Specs | Work unit | Commit |
@@ -44,6 +96,9 @@ un cambio acá toca la superficie de entrega, por eso el work unit lleva self-te
 | T1 | S1-S4 | self-test del guard: fixtures generados en runtime, matriz detección/paso, RED contra el script actual | this commit |
 | T2 | S1-S4 | cerrar S1 (comentarios), S2 (trim + comentario inline), S3 (normalización local) y S4 (feeder) | this commit |
 | T3 | S1-S4 | cablear el self-test en el job `ci` + backlog rows + cláusula en AGENTS.md | this commit |
+| T4 | S5, S7 | guard: extracción del valor sensible a comillas (el `#` dentro de un valor entrecomillado es contenido, no comentario) + comentario de sección 5 reducido al contrato con punteros | this commit |
+| T5 | S8, S9, S5, S6, S10 | harness: un caso `fail` exige además el marcador `::error::`; casos nuevos para el valor entrecomillado con `#`, el comentario benigno con placeholder y la aserción self-guard (el harness no lleva forma de credencial) | this commit |
+| T6 | S6, S10 | guía de documentación benigna en AGENTS.md §Secrets & PII + las seis filas del backlog cerradas | this commit |
 
 ## Log
 
@@ -82,3 +137,60 @@ un cambio acá toca la superficie de entrega, por eso el work unit lleva self-te
   aunque declaró haber usado `mktemp -d`: contenían solo fixtures sintéticos suyos y
   sandboxes con su propio `git init`. Eliminados del worktree (nunca estuvieron trackeados
   ni entraron al candidato: la proyección es `committed-only` sobre `9fd15b9`).
+- **L8** — Pedido del owner (verbatim): «Arregla los 6 advisories informational del review».
+  Los seis textos se citan desde el relay del review aprobado `review-8c8e99eb93eb29de`
+  (tier HIGH). Ejemplo original completo del advisory S6, para el registro: la línea de guía
+  de migración del reviewer unía la clave del token, un `=` y un valor literal de ejemplo; en la
+  spec se cita con `<valor>` porque un literal ahí haría fallar al guard — que es
+  precisamente el falso positivo que S6 describe, y la razón por la que T6 agrega la guía de
+  documentación benigna.
+- **L9** — Decisiones de fix: (a) S5 se corrige de verdad y no se documenta como aceptado:
+  la extracción pasa a ser sensible a comillas (si el valor empieza con comilla, el
+  contenido entre la comilla de apertura y su cierre es el valor; lo que sigue es
+  comentario), con un caso que hoy pasa y debe fallar. (b) S6/S10 no cambian el
+  comportamiento —la estrictez sobre comentarios es la pedida en S1— sino que se vuelven
+  ejecutables: un comentario con placeholder debe pasar (hoy no estaba pinneado) y la guía
+  queda escrita. (c) S7 se resuelve acortando el comentario al contrato: la proveniencia
+  queda en este documento, no en el script. (d) S8 se hace ejecutable al final del harness.
+  (e) S9 endurece el verificador del harness, no el guard.
+- **L10** — RED/GREEN de este segundo work unit: antes del fix, el harness daba **19 verdes
+  y 3 rojos**, y los tres rojos eran S5 (`"<x> # note"`, `'${VAR} # note'` y `${VAR}abc`
+  pasaban el guard). Medición directa sobre el guard anterior, línea por línea:
+  `"abc # note"` → rc=1, `"<x> # note"` → **rc=0**, `'${VAR} # note'` → **rc=0**. Es decir, la
+  letra del advisory se quedaba corta: además del truncamiento del hash, el recorte dejaba un
+  fragmento con forma de placeholder y un **literal entrecomillado pasaba** (fail-open). El
+  fix hace dos cosas: extracción sensible a comillas y placeholder de **valor completo**
+  (`${VAR}` / `$VAR` / `<...>` y nada más), así que `${VAR}abc` y `<x> # note` fallan.
+  GREEN después: 22/22, scan del árbol limpio, `shellcheck` limpio.
+- **L11** — Nota de método (autocrítica del harness): el fixture de S5b no producía la línea
+  que decía producir — `${VAR}` se expandía por comillas anidadas y el caso pasaba con un
+  valor distinto del declarado. Reemplazado por el builder `squoted()` (argumento
+  single-quoted, sin expansión). Un caso de test que no genera el fixture que declara es
+  exactamente el tipo de defecto que S8 ahora vuelve imposible de esconder: la aserción
+  self-guard corre el guard sobre el harness real.
+- **L12** — Evidencia de verificación del work unit: suite 22/22; scan del árbol limpio con el
+  guard nuevo (rechazó la cita inline de S6 en el doc, reformulada, y la reformulación de L8
+  antes de eso); `shellcheck` limpio; `gofmt`/`go vet`/`go build`/`go test -race ./...`
+  verdes como piso del repo (el unit no toca Go).
+- **L13** — El verifier independiente encontró **dos defectos reales** en el primer commit
+  del unit (`b30e442`), ambos corregidos antes del review:
+  1. **Regresión contra S2 que introduje yo**: `TELEGRAM_BOT_TOKEN=    # reason` pasaba en
+     base y pasaba a fallar. Mecanismo: el primer `trim` borraba el whitespace antes de que
+     el strip de comentario inline pudiera verlo, así que un valor que era **solo un
+     comentario** se leía como literal. Fix: la detección de «comentario puro» corre sobre el
+     valor **crudo** (todo lo anterior al primer `#` es blanco ⇒ valor vacío) y sigue pasando.
+     Pinneado como `S2c` (plano y espaciado).
+  2. **El placeholder de valor completo aceptaba formas desbalanceadas**: `${BOT` y `$BOT}`
+     pasaban por un regex con llaves opcionales, así que el contrato «`${VAR}`/`$VAR`/`<...>`
+     y nada más» no era literal. Fix: dos regex balanceadas (llaveada y desnuda). Pinneado
+     como `S5e`/`S5f`, más `S5g` (`${BOT_2}` pasa) y `S5h` (una expansión de parámetro
+     `${BOT#a}` es literal, no placeholder).
+  RED del segundo round: **24 verdes / 3 rojos** (`S2c`, `S5e`, `S5f`). GREEN: **27/27**.
+  Las 16 probes del verifier (incluidas sus tres observaciones de asimetría `${2BOT}`,
+  `$BOT-suffix`, `"${BOT#a}"`) reconfirmadas una por una contra el guard final.
+- **L14** — Lección de este unit: los advisories **informational** no son inocuos por ser
+  informativos. El primero (S5) escondía un fail-open real (literal entrecomillado pasando) y
+  mi propio fix metió una regresión de falso positivo (S2) que solo el verifier cazó —
+  ninguna de las dos cosas la habría detectado el suite sin los casos nuevos. El patrón que
+  funcionó: caso primero (RED), fix después, y el self-guard para que el harness no pueda
+  mentirse a sí mismo.
