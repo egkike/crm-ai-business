@@ -118,40 +118,49 @@ for f in "${files[@]}"; do
     | grep -oE '[0-9]{8,12}$' | sort -u || true)
 
   # --- 5. Structural ban: real channel credentials / channel config values.
-  #      The KEY (text before '=') must END in a credential-ish segment:
-  #      *_token / token, or one of the allowlist/channel keys — this excludes
-  #      false positives like max_tokens=4096 or num_tokens=200 (plural,
-  #      review finding R3-001). Keys match with or without the TELEGRAM_
-  #      prefix, case-insensitive (R3-003). FULL-LINE COMMENTS ARE SCANNED
-  #      (review advisory R1-comment-skip-gap / spec S1): a real literal in a
-  #      comment is just as committed as one in an assignment. The feeder
-  #      accepts spaces around '=' so `KEY = value` cannot slip past (spec S4),
-  #      and the value is normalized before the placeholder test: an inline
-  #      comment and the surrounding whitespace are dropped first, so
-  #      `KEY=  # reason` and an indented `${VAR}` stay valid (spec S2).
-  #      QUOTED literals are real values and FAIL (R1); only empty, ${VAR} and
-  #      <...> placeholders pass. ---
+  #      Contract: an assignment whose key ends in a credential-ish segment
+  #      (_token/token, allowed_users, home_channel, allowed_chat_id) passes ONLY
+  #      when its value is EMPTY or the WHOLE value is a ${VAR}/$VAR/<...>
+  #      placeholder. Quoted literals fail, comments are scanned like any other
+  #      line, and a '#' inside a quoted value is content, not a comment.
+  #      Behavior and cases: .github/scripts/test-scan-forbidden-identifiers.sh;
+  #      rationale and spec ids: odd/tasks/ci-guard-hardening.md. ---
   while IFS= read -r line; do
-    key="${line%%=*}"
-    key="${key//[[:space:]]/}"
-    key_lc="$(tr '[:upper:]' '[:lower:]' <<<"$key")"
-    if [[ ! "$key_lc" =~ (^|_)token$ && ! "$key_lc" =~ (^|_)(allowed_users|home_channel|allowed_chat_id)$ ]]; then
+    key="$(tr '[:upper:]' '[:lower:]' <<<"${line%%=*}" | tr -d '[:space:]')"
+    if [[ ! "$key" =~ (^|_)token$ && ! "$key" =~ (^|_)(allowed_users|home_channel|allowed_chat_id)$ ]]; then
       continue
     fi
-    value="${line#*=}"
-    # A trailing comment is documentation, not a value. Drop it only when it
-    # starts after whitespace, so a literal that itself contains '#' keeps its
-    # tail and stays visible to the ban.
-    value="${value%%[[:space:]]#*}"
+    raw="${line#*=}"
+    # A value that is only documentation (`KEY=   # reason`) is EMPTY, not a
+    # literal (spec S2): everything before the first '#' is blank, so there is no
+    # value at all. Trimmed first would erase the whitespace this test needs.
+    if [[ "$raw" == *'#'* && -z "$(trim "${raw%%#*}")" ]]; then
+      continue
+    fi
+    value="$(trim "$raw")"
+    # Quote-aware extraction (spec S5): a value that opens with a quote runs to
+    # its closing quote — what follows is a trailing comment. Unquoted values
+    # drop a comment that starts after whitespace, so a literal containing '#'
+    # keeps its tail.
+    if [[ "$value" == \"* || "$value" == \'* ]]; then
+      quote="${value:0:1}"
+      rest="${value:1}"
+      if [[ "$rest" == *"$quote"* ]]; then value="${rest%%"$quote"*}"; else value="$rest"; fi
+    else
+      value="${value%%[[:space:]]#*}"
+    fi
     value="$(trim "$value")"
-    # Strip ALL leading/trailing quote characters, however nested
-    # (review finding R3-002).
+    # Nested quotes at the ends are still quotes (first review, R3-002).
     while [[ "$value" == \"* || "$value" == \'* ]]; do value="${value:1}"; done
     while [[ "$value" == *\" || "$value" == *\' ]]; do value="${value%?}"; done
     value="$(trim "$value")"
-    if [[ -z "$value" || "$value" == \$* || "$value" == \<* ]]; then
-      continue
-    fi
+    [[ -z "$value" ]] && continue
+    # Whole-value placeholder (spec S5): `${VAR}`, `$VAR` or `<...>` and nothing
+    # else — the braces must balance, so `${BOT`, `$BOT}` and a shell parameter
+    # expansion like `${BOT#a}` are literals, not placeholders.
+    [[ "$value" =~ ^\$\{[A-Za-z_][A-Za-z0-9_]*\}$ ]] && continue
+    [[ "$value" =~ ^\$[A-Za-z_][A-Za-z0-9_]*$ ]] && continue
+    [[ "$value" =~ ^\<[^\>]*\>$ ]] && continue
     note_failure "Real channel credential/config assignment in ${f}: keys must reference \${VAR} placeholders, never literal values"
   done < <(grep -hiE '(telegram_)?[A-Za-z0-9_]*(token|allowed_users|home_channel|allowed_chat_id)[[:space:]]*=[[:space:]]*' "$f" 2>/dev/null || true)
 
