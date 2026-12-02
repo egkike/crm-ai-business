@@ -92,6 +92,46 @@ const (
 	CodeAlertNotFound ErrorCode = "alert_not_found"
 )
 
+// The booking classes (F3 T3, RF10). Three of them are NEW here because the entity
+// that owns the appointment (domain.Booking) validates its own shape but cannot
+// phrase a rejection about a ROW it does not hold: an overlap the store found, an id
+// no row carries, a lifecycle state that refuses the operation. The fourth names a
+// request the use case could not even start (nobody to book with).
+//
+// The duration, class, address and coordinate rejections are the domain's
+// (CodeBookingDurationNotConfigured, CodeInvalidBookingDuration,
+// CodeInvalidBookingKind, CodeInvalidBookingAddress, CodeInvalidBookingCoordinates,
+// CodeInvalidBookingReference): they are pure rules over the entity.
+const (
+	// CodeBookingSlotTaken: the requested window is already occupied by an active
+	// booking of the staff (RF10: "dos reservas activas no pueden solaparse ...; el
+	// intento se rechaza con error semántico y no escribe nada"). The message is what
+	// the client reads, so it says the slot is taken instead of naming a constraint.
+	CodeBookingSlotTaken ErrorCode = "booking_slot_taken"
+
+	// CodeBookingNotFound: no reservation carries the id, OR the caller may not see
+	// it. Both answer the same text on purpose: a refusal never confirms that
+	// somebody else's appointment exists (the no-oracle rule the ticket reads follow).
+	CodeBookingNotFound ErrorCode = "booking_not_found"
+
+	// CodeBookingNotActive: the operation only applies to an active booking, and this
+	// one is cancelled or superseded history.
+	CodeBookingNotActive ErrorCode = "booking_not_active"
+
+	// CodeBookableStaffNotFound: the request names no bookable staff at all — an
+	// explicit account that is not bookable, inactive or unknown, or no account and no
+	// area. It is the "who attends this?" rejection.
+	CodeBookableStaffNotFound ErrorCode = "bookable_staff_not_found"
+
+	// CodeAreaNotBookable: the area exists but no member is a bookable staff account,
+	// so a request addressed to the area can never be scheduled.
+	CodeAreaNotBookable ErrorCode = "area_not_bookable"
+
+	// CodeUnknownBookingSelection: the strategy that chooses the staff of an area is
+	// outside the RF10 vocabulary (earliest-slot | round-robin).
+	CodeUnknownBookingSelection ErrorCode = "unknown_booking_selection"
+)
+
 // The sentinel semantic failures of the registration seam, re-exported as the
 // same values (errors.Is keeps working across the move).
 var (

@@ -72,7 +72,7 @@ excepciones en ambas direcciones. PRD 1.14.
 |---|---|---|---|
 | T1 | S1, S2 | migración v6 + dominio: `bookings`, `schedules`, `hours_exceptions` (bloqueo/extra), minutos por clase en `business_profile`; entidades con `Validate`, ports de repositorio | 4 slices: `a81cf79` (PRD 1.14 + este doc) · `b00f4b1` (migración v6) · `aecf9eb` (entidad `Booking`) · `3d44319` (schedules, excepciones, duración efectiva, ports) |
 | T2 | S1 | cálculo de slots (dominio puro): `semanal ∪ extra − bloqueos`, `buffer_min`, duración efectiva (clase, con override del ítem); tabla de casos de borde | 3 slices: `dcc991d` (changelog 1.14 en orden) · `4766f06` (instante canónico + bound único) · `7cdc15a` (slots) |
-| T3 | S1 | use cases: crear/cancelar/reprogramar con la invariante de no-solapamiento (rechazo semántico, sin escritura), resolución por staff o por área (earliest-slot / round-robin), doble RBAC | — |
+| T3 | S1 | use cases: crear/cancelar/reprogramar con la invariante de no-solapamiento (rechazo semántico, sin escritura), resolución por staff o por área (earliest-slot / round-robin), doble RBAC | 4 slices: `635a543` (adapter de reservas, guard en el write) · `1d60aae` (horarios y excepciones) · `b93a48c` (use cases) · `554a854` (corrección CRITICAL del review) |
 | T4 | S1 | tools MCP de reservas: `get_availability`, `create_booking`, `cancel_booking`, `reschedule_booking`, `list_agenda` + wiring y mapa RBAC | — |
 | T5 | S1 | tools de administración del staff agendable: horario semanal, ventanas extra y bloqueos (Owner/Admin, validación íntegra) | — |
 | T6 | S1 | docs (`docs/demo.md` §F3) + DoD verificado end-to-end + cierre de la fase | — |
@@ -138,3 +138,21 @@ excepciones en ambas direcciones. PRD 1.14.
   por la config (política de T5, no aritmética de slots); y el contrato de filtrado por rango
   de `BookingStore.BookingsByAccount`/`ScheduleStore.ListExceptions` no está probado en T2
   (slots re-verifica por día, así que un input más ancho es correcto pero más lento).
+- **L11** — T3 entregado (issue **#92**; el issue de la fase #88 queda como umbrella, no se
+  cierra). El review `review-69e9947ad3130528` levantó un **CRITICAL** que corregí antes de
+  aprobar: un request con `StaffID` **y** `Area` tomaba el staff y descartaba el área en
+  silencio (el carrier lo documentaba y nadie lo enforceaba). Guard aplicado en los dos
+  resolvers, con test que asegura que el rechazo no escribe. Evidencia: 1013 PASS / 0 FAIL con
+  `-race` en los 8 paquetes; el test de dos inserts concurrentes del mismo slot corre 5×
+  estable (una fila, un error semántico).
+- **L12** — Error de proceso propio, registrado: usé el issue de la fase (#88) para T1, T2 y
+  T3 en lugar de abrir uno por work unit, y #88 se cerró con el PR de T1 — así que el PR de T3
+  quedó sin linkage válido y el gate no podía validarlo. Desde T3 en adelante cada work unit
+  abre su propio issue (`type:*` + `status:approved`) y el de la fase se referencia sin
+  keyword de cierre.
+- **L13** — Incidente de CI (2026-12-02): tres runs `pull_request_target` (`pr-gate` ×2 y
+  `close-unsolicited-prs`) terminaron en `startup_failure` con **cero jobs** para el SHA
+  `554a854`, y GitHub **se niega a reintentarlos** (`cannot be retried`). El `ci` real del
+  mismo commit pasó. Se resolvió empujando un commit nuevo (un `startup_failure` no se
+  re-ejecuta; un push/edición genera un run nuevo). Si reaparece en un SHA ya congelado, la
+  ruta del canon es revisar el run antes de tocar el ruleset.

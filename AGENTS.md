@@ -232,6 +232,15 @@ summary — the native lifecycle owns the mechanics; these rules bind the agent.
     self-escalated and reviewed (~2–4 avoidable model runs) although they only added
     tools and store methods; the verifier had already confirmed the diff was clean.
 
+11. **Advisories land in the backlog in the same cycle.** Every non-blocking finding a review
+    reports is written to `odd/tasks/backlog.md` — id, review lineage, the claim summarized,
+    the disposition — as part of the **next work unit's commit**. The literal "in the same
+    commit as the work unit" is impossible for that unit's own advisories: the review runs
+    after its commit. Each row names either the unit that fixed it (with its slice) or the
+    unit that owns it, and the owning unit closes it in its own commit. An advisory that
+    outlives one work unit without a row here, or that lives only in session memory, is a
+    process defect — not a backlog item.
+
 ## Branch & Commit Strategy
 
 - **No direct pushes to `main`.** Every change lands through a feature branch and a pull

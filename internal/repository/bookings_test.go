@@ -1,0 +1,829 @@
+package repository_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
+	"github.com/egkike/crm-ai-business/internal/db"
+	"github.com/egkike/crm-ai-business/internal/domain"
+	"github.com/egkike/crm-ai-business/internal/repository"
+)
+
+// This file pins the RF10 persistence adapter (T3): the no-overbooking contract
+// of the write, the supersede semantics of a reschedule and the range filtering of
+// every booking read. The tests run against a real migrated SQLite file because
+// the invariants they pin — the overlap guard inside the write, the all-or-nothing
+// transaction of a reschedule — are properties of the SQL, not of a Go function.
+
+// The adapter implements the two domain ports of F3 and the two application ports the
+// booking use cases declare (structural satisfaction, which is what makes the wiring
+// of T4 possible without the adapter importing the application layer). Pinned here so
+// a signature change breaks the build instead of the wiring.
+var (
+	_ domain.BookingStore            = (*repository.BookingsRepo)(nil)
+	_ domain.BookingProfileStore     = (*repository.BookingsRepo)(nil)
+	_ usecase.BookingReader          = (*repository.BookingsRepo)(nil)
+	_ usecase.BookableStaffDirectory = (*repository.BookingsRepo)(nil)
+)
+
+// newBookingsOf wires the adapter over handle.
+func newBookingsOf(t *testing.T, handle *sql.DB) *repository.BookingsRepo {
+	t.Helper()
+	repo, err := repository.NewBookingsRepo(handle)
+	if err != nil {
+		t.Fatalf("NewBookingsRepo() error inesperado: %v", err)
+	}
+	return repo
+}
+
+// instant builds the canonical stored shape of an instant (UTC, milliseconds, Z)
+// from a clock time on the fixture day. The tests must hand the adapter canonical
+// values: Booking.Validate enforces that form, so a fixture in another spelling
+// would be pinned against a row no use case can produce.
+func instant(hour, minute int) string {
+	return time.Date(2026, time.March, 2, hour, minute, 0, 0, time.UTC).Format(domain.InstantLayout)
+}
+
+// staffFixture is the shape of a bookable (or not) accounts row.
+type staffFixture struct {
+	id         string
+	name       string
+	bookable   bool
+	bufferMin  *int
+	memberArea string
+}
+
+// seedBookableStaff inserts the accounts row and, when memberArea is set, its membership.
+func seedBookableStaff(t *testing.T, handle *sql.DB, staff staffFixture) {
+	t.Helper()
+	bookable := 0
+	if staff.bookable {
+		bookable = 1
+	}
+	_, err := handle.Exec(
+		`INSERT INTO accounts (id, email, role, is_active, display_name, is_bookable, buffer_min)
+		 VALUES (?, ?, 'staff', 1, ?, ?, ?)`,
+		staff.id, staff.id+"@example.com", staff.name, bookable, staff.bufferMin,
+	)
+	if err != nil {
+		t.Fatalf("sembrar el staff %s: %v", staff.id, err)
+	}
+	if staff.memberArea != "" {
+		if _, err := handle.Exec(
+			`INSERT INTO areas_accounts (area_id, account_id) VALUES (?, ?)`,
+			staff.memberArea, staff.id); err != nil {
+			t.Fatalf("sembrar la membresía de %s: %v", staff.id, err)
+		}
+	}
+}
+
+// activeBooking is the fixture shape of one bookings row in a given state.
+type activeBooking struct {
+	id        string
+	clientID  string
+	accountID string
+	kind      domain.BookingKind
+	startsAt  string
+	endsAt    string
+	state     domain.BookingState
+	createdAt string
+}
+
+// seedBooking inserts one booking row directly, so a read test can build the
+// stored state it needs without going through the write under test.
+func seedBooking(t *testing.T, handle *sql.DB, booking activeBooking) {
+	t.Helper()
+	state := booking.state
+	if state == "" {
+		state = domain.BookingStateActive
+	}
+	createdAt := booking.createdAt
+	if createdAt == "" {
+		createdAt = instant(0, 0)
+	}
+	if _, err := handle.Exec(
+		`INSERT INTO bookings (id, client_id, account_id, kind, starts_at, ends_at, state, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		booking.id, booking.clientID, booking.accountID, string(booking.kind),
+		booking.startsAt, booking.endsAt, string(state), createdAt, createdAt,
+	); err != nil {
+		t.Fatalf("sembrar la reserva %s: %v", booking.id, err)
+	}
+}
+
+// countRows counts the rows of one table: the assertion a rejected write needs
+// ("nothing was written").
+func countRows(t *testing.T, handle *sql.DB, query string, args ...any) int {
+	t.Helper()
+	var count int
+	if err := handle.QueryRow(query, args...).Scan(&count); err != nil {
+		t.Fatalf("contar filas: %v", err)
+	}
+	return count
+}
+
+// bookingOf builds the service appointment the tests insert.
+func bookingOf(id, clientID, accountID, startsAt, endsAt string) domain.Booking {
+	return domain.Booking{
+		ID:        id,
+		ClientID:  clientID,
+		AccountID: accountID,
+		Kind:      domain.KindService,
+		StartsAt:  startsAt,
+		EndsAt:    endsAt,
+		State:     domain.BookingStateActive,
+	}
+}
+
+// TestNewBookingsRepoRejectsNilHandle pins the fail-closed construction rule.
+func TestNewBookingsRepoRejectsNilHandle(t *testing.T) {
+	repo, err := repository.NewBookingsRepo(nil)
+	if err == nil {
+		t.Fatal("NewBookingsRepo(nil) debía fallar (fail-closed)")
+	}
+	if repo != nil {
+		t.Fatalf("NewBookingsRepo(nil) devolvió un adaptador utilizable: %+v", repo)
+	}
+}
+
+// TestInsertBookingStoresTheRow pins the happy path through the port: the row is
+// stored as given and read back with every field of the entity.
+func TestInsertBookingStoresTheRow(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(60), name: "Ana", bookable: true})
+
+	lat, lng := -34.6, -58.4
+	booking := bookingOf(uuid(900), uuid(1), uuid(60), instant(10, 0), instant(10, 30))
+	booking.Kind = domain.KindOnsite
+	booking.Address = "Av. Siempreviva 742"
+	booking.Lat = &lat
+	booking.Lng = &lng
+	booking.Notes = "timbre roto"
+
+	if err := repo.InsertBooking(ctx, booking); err != nil {
+		t.Fatalf("InsertBooking() error inesperado: %v", err)
+	}
+
+	stored, found, err := repo.BookingByID(ctx, uuid(900))
+	if err != nil {
+		t.Fatalf("BookingByID() error inesperado: %v", err)
+	}
+	if !found {
+		t.Fatal("BookingByID() no encontró la reserva recién escrita")
+	}
+	if stored.ClientID != booking.ClientID || stored.AccountID != booking.AccountID {
+		t.Fatalf("referencias = (%q, %q), se esperaba (%q, %q)",
+			stored.ClientID, stored.AccountID, booking.ClientID, booking.AccountID)
+	}
+	if stored.Kind != booking.Kind || stored.State != domain.BookingStateActive {
+		t.Fatalf("clase/estado = (%q, %q), se esperaba (%q, %q)",
+			stored.Kind, stored.State, booking.Kind, domain.BookingStateActive)
+	}
+	if stored.StartsAt != booking.StartsAt || stored.EndsAt != booking.EndsAt {
+		t.Fatalf("ventana = [%s, %s), se esperaba [%s, %s)",
+			stored.StartsAt, stored.EndsAt, booking.StartsAt, booking.EndsAt)
+	}
+	if stored.Address != booking.Address || stored.Notes != booking.Notes {
+		t.Fatalf("dirección/notas = (%q, %q), se esperaba (%q, %q)",
+			stored.Address, stored.Notes, booking.Address, booking.Notes)
+	}
+	if stored.Lat == nil || stored.Lng == nil || *stored.Lat != lat || *stored.Lng != lng {
+		t.Fatalf("coordenadas = (%v, %v), se esperaba (%v, %v)", stored.Lat, stored.Lng, lat, lng)
+	}
+}
+
+// TestBookingByIDReadsANonCanonicalRow pins the tolerant half of the instant contract:
+// a row already on disk in another spelling of the same moment (an offset, finer
+// precision) is read back in the canonical form, so it still compares textually
+// against the rows the write produces.
+func TestBookingByIDReadsANonCanonicalRow(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(60), name: "Ana", bookable: true})
+	if _, err := handle.Exec(
+		`INSERT INTO bookings (id, client_id, account_id, kind, starts_at, ends_at, state)
+		 VALUES (?, ?, ?, 'servicio', '2026-03-02T12:00:00+02:00', '2026-03-02T12:30:00+02:00', 'activa')`,
+		uuid(940), uuid(1), uuid(60)); err != nil {
+		t.Fatalf("sembrar la reserva no canónica: %v", err)
+	}
+
+	booking, found, err := repo.BookingByID(ctx, uuid(940))
+	if err != nil || !found {
+		t.Fatalf("BookingByID() = (%v, %v), se esperaba encontrada", found, err)
+	}
+	if booking.StartsAt != instant(10, 0) || booking.EndsAt != instant(10, 30) {
+		t.Fatalf("ventana leída = [%s, %s), se esperaba [%s, %s)",
+			booking.StartsAt, booking.EndsAt, instant(10, 0), instant(10, 30))
+	}
+}
+
+// TestInsertBookingRejectsOverlap pins RF10's no-overbooking rule from the write:
+// a second active booking that intersects the window of an existing one is
+// rejected with domain.ErrBookingOverlap and nothing is written.
+func TestInsertBookingRejectsOverlap(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name     string
+		prepare  func(t *testing.T, handle *sql.DB, repo *repository.BookingsRepo)
+		booking  func() domain.Booking
+		rejected bool
+	}{
+		{
+			name:    "una reserva activa que empieza antes y termina dentro se rechaza",
+			prepare: func(t *testing.T, handle *sql.DB, _ *repository.BookingsRepo) { seedExistingBookings(t, handle) },
+			booking: func() domain.Booking {
+				return bookingOf(uuid(910), uuid(1), uuid(60), instant(10, 15), instant(10, 45))
+			},
+			rejected: true,
+		},
+		{
+			name:    "una reserva activa que contiene la ventana se rechaza",
+			prepare: func(t *testing.T, handle *sql.DB, _ *repository.BookingsRepo) { seedExistingBookings(t, handle) },
+			booking: func() domain.Booking {
+				return bookingOf(uuid(911), uuid(1), uuid(60), instant(10, 0), instant(10, 30))
+			},
+			rejected: true,
+		},
+		{
+			name:    "una reserva activa que empieza dentro y termina después se rechaza",
+			prepare: func(t *testing.T, handle *sql.DB, _ *repository.BookingsRepo) { seedExistingBookings(t, handle) },
+			booking: func() domain.Booking {
+				return bookingOf(uuid(912), uuid(1), uuid(60), instant(9, 45), instant(10, 10))
+			},
+			rejected: true,
+		},
+		{
+			name:    "una reserva que empieza donde la otra termina se acepta",
+			prepare: func(t *testing.T, handle *sql.DB, _ *repository.BookingsRepo) { seedExistingBookings(t, handle) },
+			booking: func() domain.Booking {
+				return bookingOf(uuid(913), uuid(1), uuid(60), instant(10, 30), instant(11, 0))
+			},
+		},
+		{
+			name: "una reserva cancelada no bloquea su ventana",
+			prepare: func(t *testing.T, handle *sql.DB, _ *repository.BookingsRepo) {
+				seedBooking(t, handle, activeBooking{
+					id: uuid(920), clientID: uuid(1), accountID: uuid(60),
+					kind: domain.KindService, startsAt: instant(10, 0), endsAt: instant(10, 30),
+					state: domain.BookingStateCancelled,
+				})
+			},
+			booking: func() domain.Booking {
+				return bookingOf(uuid(914), uuid(1), uuid(60), instant(10, 0), instant(10, 30))
+			},
+		},
+		{
+			name: "una reserva reprogramada no bloquea su ventana",
+			prepare: func(t *testing.T, handle *sql.DB, _ *repository.BookingsRepo) {
+				seedBooking(t, handle, activeBooking{
+					id: uuid(921), clientID: uuid(1), accountID: uuid(60),
+					kind: domain.KindService, startsAt: instant(10, 0), endsAt: instant(10, 30),
+					state: domain.BookingStateRescheduled,
+				})
+			},
+			booking: func() domain.Booking {
+				return bookingOf(uuid(915), uuid(1), uuid(60), instant(10, 0), instant(10, 30))
+			},
+		},
+		{
+			name:    "la misma ventana de otro staff se acepta",
+			prepare: func(t *testing.T, handle *sql.DB, _ *repository.BookingsRepo) { seedExistingBookings(t, handle) },
+			booking: func() domain.Booking {
+				return bookingOf(uuid(916), uuid(1), uuid(61), instant(10, 0), instant(10, 30))
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handle := openDB(t)
+			repo := newBookingsOf(t, handle)
+			seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+			seedBookableStaff(t, handle, staffFixture{id: uuid(60), name: "Ana", bookable: true})
+			seedBookableStaff(t, handle, staffFixture{id: uuid(61), name: "Beto", bookable: true})
+			tc.prepare(t, handle, repo)
+
+			before := countRows(t, handle, `SELECT COUNT(*) FROM bookings`)
+			err := repo.InsertBooking(ctx, tc.booking())
+			after := countRows(t, handle, `SELECT COUNT(*) FROM bookings`)
+
+			if tc.rejected {
+				if !errors.Is(err, domain.ErrBookingOverlap) {
+					t.Fatalf("InsertBooking() error = %v, se esperaba domain.ErrBookingOverlap", err)
+				}
+				if after != before {
+					t.Fatalf("filas de bookings = %d, se esperaba %d (un rechazo no escribe nada)", after, before)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("InsertBooking() error inesperado: %v", err)
+			}
+			if after != before+1 {
+				t.Fatalf("filas de bookings = %d, se esperaba %d", after, before+1)
+			}
+		})
+	}
+}
+
+// seedExistingBookings stores the account and the appointment the overlap
+// subtests collide with: client uuid(1), staff uuid(60), window 10:00–10:30.
+func seedExistingBookings(t *testing.T, handle *sql.DB) {
+	t.Helper()
+	seedBooking(t, handle, activeBooking{
+		id: uuid(901), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(10, 0), endsAt: instant(10, 30),
+	})
+}
+
+// TestInsertBookingConcurrentSameSlot pins the race the rule exists to close: two
+// callers inserting the same window of the same staff must produce exactly one row
+// and exactly one semantic overlap rejection. The invariant lives in the write, so
+// no interleaving of the two calls can produce two active bookings.
+func TestInsertBookingConcurrentSameSlot(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(60), name: "Ana", bookable: true})
+
+	const attempts = 2
+	errs := make([]error, attempts)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for index := 0; index < attempts; index++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			<-start
+			errs[index] = repo.InsertBooking(ctx, bookingOf(
+				uuid(930+index), uuid(1), uuid(60), instant(10, 0), instant(10, 30)))
+		}(index)
+	}
+	close(start)
+	wg.Wait()
+
+	var accepted, rejected int
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			accepted++
+		case errors.Is(err, domain.ErrBookingOverlap):
+			rejected++
+		default:
+			t.Fatalf("InsertBooking() error inesperado: %v", err)
+		}
+	}
+	if accepted != 1 || rejected != 1 {
+		t.Fatalf("aceptadas/rechazadas = %d/%d, se esperaba 1/1 (errores: %v)", accepted, rejected, errs)
+	}
+	if rows := countRows(t, handle, `SELECT COUNT(*) FROM bookings`); rows != 1 {
+		t.Fatalf("filas de bookings = %d, se esperaba 1", rows)
+	}
+}
+
+// TestCancelBookingFreesTheWindow pins the cancel semantics of the port: the row
+// becomes 'cancelada' (found=true), a second cancel is SUCCESS without touching the
+// row, an unknown id is found=false, and a 'reprogramada' row is never rewritten —
+// history is not resurrected into a cancellation.
+func TestCancelBookingFreesTheWindow(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(60), name: "Ana", bookable: true})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(901), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(10, 0), endsAt: instant(10, 30),
+	})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(902), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(11, 0), endsAt: instant(11, 30),
+		state: domain.BookingStateRescheduled,
+	})
+
+	cancelled, found, err := repo.CancelBooking(ctx, uuid(901))
+	if err != nil {
+		t.Fatalf("CancelBooking() error inesperado: %v", err)
+	}
+	if !found || cancelled.State != domain.BookingStateCancelled {
+		t.Fatalf("CancelBooking() = (%q, %v), se esperaba ('cancelada', true)", cancelled.State, found)
+	}
+
+	// La ventana quedó libre: la misma staff acepta una reserva nueva en ese horario.
+	if err := repo.InsertBooking(ctx, bookingOf(uuid(903), uuid(1), uuid(60), instant(10, 0), instant(10, 30))); err != nil {
+		t.Fatalf("InsertBooking() tras cancelar error inesperado: %v", err)
+	}
+
+	again, found, err := repo.CancelBooking(ctx, uuid(901))
+	if err != nil || !found {
+		t.Fatalf("CancelBooking() repetido = (%v, %v), se esperaba éxito", found, err)
+	}
+	if again.State != domain.BookingStateCancelled {
+		t.Fatalf("estado tras cancelar dos veces = %q, se esperaba 'cancelada'", again.State)
+	}
+
+	if _, found, err := repo.CancelBooking(ctx, uuid(999)); err != nil || found {
+		t.Fatalf("CancelBooking(desconocida) = (%v, %v), se esperaba (false, nil)", found, err)
+	}
+
+	history, found, err := repo.CancelBooking(ctx, uuid(902))
+	if err != nil || !found {
+		t.Fatalf("CancelBooking(reprogramada) = (%v, %v), se esperaba (true, nil)", found, err)
+	}
+	if history.State != domain.BookingStateRescheduled {
+		t.Fatalf("estado de la reserva reprogramada = %q, se esperaba que no cambie", history.State)
+	}
+}
+
+// TestRescheduleBookingSupersedesAndKeepsHistory pins the port's reschedule
+// contract: the previous row becomes 'reprogramada' keeping its ORIGINAL window, a
+// new 'activa' row carries the new one, and the whole move is all-or-nothing.
+func TestRescheduleBookingSupersedesAndKeepsHistory(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(60), name: "Ana", bookable: true})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(901), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(10, 0), endsAt: instant(10, 30),
+	})
+	// La ventana destino está ocupada por otra reserva activa.
+	seedClient(t, handle, client{id: uuid(2), phone: "+5491100000002", name: "Otro ****0002"})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(902), clientID: uuid(2), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(12, 0), endsAt: instant(12, 30),
+	})
+
+	t.Run("reprogramar a una ventana ocupada no escribe nada", func(t *testing.T) {
+		next := bookingOf(uuid(904), uuid(1), uuid(60), instant(12, 0), instant(12, 30))
+		before := countRows(t, handle, `SELECT COUNT(*) FROM bookings`)
+		if _, found, err := repo.RescheduleBooking(ctx, uuid(901), next); !errors.Is(err, domain.ErrBookingOverlap) || !found {
+			t.Fatalf("RescheduleBooking() = (%v, %v), se esperaba (true, domain.ErrBookingOverlap)", found, err)
+		}
+		if after := countRows(t, handle, `SELECT COUNT(*) FROM bookings`); after != before {
+			t.Fatalf("filas de bookings = %d, se esperaba %d (la transacción es todo o nada)", after, before)
+		}
+		previous, _, err := repo.BookingByID(ctx, uuid(901))
+		if err != nil {
+			t.Fatalf("BookingByID() error inesperado: %v", err)
+		}
+		if previous.State != domain.BookingStateActive {
+			t.Fatalf("estado de la reserva original = %q, se esperaba 'activa' tras el rechazo", previous.State)
+		}
+	})
+
+	t.Run("reprogramar supersede la fila vieja e inserta la nueva", func(t *testing.T) {
+		next := bookingOf(uuid(905), uuid(1), uuid(60), instant(15, 0), instant(15, 30))
+		created, found, err := repo.RescheduleBooking(ctx, uuid(901), next)
+		if err != nil || !found {
+			t.Fatalf("RescheduleBooking() = (%v, %v), se esperaba éxito", found, err)
+		}
+		if created.ID != uuid(905) || created.StartsAt != next.StartsAt {
+			t.Fatalf("reserva nueva = (%q, %s), se esperaba (%q, %s)",
+				created.ID, created.StartsAt, next.ID, next.StartsAt)
+		}
+		if created.State != domain.BookingStateActive {
+			t.Fatalf("estado de la reserva nueva = %q, se esperaba 'activa'", created.State)
+		}
+
+		previous, _, err := repo.BookingByID(ctx, uuid(901))
+		if err != nil {
+			t.Fatalf("BookingByID() error inesperado: %v", err)
+		}
+		if previous.State != domain.BookingStateRescheduled {
+			t.Fatalf("estado de la reserva original = %q, se esperaba 'reprogramada'", previous.State)
+		}
+		if previous.StartsAt != instant(10, 0) || previous.EndsAt != instant(10, 30) {
+			t.Fatalf("la fila reprogramada conserva su ventana original, se obtuvo [%s, %s)",
+				previous.StartsAt, previous.EndsAt)
+		}
+
+		// La fila reprogramada ya no bloquea su ventana original.
+		if err := repo.InsertBooking(ctx, bookingOf(uuid(906), uuid(2), uuid(60), instant(10, 0), instant(10, 30))); err != nil {
+			t.Fatalf("InsertBooking() en la ventana liberada error inesperado: %v", err)
+		}
+	})
+
+	t.Run("reprogramar una reserva inexistente no escribe nada", func(t *testing.T) {
+		next := bookingOf(uuid(907), uuid(1), uuid(60), instant(16, 0), instant(16, 30))
+		before := countRows(t, handle, `SELECT COUNT(*) FROM bookings`)
+		if _, found, err := repo.RescheduleBooking(ctx, uuid(999), next); err != nil || found {
+			t.Fatalf("RescheduleBooking(desconocida) = (%v, %v), se esperaba (false, nil)", found, err)
+		}
+		if after := countRows(t, handle, `SELECT COUNT(*) FROM bookings`); after != before {
+			t.Fatalf("filas de bookings = %d, se esperaba %d", after, before)
+		}
+	})
+}
+
+// TestBookingsByAccountFiltersByWindow pins the agenda read: only the bookings that
+// INTERSECT the window are returned, ordered by starts_at and in every state (the
+// state filter belongs to the caller).
+func TestBookingsByAccountFiltersByWindow(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(60), name: "Ana", bookable: true})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(61), name: "Beto", bookable: true})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(901), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(9, 0), endsAt: instant(9, 30),
+	})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(902), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(10, 0), endsAt: instant(10, 30),
+		state: domain.BookingStateCancelled,
+	})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(903), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(11, 0), endsAt: instant(11, 30),
+	})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(904), clientID: uuid(1), accountID: uuid(61),
+		kind: domain.KindService, startsAt: instant(10, 0), endsAt: instant(10, 30),
+	})
+
+	window := domain.BookingRange{From: instant(9, 45), To: instant(11, 15)}
+	bookings, err := repo.BookingsByAccount(ctx, uuid(60), window)
+	if err != nil {
+		t.Fatalf("BookingsByAccount() error inesperado: %v", err)
+	}
+	got := make([]string, 0, len(bookings))
+	for _, booking := range bookings {
+		got = append(got, booking.ID)
+		if booking.AccountID != uuid(60) {
+			t.Fatalf("la lectura trajo una reserva de otro staff: %+v", booking)
+		}
+	}
+	// 9:00–9:30 queda fuera (termina antes del inicio de la ventana), 10:00 entra
+	// aunque esté cancelada (el estado es filtro del llamador) y 11:00 entra porque
+	// intersecta.
+	want := []string{uuid(902), uuid(903)}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("reservas = %v, se esperaba %v", got, want)
+	}
+
+	unbounded, err := repo.BookingsByAccount(ctx, uuid(60), domain.BookingRange{})
+	if err != nil {
+		t.Fatalf("BookingsByAccount(sin ventana) error inesperado: %v", err)
+	}
+	if len(unbounded) != 3 {
+		t.Fatalf("reservas sin ventana = %d, se esperaba 3", len(unbounded))
+	}
+}
+
+// TestBookingsByClientFiltersByWindow pins the client history read.
+func TestBookingsByClientFiltersByWindow(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	seedClient(t, handle, client{id: uuid(2), phone: "+5491100000002", name: "Otro ****0002"})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(60), name: "Ana", bookable: true})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(61), name: "Beto", bookable: true})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(901), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(9, 0), endsAt: instant(9, 30),
+	})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(902), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(13, 0), endsAt: instant(13, 30),
+	})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(903), clientID: uuid(2), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(13, 0), endsAt: instant(13, 30),
+	})
+
+	bookings, err := repo.BookingsByClient(ctx, uuid(1), domain.BookingRange{From: instant(12, 0)})
+	if err != nil {
+		t.Fatalf("BookingsByClient() error inesperado: %v", err)
+	}
+	if len(bookings) != 1 || bookings[0].ID != uuid(902) {
+		t.Fatalf("reservas del cliente = %+v, se esperaba solo %s", bookings, uuid(902))
+	}
+}
+
+// TestBookingsInRangeGroupsTheAreaStaff pins the read the availability calculation
+// uses for an area: the bookings of several staff in one query, ordered by staff and
+// start, so the caller groups them without a second read.
+func TestBookingsInRangeGroupsTheAreaStaff(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(60), name: "Ana", bookable: true})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(61), name: "Beto", bookable: true})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(62), name: "Caro", bookable: true})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(901), clientID: uuid(1), accountID: uuid(61),
+		kind: domain.KindService, startsAt: instant(10, 0), endsAt: instant(10, 30),
+	})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(902), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(11, 0), endsAt: instant(11, 30),
+	})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(903), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(9, 0), endsAt: instant(9, 30),
+	})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(904), clientID: uuid(1), accountID: uuid(62),
+		kind: domain.KindService, startsAt: instant(10, 0), endsAt: instant(10, 30),
+	})
+
+	bookings, err := repo.BookingsInRange(ctx, []string{uuid(60), uuid(61)}, domain.BookingRange{})
+	if err != nil {
+		t.Fatalf("BookingsInRange() error inesperado: %v", err)
+	}
+	got := make([]string, 0, len(bookings))
+	for _, booking := range bookings {
+		got = append(got, booking.ID)
+	}
+	want := []string{uuid(903), uuid(902), uuid(901)}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("reservas = %v, se esperaba %v (ordenadas por staff y luego por inicio)", got, want)
+	}
+
+	empty, err := repo.BookingsInRange(ctx, nil, domain.BookingRange{})
+	if err != nil {
+		t.Fatalf("BookingsInRange(nil) error inesperado: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("BookingsInRange(nil) = %d reservas, se esperaba ninguna", len(empty))
+	}
+}
+
+// TestBookableStaffRotation pins the staff reads of the area queries: only bookable
+// accounts are offered, the buffer travels with the answer, and the area order is
+// the derived rotation the ticket queue uses — never-booked first, then the account
+// that has gone longest without receiving an appointment.
+func TestBookableStaffRotation(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	buffer := 15
+	seedBookableStaff(t, handle, staffFixture{
+		id: uuid(60), name: "Ana", bookable: true, bufferMin: &buffer, memberArea: db.AreaVentasID,
+	})
+	seedBookableStaff(t, handle, staffFixture{
+		id: uuid(61), name: "Beto", bookable: true, memberArea: db.AreaVentasID,
+	})
+	seedBookableStaff(t, handle, staffFixture{
+		id: uuid(62), name: "Caro", bookable: false, memberArea: db.AreaVentasID,
+	})
+	seedBookableStaff(t, handle, staffFixture{
+		id: uuid(63), name: "Dani", bookable: true, memberArea: db.AreaVentasID,
+	})
+
+	t.Run("el staff explícito reporta su buffer", func(t *testing.T) {
+		got, found, err := repo.BookableStaff(ctx, uuid(60))
+		if err != nil || !found {
+			t.Fatalf("BookableStaff() = (%v, %v), se esperaba encontrado", found, err)
+		}
+		if got != buffer {
+			t.Fatalf("buffer = %d, se esperaba %d", got, buffer)
+		}
+		if _, found, err := repo.BookableStaff(ctx, uuid(62)); err != nil || found {
+			t.Fatalf("BookableStaff(no agendable) = (%v, %v), se esperaba (false, nil)", found, err)
+		}
+		if bufferMin, found, err := repo.BookableStaff(ctx, uuid(63)); err != nil || !found || bufferMin != 0 {
+			t.Fatalf("BookableStaff(sin buffer) = (%d, %v, %v), se esperaba (0, true, nil)", bufferMin, found, err)
+		}
+	})
+
+	// Ana recibió una reserva después que las demás (o Dani nunca recibió): el
+	// orden deriva de las reservas, no de un cursor almacenado.
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(901), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(10, 0), endsAt: instant(10, 30),
+		createdAt: instant(8, 0),
+	})
+
+	t.Run("el área ofrece solo staff agendable, en orden de rotación", func(t *testing.T) {
+		staff, err := repo.BookableStaffOfArea(ctx, db.AreaVentasID)
+		if err != nil {
+			t.Fatalf("BookableStaffOfArea() error inesperado: %v", err)
+		}
+		// Beto y Dani nunca recibieron una reserva: van primero, ordenados por id;
+		// Ana, con la reserva más reciente, va última. Caro no es agendable.
+		want := []string{uuid(61), uuid(63), uuid(60)}
+		if !reflect.DeepEqual(staff, want) {
+			t.Fatalf("staff del área = %v, se esperaba %v", staff, want)
+		}
+	})
+
+	t.Run("un área sin membresías o inexistente responde vacío", func(t *testing.T) {
+		staff, err := repo.BookableStaffOfArea(ctx, uuid(999))
+		if err != nil {
+			t.Fatalf("BookableStaffOfArea(inexistente) error inesperado: %v", err)
+		}
+		if len(staff) != 0 {
+			t.Fatalf("staff = %v, se esperaba vacío", staff)
+		}
+	})
+}
+
+// TestKindMinutesRoundTrip pins the per-class durations of RF10 and the
+// compatibility fold of the delivery alias: a class nobody configured is ABSENT
+// from the map (never zero), the alias answers only when delivery_min is NULL, and a
+// save writes delivery_min (never the alias).
+func TestKindMinutesRoundTrip(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	t.Run("sin perfil configurado el mapa está vacío", func(t *testing.T) {
+		minutes, err := repo.LoadKindMinutes(ctx)
+		if err != nil {
+			t.Fatalf("LoadKindMinutes() error inesperado: %v", err)
+		}
+		if len(minutes) != 0 {
+			t.Fatalf("minutos = %v, se esperaba vacío", minutes)
+		}
+	})
+
+	if _, err := handle.Exec(`INSERT INTO business_profile (id, name) VALUES (1, 'Taller')`); err != nil {
+		t.Fatalf("sembrar el perfil: %v", err)
+	}
+
+	if err := repo.SaveKindMinutes(ctx, map[domain.BookingKind]int{
+		domain.KindService:  30,
+		domain.KindOnsite:   90,
+		domain.KindDelivery: 45,
+	}); err != nil {
+		t.Fatalf("SaveKindMinutes() error inesperado: %v", err)
+	}
+
+	minutes, err := repo.LoadKindMinutes(ctx)
+	if err != nil {
+		t.Fatalf("LoadKindMinutes() error inesperado: %v", err)
+	}
+	want := map[domain.BookingKind]int{
+		domain.KindService:  30,
+		domain.KindOnsite:   90,
+		domain.KindDelivery: 45,
+	}
+	if !reflect.DeepEqual(minutes, want) {
+		t.Fatalf("minutos = %v, se esperaba %v", minutes, want)
+	}
+
+	t.Run("la clase ausente del mapa queda como está", func(t *testing.T) {
+		if err := repo.SaveKindMinutes(ctx, map[domain.BookingKind]int{domain.KindService: 20}); err != nil {
+			t.Fatalf("SaveKindMinutes() error inesperado: %v", err)
+		}
+		minutes, err := repo.LoadKindMinutes(ctx)
+		if err != nil {
+			t.Fatalf("LoadKindMinutes() error inesperado: %v", err)
+		}
+		if minutes[domain.KindService] != 20 || minutes[domain.KindOnsite] != 90 {
+			t.Fatalf("minutos = %v, se esperaba service=20 y onsite=90 intacto", minutes)
+		}
+	})
+
+	t.Run("el alias de delivery responde solo cuando delivery_min es NULL", func(t *testing.T) {
+		if _, err := handle.Exec(
+			`UPDATE business_profile SET delivery_min = NULL, default_delivery_min = 60 WHERE id = 1`); err != nil {
+			t.Fatalf("preparar el alias: %v", err)
+		}
+		minutes, err := repo.LoadKindMinutes(ctx)
+		if err != nil {
+			t.Fatalf("LoadKindMinutes() error inesperado: %v", err)
+		}
+		if minutes[domain.KindDelivery] != 60 {
+			t.Fatalf("delivery = %d, se esperaba 60 desde el alias", minutes[domain.KindDelivery])
+		}
+
+		// Una escritura siempre apunta a delivery_min, nunca al alias.
+		if err := repo.SaveKindMinutes(ctx, map[domain.BookingKind]int{domain.KindDelivery: 50}); err != nil {
+			t.Fatalf("SaveKindMinutes() error inesperado: %v", err)
+		}
+		if got := countRows(t, handle, `SELECT COUNT(*) FROM business_profile WHERE delivery_min = 50 AND default_delivery_min = 60`); got != 1 {
+			t.Fatal("SaveKindMinutes() debía escribir delivery_min y dejar el alias intacto")
+		}
+	})
+}
