@@ -420,3 +420,109 @@ func TestComposedBookingToolsServeWithAConfiguredTimezone(t *testing.T) {
 		t.Fatalf("agenda = %d entradas, se esperaba ninguna (no hay reservas sembradas)", len(agendaResult.StructuredContent.Entries))
 	}
 }
+
+// TestComposedScheduleAdminSurfaceIsOwnerOnly pins the RF10 administration surface on the
+// REAL composition (T5): the four tools are announced to the owner, they work against the
+// real repositories (a week with a buffer is stored and read back), and they are refused to
+// the staff member whose own hours they configure — at the transport barrier, before the use
+// case, and the refusal does not touch the schedule.
+//
+// The composed graph is the one the binary ships, which is the only place the four ports of
+// usecase.ScheduleAdmin (schedule adapter, bookable-staff read, profile, buffer write) are
+// wired together.
+func TestComposedScheduleAdminSurfaceIsOwnerOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wiring.db")
+	seedBookingSurface(t, path, "America/Argentina/Buenos_Aires")
+	t.Setenv(db.EnvPath, path)
+
+	composed, err := buildMCPHandler(60 * time.Second)
+	if err != nil {
+		t.Fatalf("buildMCPHandler() = %v", err)
+	}
+
+	list := postMCP(t, composed.handler, composedOwnerPhone, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	if list.Error != nil {
+		t.Fatalf("tools/list = %+v", list.Error)
+	}
+	var tools struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(list.Result, &tools); err != nil {
+		t.Fatalf("tools/list ilegible: %v (%s)", err, list.Result)
+	}
+	announced := make(map[string]bool, len(tools.Tools))
+	for _, tool := range tools.Tools {
+		announced[tool.Name] = true
+	}
+	for _, want := range []string{"set_staff_schedule", "add_hours_exception", "remove_hours_exception", "list_staff_schedule"} {
+		if !announced[want] {
+			t.Fatalf("tools/list = %v, falta %q", announced, want)
+		}
+	}
+
+	// A week with a buffer, through the composed handler.
+	set := callComposedTool(t, composed.handler, composedOwnerPhone, "set_staff_schedule",
+		`{"staff_id":"`+composedStaffID+`","windows":[{"weekday":1,"start_min":540,"end_min":780}],"buffer_min":20}`)
+	if set.Error != nil {
+		t.Fatalf("set_staff_schedule = %+v, se esperaba una respuesta", set.Error)
+	}
+	var setResult struct {
+		StructuredContent struct {
+			BufferMin int `json:"buffer_min"`
+			Windows   []struct {
+				Weekday  int `json:"weekday"`
+				StartMin int `json:"start_min"`
+				EndMin   int `json:"end_min"`
+			} `json:"windows"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(set.Result, &setResult); err != nil {
+		t.Fatalf("result ilegible: %v (%s)", err, set.Result)
+	}
+	if setResult.StructuredContent.BufferMin != 20 || len(setResult.StructuredContent.Windows) != 1 {
+		t.Fatalf("respuesta = %+v, se esperaba el buffer 20 y una ventana", setResult.StructuredContent)
+	}
+
+	// Read back through the composed handler: the week REPLACED the seeded one (the seed
+	// covers all seven days, so one row left is only possible if the write happened).
+	read := callComposedTool(t, composed.handler, composedOwnerPhone, "list_staff_schedule",
+		`{"staff_id":"`+composedStaffID+`"}`)
+	if read.Error != nil {
+		t.Fatalf("list_staff_schedule = %+v, se esperaba una respuesta", read.Error)
+	}
+	var readResult struct {
+		StructuredContent struct {
+			BufferMin int `json:"buffer_min"`
+			Windows   []struct {
+				Weekday int `json:"weekday"`
+			} `json:"windows"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(read.Result, &readResult); err != nil {
+		t.Fatalf("result ilegible: %v (%s)", err, read.Result)
+	}
+	if readResult.StructuredContent.BufferMin != 20 || len(readResult.StructuredContent.Windows) != 1 {
+		t.Fatalf("horario leído = %+v, se esperaba el buffer 20 y una única ventana", readResult.StructuredContent)
+	}
+
+	// The staff member whose hours those are: refused before the use case runs.
+	refused := callComposedTool(t, composed.handler, composedStaffPhone, "set_staff_schedule",
+		`{"staff_id":"`+composedStaffID+`","windows":[]}`)
+	if refused.Error == nil || refused.Error.Code != -32000 {
+		t.Fatalf("set_staff_schedule de un staff = %+v, se esperaba -32000", refused.Error)
+	}
+	if code := refused.dataCode(t); code != "role_not_allowed" {
+		t.Fatalf("data.code = %q, se esperaba role_not_allowed", code)
+	}
+
+	after := callComposedTool(t, composed.handler, composedOwnerPhone, "list_staff_schedule",
+		`{"staff_id":"`+composedStaffID+`"}`)
+	if err := json.Unmarshal(after.Result, &readResult); err != nil {
+		t.Fatalf("result ilegible: %v (%s)", err, after.Result)
+	}
+	if len(readResult.StructuredContent.Windows) != 1 {
+		t.Fatalf("horario tras el intento del staff = %+v, el rechazo no debía tocarlo", readResult.StructuredContent)
+	}
+}

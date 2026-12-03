@@ -702,6 +702,48 @@ func TestCreateBookingSelectsTheStaffOfAnArea(t *testing.T) {
 		}
 	})
 
+	t.Run("un horario fuera de la grilla no es un horario tomado", func(t *testing.T) {
+		// Rider R3-area-off-grid-false-slot-taken (T5): 10:15 no existe en la grilla de
+		// 30 minutos que abre a las 9:00, pero NADIE lo ocupa. Decir "ese horario ya está
+		// tomado" manda al cliente a elegir otra hora de una lista que tampoco lo tiene,
+		// así que el rechazo nombra la causa real: la grilla.
+		fixture := newBookingFixture(t)
+
+		_, err := fixture.uc.CreateBooking(context.Background(),
+			bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+				Kind:     domain.KindService,
+				StartsAt: at(10, 15),
+				Area:     "ventas",
+			})
+		assertSemanticCode(t, err, usecase.CodeBookingSlotOffGrid)
+		assertNotTaken(t, err)
+
+		if len(fixture.bookings.inserted) != 0 {
+			t.Fatalf("escrituras = %d, se esperaba ninguna", len(fixture.bookings.inserted))
+		}
+	})
+
+	t.Run("la grilla del área es la que cada staff ofrece, no una del área entera", func(t *testing.T) {
+		// El mismo 10:15 del caso anterior, pero Beto trabaja desde las 10:15: la grilla
+		// del área es la unión de las grillas de sus miembros, así que ese horario SÍ se
+		// puede agendar y el rechazo no debe aparecer.
+		fixture := newBookingFixture(t)
+		fixture.schedules.schedule[betoStaff] = []domain.ScheduleEntry{{Weekday: 1, StartMin: 10*60 + 15, EndMin: 17 * 60}}
+
+		created, err := fixture.uc.CreateBooking(context.Background(),
+			bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+				Kind:     domain.KindService,
+				StartsAt: at(10, 15),
+				Area:     "ventas",
+			})
+		if err != nil {
+			t.Fatalf("CreateBooking() error inesperado: %v", err)
+		}
+		if created.AccountID != betoStaff {
+			t.Fatalf("staff = %q, se esperaba %q (el único cuya grilla abre a las 10:15)", created.AccountID, betoStaff)
+		}
+	})
+
 	t.Run("un área sin staff agendable se rechaza", func(t *testing.T) {
 		fixture := newBookingFixture(t)
 		fixture.staff.areas[bookingArea] = nil
@@ -728,6 +770,22 @@ func TestCreateBookingSelectsTheStaffOfAnArea(t *testing.T) {
 		assertSemantic(t, err, usecase.CodeUnknownBookingSelection,
 			`la forma de elegir al staff "primero-que-responda" no es válida: usá "earliest-slot" o "round-robin".`)
 	})
+}
+
+// assertNotTaken pins the family of the off-grid rejection: it never claims the slot is
+// occupied, because that is the sentence the rider fixed.
+func assertNotTaken(t *testing.T, err error) {
+	t.Helper()
+	var semantic *usecase.SemanticError
+	if !errors.As(err, &semantic) {
+		t.Fatalf("err = %v (%T), se esperaba *usecase.SemanticError", err, err)
+	}
+	if strings.Contains(semantic.Message(), "tomado") {
+		t.Fatalf("mensaje = %q, no debe decir que el horario está tomado", semantic.Message())
+	}
+	if !strings.Contains(semantic.Message(), "grilla") {
+		t.Fatalf("mensaje = %q, debe nombrar la grilla como causa", semantic.Message())
+	}
 }
 
 // TestCreateBookingValidatesTheClassAndTheAddress pins that the entity's rules still

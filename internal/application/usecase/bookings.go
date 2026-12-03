@@ -174,6 +174,17 @@ func (s BookingSelection) selection() (BookingSelection, error) {
 // to the appointment.
 const CodeBusinessTimezoneMissing ErrorCode = "business_timezone_missing"
 
+// CodeBookingSlotOffGrid: the requested start does not fall on any slot the staff (or the
+// area's staff) offers — 10:15 when the grid runs 9:00, 9:30, 10:00, 10:30.
+//
+// It is declared here, next to the surface that phrases it, and NOT folded into
+// CodeBookingSlotTaken (usecase/errors.go): the two are different FACTS with different
+// remedies. A taken slot is occupied by an active booking — the client books another
+// hour. An off-grid start is occupied by nothing at all — the client was about to invent
+// an hour the business never offers, and the answer has to point at the availability read
+// (rider R3-area-off-grid-false-slot-taken, T5).
+const CodeBookingSlotOffGrid ErrorCode = "booking_slot_off_grid"
+
 // BusinessZone is the business timezone as the product knows it: a CONFIGURED zone, or
 // the explicit absence of one (RF10, T4a).
 //
@@ -775,6 +786,18 @@ func (uc *Bookings) resolveStaff(
 		return "", err
 	}
 	if len(free) == 0 {
+		// Two different facts hide behind "nobody can take it", and the client's next
+		// move depends on which one it is: an hour a booking occupies (pick another one)
+		// or an hour the grid never offers (there is nothing to pick — read the
+		// availability). The availability WITHOUT the bookings is what tells them apart,
+		// so it is computed only on this branch (rider R3-area-off-grid-false-slot-taken).
+		offGrid, err := uc.offGridInArea(ctx, candidates, startsAt, durationMin, dayFrom, dayTo, location)
+		if err != nil {
+			return "", err
+		}
+		if offGrid {
+			return "", slotOffGridError(area.Name)
+		}
 		return "", slotTakenInAreaError(area.Name)
 	}
 
@@ -795,6 +818,38 @@ func (uc *Bookings) resolveStaff(
 type candidate struct {
 	accountID string
 	firstSlot string
+}
+
+// offGridInArea reports whether the requested start is outside the grid EVERY candidate
+// offers, which is the fact CodeBookingSlotOffGrid names.
+//
+// The probe is the same slot arithmetic over the same week and the same exceptions, with
+// the appointments left out: what is left is exactly "the hours this staff offers", and a
+// start that is not in it was never bookable — whereas a start that IS in it but missing
+// from the booked computation is occupied. It costs one schedule read and one exceptions
+// read per candidate, and it runs only on the rejection branch.
+func (uc *Bookings) offGridInArea(
+	ctx context.Context,
+	accountIDs []string,
+	startsAt string,
+	durationMin int,
+	from, to time.Time,
+	location *time.Location,
+) (bool, error) {
+	for _, accountID := range accountIDs {
+		slots, err := uc.availabilitySlots(ctx, accountID, durationMin, 0, from, to, location, nil)
+		if err != nil {
+			return false, err
+		}
+		for _, slot := range slots {
+			if slot == startsAt {
+				// Somebody offers this hour: it is on a grid, so the reason nobody took it
+				// is that an appointment holds it.
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }
 
 // freeCandidates keeps the candidates whose availability contains the requested start.
@@ -1103,6 +1158,29 @@ func (uc *Bookings) slotsFor(
 	from, to time.Time,
 	location *time.Location,
 ) ([]string, error) {
+	bookings, err := uc.deps.Reader.BookingsInRange(ctx, []string{accountID},
+		bookingRangeOf(from, to, bufferMin))
+	if err != nil {
+		return nil, fmt.Errorf("reservas: leer las reservas del staff: %w", err)
+	}
+	return uc.availabilitySlots(ctx, accountID, durationMin, bufferMin, from, to, location, bookings)
+}
+
+// availabilitySlots computes the slots of one staff account from its week, the exceptions
+// that touch the range and the appointments the caller already read.
+//
+// The appointments arrive as a parameter instead of being read here so the availability
+// can also be asked for a day WITHOUT them — which is how the off-grid rejection tells
+// "nobody offers that hour" from "somebody holds it" without a second copy of this
+// arithmetic.
+func (uc *Bookings) availabilitySlots(
+	ctx context.Context,
+	accountID string,
+	durationMin, bufferMin int,
+	from, to time.Time,
+	location *time.Location,
+	bookings []domain.Booking,
+) ([]string, error) {
 	schedule, err := uc.deps.Schedules.ListSchedule(ctx, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("reservas: leer el horario semanal: %w", err)
@@ -1110,11 +1188,6 @@ func (uc *Bookings) slotsFor(
 	exceptions, err := uc.deps.Schedules.ListExceptions(ctx, accountID, dateRangeOf(from, to, location))
 	if err != nil {
 		return nil, fmt.Errorf("reservas: leer las excepciones de horario: %w", err)
-	}
-	bookings, err := uc.deps.Reader.BookingsInRange(ctx, []string{accountID},
-		bookingRangeOf(from, to, bufferMin))
-	if err != nil {
-		return nil, fmt.Errorf("reservas: leer las reservas del staff: %w", err)
 	}
 
 	slots, err := domain.AvailableSlots(domain.SlotQuery{
@@ -1343,6 +1416,15 @@ func slotTakenError() error {
 func slotTakenInAreaError(areaName string) error {
 	return newSemanticError(CodeBookingSlotTaken, fmt.Sprintf(
 		"ese horario ya está tomado: ningún staff del área %q está libre a esa hora.", areaName))
+}
+
+// slotOffGridError is the rejection of a start no member of the area offers at all: the
+// hour is free, it simply was never on the grid. It names where the real hours are read
+// instead of asking for "another time", which is what the taken message does.
+func slotOffGridError(areaName string) error {
+	return newSemanticError(CodeBookingSlotOffGrid, fmt.Sprintf(
+		"ese horario no está en la grilla de atención del área %q: no coincide con ningún horario que el staff ofrezca. Consultá get_availability para ver los horarios disponibles y elegí uno de esa lista.",
+		areaName))
 }
 
 // staffNotBookableError phrases an explicit staff nobody configured as bookable.

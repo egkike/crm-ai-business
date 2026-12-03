@@ -2,6 +2,7 @@ package mcp_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -89,6 +90,11 @@ type fakeBookingStack struct {
 	cancels      []string
 	reschedules  []string
 	availability int
+
+	// The administration observations (T5): the weekly writes and the exceptions that
+	// reached the store, so "nothing was written" is a fact about the data.
+	scheduleWrites  [][]domain.ScheduleEntry
+	savedExceptions []domain.HoursException
 
 	// The agenda observations: how many agenda reads happened and the last window they
 	// were asked for.
@@ -194,25 +200,52 @@ func (f *fakeBookingStack) BookingsInRange(_ context.Context, accountIDs []strin
 }
 
 // --- domain.ScheduleStore --------------------------------------------------
+//
+// The schedule half of the stack is a REAL double and not a refusal: the T5
+// administration surface (set_staff_schedule, add/remove_hours_exception,
+// list_staff_schedule) writes through these four, and a fake that refused them would
+// only prove the transport returns an internal error.
 
 func (f *fakeBookingStack) ListSchedule(_ context.Context, accountID string) ([]domain.ScheduleEntry, error) {
 	return append([]domain.ScheduleEntry(nil), f.schedule[accountID]...), nil
 }
 
-func (f *fakeBookingStack) ReplaceSchedule(context.Context, string, []domain.ScheduleEntry) error {
-	return errors.New("fakeBookingStack: el transporte no reemplaza horarios")
+func (f *fakeBookingStack) ReplaceSchedule(_ context.Context, accountID string, entries []domain.ScheduleEntry) error {
+	stored := append([]domain.ScheduleEntry(nil), entries...)
+	f.scheduleWrites = append(f.scheduleWrites, stored)
+	f.schedule[accountID] = stored
+	return nil
 }
 
 func (f *fakeBookingStack) ListExceptions(_ context.Context, accountID string, _ domain.DateRange) ([]domain.HoursException, error) {
 	return append([]domain.HoursException(nil), f.exceptions[accountID]...), nil
 }
 
-func (f *fakeBookingStack) SaveException(context.Context, domain.HoursException) (domain.HoursException, error) {
-	return domain.HoursException{}, errors.New("fakeBookingStack: el transporte no guarda excepciones")
+func (f *fakeBookingStack) SaveException(_ context.Context, exception domain.HoursException) (domain.HoursException, error) {
+	f.savedExceptions = append(f.savedExceptions, exception)
+	f.exceptions[exception.AccountID] = append(f.exceptions[exception.AccountID], exception)
+	return exception, nil
 }
 
-func (f *fakeBookingStack) DeleteException(context.Context, string, string) (bool, error) {
-	return false, errors.New("fakeBookingStack: el transporte no borra excepciones")
+func (f *fakeBookingStack) DeleteException(_ context.Context, accountID, id string) (bool, error) {
+	rows := f.exceptions[accountID]
+	for i, exception := range rows {
+		if exception.ID == id {
+			f.exceptions[accountID] = append(rows[:i:i], rows[i+1:]...)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// --- usecase.StaffBufferStore ----------------------------------------------
+
+func (f *fakeBookingStack) SaveBufferMin(_ context.Context, accountID string, bufferMin int) (bool, error) {
+	if _, bookable := f.buffers[accountID]; !bookable {
+		return false, nil
+	}
+	f.buffers[accountID] = bufferMin
+	return true, nil
 }
 
 // --- domain.BookingProfileStore --------------------------------------------
@@ -994,5 +1027,346 @@ func assertBookingSlots(t *testing.T, got, want []string) {
 		if got[i] != want[i] {
 			t.Fatalf("slot %d = %q, se esperaba %q (lista: %v)", i, got[i], want[i], got)
 		}
+	}
+}
+
+// --- T5: the schedule administration surface -------------------------------
+
+// The four administration tools of the bookable staff's availability (RF10, T5).
+const (
+	setStaffScheduleTool    = "set_staff_schedule"
+	addHoursExceptionTool   = "add_hours_exception"
+	removeExceptionTool     = "remove_hours_exception"
+	listStaffScheduleTool   = "list_staff_schedule"
+	scheduleExceptionIDSeed = "77777777-7777-4777-8777-000000000901"
+)
+
+// scheduleAdminToolNames is the administration surface this suite pins.
+var scheduleAdminToolNames = []string{
+	setStaffScheduleTool,
+	addHoursExceptionTool,
+	removeExceptionTool,
+	listStaffScheduleTool,
+}
+
+// scheduleAdminFixture wires the REAL administration use case over the booking doubles, the
+// way the composition root wires it, and mounts it as its own dependency set.
+type scheduleAdminFixture struct {
+	*ports
+	handler http.Handler
+	stack   *fakeBookingStack
+	admin   *usecase.ScheduleAdmin
+}
+
+// newScheduleAdminFixture builds a server whose only RF10 surface is the administration
+// one: one bookable staff account (Ana, bookingStaffID) working Monday 9–13, service_min=30.
+func newScheduleAdminFixture(t *testing.T) *scheduleAdminFixture {
+	t.Helper()
+
+	ports := newPorts()
+	ports.resolver.add(bookingAdminCaller, auth.Caller{ID: bookingAdminID, Name: "Admin", Role: auth.RoleAdmin})
+	ports.resolver.add(bookingClientCaller, auth.Caller{ID: bookingClientID, Name: "Cliente", Role: auth.RoleClient})
+
+	stack := newFakeBookingStack()
+	stack.buffers[bookingStaffID] = 0
+	stack.minutes[domain.KindService] = 30
+	stack.minutes[domain.KindOnsite] = 90
+	stack.minutes[domain.KindDelivery] = 45
+	stack.schedule[bookingStaffID] = []domain.ScheduleEntry{
+		{Weekday: 1, StartMin: 9 * 60, EndMin: 13 * 60},
+	}
+
+	admin, err := usecase.NewScheduleAdmin(usecase.ScheduleAdminDeps{
+		Schedules: stack,
+		Staff:     stack,
+		Profiles:  stack,
+		Buffers:   stack,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduleAdmin() error inesperado: %v", err)
+	}
+
+	handler, err := mcp.NewHandler(mcp.Dependencies{
+		CallerResolver: ports.resolver,
+		RegisterClient: ports.register,
+		ScheduleAdmin: &mcp.ScheduleAdminDependencies{
+			Set:             admin,
+			AddException:    admin,
+			RemoveException: admin,
+			List:            admin,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHandler() = %v, se espera un handler", err)
+	}
+	return &scheduleAdminFixture{ports: ports, handler: handler, stack: stack, admin: admin}
+}
+
+// scheduleWire is the wire shape of list_staff_schedule and set_staff_schedule.
+type scheduleWire struct {
+	StaffID   string `json:"staff_id"`
+	BufferMin int    `json:"buffer_min"`
+	Windows   []struct {
+		Weekday  int `json:"weekday"`
+		StartMin int `json:"start_min"`
+		EndMin   int `json:"end_min"`
+	} `json:"windows"`
+	Exceptions []struct {
+		ID        string `json:"id"`
+		Kind      string `json:"kind"`
+		StartDate string `json:"start_date"`
+		EndDate   string `json:"end_date"`
+		StartMin  *int   `json:"start_min"`
+		EndMin    *int   `json:"end_min"`
+	} `json:"exceptions"`
+}
+
+// TestScheduleAdminToolsAreAnnouncedOnlyToOwnerAndAdmin pins the FIRST barrier of the
+// double RBAC on the wire: the four administration tools exist for owner and admin, and for
+// nobody else. A staff member sees neither the tools nor a way in — invoking one answers the
+// registry's refusal BEFORE the handler runs, so its own schedule cannot be edited through
+// this surface (the explicit non-goal of T5).
+func TestScheduleAdminToolsAreAnnouncedOnlyToOwnerAndAdmin(t *testing.T) {
+	fixture := newScheduleAdminFixture(t)
+
+	for _, callerID := range []string{ownerCaller, bookingAdminCaller} {
+		names := listTools(t, fixture.handler, callerID)
+		for _, want := range scheduleAdminToolNames {
+			if !contains(names, want) {
+				t.Fatalf("tools de %q = %v, falta %q", callerID, names, want)
+			}
+		}
+	}
+
+	for _, callerID := range []string{staffCaller, bookingClientCaller} {
+		names := listTools(t, fixture.handler, callerID)
+		for _, hidden := range scheduleAdminToolNames {
+			if contains(names, hidden) {
+				t.Fatalf("tools de %q = %v, %q no debe anunciarse", callerID, names, hidden)
+			}
+		}
+	}
+
+	// The gate refuses the CALL, not only the announcement. The staff member naming its own
+	// account is the case that matters: the transport must not let it reach the use case. The
+	// client is refused the same way, with the same class.
+	for _, callerID := range []string{staffCaller, bookingClientCaller} {
+		response := callTool(t, fixture.handler, callerID, setStaffScheduleTool,
+			`{"staff_id":"`+bookingStaffID+`","windows":[]}`)
+		if response.Error == nil || response.Error.Code != -32000 {
+			t.Fatalf("set_staff_schedule de %q = %+v, se esperaba -32000", callerID, response.Error)
+		}
+		if code := response.dataCode(t); code != "role_not_allowed" {
+			t.Fatalf("data.code = %q, se esperaba role_not_allowed", code)
+		}
+	}
+	if got := fixture.stack.schedule[bookingStaffID]; len(got) != 1 {
+		t.Fatalf("horario del staff = %v, el rechazo no debía tocar el horario", got)
+	}
+}
+
+// TestScheduleAdminDecodersRejectMalformedPayloads pins the argument contract at the
+// boundary: a payload with an undeclared key, a window that is not an object, a missing
+// required argument or a non-integer minute is a protocol -32602 and never reaches the use
+// case. The vocabulary of a KIND stays in the domain (see the next test).
+func TestScheduleAdminDecodersRejectMalformedPayloads(t *testing.T) {
+	cases := []struct {
+		tool      string
+		arguments string
+	}{
+		{setStaffScheduleTool, `{"windows":[]}`},
+		{setStaffScheduleTool, `{"staff_id":"` + bookingStaffID + `","role":"owner"}`},
+		{setStaffScheduleTool, `{"staff_id":"` + bookingStaffID + `","windows":"9-13"}`},
+		{setStaffScheduleTool, `{"staff_id":"` + bookingStaffID + `","windows":[{"weekday":1,"start_min":540}]}`},
+		{setStaffScheduleTool, `{"staff_id":"` + bookingStaffID + `","windows":[{"weekday":1,"start_min":"540","end_min":780}]}`},
+		{setStaffScheduleTool, `{"staff_id":"` + bookingStaffID + `","buffer_min":"30"}`},
+		{setStaffScheduleTool, `{"staff_id":"` + bookingStaffID + `","windows":[],"buffer_min":-1}`},
+		{setStaffScheduleTool, `{"staff_id":"` + bookingStaffID + `","windows":[],"buffer_min":1441}`},
+		{setStaffScheduleTool, `{"staff_id":"` + bookingStaffID + `","windows":[{"weekday":7,"start_min":540,"end_min":780}]}`},
+		{setStaffScheduleTool, `{"staff_id":"` + bookingStaffID + `","windows":[{"weekday":1,"start_min":1440,"end_min":1500}]}`},
+		{addHoursExceptionTool, `{"kind":"bloqueo","start_date":"2026-12-25","end_date":"2026-12-25"}`},
+		{addHoursExceptionTool, `{"staff_id":"` + bookingStaffID + `","start_date":"2026-12-25","end_date":"2026-12-25"}`},
+		{addHoursExceptionTool, `{"staff_id":"` + bookingStaffID + `","kind":"bloqueo","end_date":"2026-12-25"}`},
+		{addHoursExceptionTool, `{"staff_id":"` + bookingStaffID + `","kind":"bloqueo","start_date":"2026-12-25","end_date":"2026-12-25","start_min":"600"}`},
+		{removeExceptionTool, `{"staff_id":"` + bookingStaffID + `"}`},
+		{removeExceptionTool, `{"exception_id":"` + scheduleExceptionIDSeed + `"}`},
+		{listStaffScheduleTool, `{}`},
+		{listStaffScheduleTool, `{"staff_id":"` + bookingStaffID + `","limit":7}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.tool+" "+tc.arguments, func(t *testing.T) {
+			fixture := newScheduleAdminFixture(t)
+			response := callTool(t, fixture.handler, ownerCaller, tc.tool, tc.arguments)
+			if response.Error == nil || response.Error.Code != -32602 {
+				t.Fatalf("%s con argumentos inválidos = %+v, se esperaba -32602", tc.tool, response.Error)
+			}
+			if code := response.dataCode(t); code != "invalid_arguments" {
+				t.Fatalf("data.code = %q, se esperaba invalid_arguments", code)
+			}
+			if len(fixture.stack.scheduleWrites) != 0 || len(fixture.stack.savedExceptions) != 0 {
+				t.Fatal("un payload inválido escribió: los decoders debían rechazarlo antes")
+			}
+		})
+	}
+}
+
+// TestScheduleAdminSemanticRejectionsCrossWithTheirCode pins the third fact of the wire:
+// a business rejection keeps its own data.code, so the agent can branch on it without
+// parsing Spanish prose. The four classes this surface can produce are covered: an invalid
+// week, an invalid exception (its direction is the domain's vocabulary), a buffer that
+// leaves no room for a slot, and a staff account that cannot take appointments.
+func TestScheduleAdminSemanticRejectionsCrossWithTheirCode(t *testing.T) {
+	cases := []struct {
+		name      string
+		tool      string
+		arguments string
+		wantCode  usecase.ErrorCode
+	}{
+		{
+			name:      "una semana con dos ventanas solapadas",
+			tool:      setStaffScheduleTool,
+			arguments: `{"staff_id":"` + bookingStaffID + `","windows":[{"weekday":1,"start_min":540,"end_min":780},{"weekday":1,"start_min":700,"end_min":900}]}`,
+			wantCode:  domain.CodeInvalidSchedule,
+		},
+		{
+			name:      "un tipo de excepción fuera del vocabulario",
+			tool:      addHoursExceptionTool,
+			arguments: `{"staff_id":"` + bookingStaffID + `","kind":"vacaciones","start_date":"2026-12-25","end_date":"2026-12-25"}`,
+			wantCode:  domain.CodeInvalidHoursException,
+		},
+		{
+			name:      "un buffer que deja el día inalcanzable",
+			tool:      setStaffScheduleTool,
+			arguments: `{"staff_id":"` + bookingStaffID + `","windows":[],"buffer_min":1440}`,
+			wantCode:  domain.CodeInvalidBufferMin,
+		},
+		{
+			name:      "un staff que no es agendable",
+			tool:      listStaffScheduleTool,
+			arguments: `{"staff_id":"` + bookingClientID + `"}`,
+			wantCode:  usecase.CodeBookableStaffNotFound,
+		},
+		{
+			name:      "una excepción que no existe",
+			tool:      removeExceptionTool,
+			arguments: `{"staff_id":"` + bookingStaffID + `","exception_id":"` + scheduleExceptionIDSeed + `"}`,
+			wantCode:  usecase.CodeHoursExceptionNotFound,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newScheduleAdminFixture(t)
+			response := callTool(t, fixture.handler, ownerCaller, tc.tool, tc.arguments)
+			if response.Error == nil || response.Error.Code != -32002 {
+				t.Fatalf("%s = %+v, se esperaba -32002 (rechazo de negocio)", tc.tool, response.Error)
+			}
+			if code := response.dataCode(t); code != string(tc.wantCode) {
+				t.Fatalf("data.code = %q, se esperaba %q", code, tc.wantCode)
+			}
+			if strings.TrimSpace(response.Error.Message) == "" {
+				t.Fatal("el rechazo llegó sin mensaje: el caller tiene que poder leerlo")
+			}
+		})
+	}
+}
+
+// TestScheduleAdminRoundTripsThroughTheWire pins the whole surface end to end: the owner
+// sends a week with a buffer, reads it back, adds an exception of each direction, lists
+// them ordered, and removes one. What the tool answers is what the next call reads.
+func TestScheduleAdminRoundTripsThroughTheWire(t *testing.T) {
+	fixture := newScheduleAdminFixture(t)
+
+	set := callTool(t, fixture.handler, ownerCaller, setStaffScheduleTool,
+		`{"staff_id":"`+bookingStaffID+`",`+
+			`"windows":[{"weekday":2,"start_min":840,"end_min":1020},{"weekday":2,"start_min":540,"end_min":780}],`+
+			`"buffer_min":15}`)
+	if set.Error != nil {
+		t.Fatalf("set_staff_schedule = %+v, se esperaba una respuesta", set.Error)
+	}
+	var setResult struct {
+		StructuredContent scheduleWire `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(set.Result, &setResult); err != nil {
+		t.Fatalf("result ilegible: %v (%s)", err, set.Result)
+	}
+	stored := setResult.StructuredContent
+	if stored.StaffID != bookingStaffID || stored.BufferMin != 15 {
+		t.Fatalf("respuesta = (%q, %d), se esperaba (%q, 15)", stored.StaffID, stored.BufferMin, bookingStaffID)
+	}
+	if len(stored.Windows) != 2 {
+		t.Fatalf("ventanas = %d, se esperaban 2", len(stored.Windows))
+	}
+	// Canonical order: weekday and then start minute, whatever the array said.
+	if stored.Windows[0].StartMin != 540 || stored.Windows[1].StartMin != 840 {
+		t.Fatalf("ventanas = %+v, se esperaba el orden canónico (540 y después 840)", stored.Windows)
+	}
+
+	block := callTool(t, fixture.handler, ownerCaller, addHoursExceptionTool,
+		`{"staff_id":"`+bookingStaffID+`","kind":"bloqueo","start_date":"2026-12-24","end_date":"2026-12-31","start_min":600,"end_min":720}`)
+	if block.Error != nil {
+		t.Fatalf("add_hours_exception(bloqueo) = %+v, se esperaba una respuesta", block.Error)
+	}
+	var blockResult struct {
+		StructuredContent struct {
+			ID        string `json:"id"`
+			Kind      string `json:"kind"`
+			StartDate string `json:"start_date"`
+			StartMin  *int   `json:"start_min"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(block.Result, &blockResult); err != nil {
+		t.Fatalf("result ilegible: %v (%s)", err, block.Result)
+	}
+	if blockResult.StructuredContent.Kind != "bloqueo" || blockResult.StructuredContent.ID == "" {
+		t.Fatalf("excepción guardada = %+v, se esperaba un bloqueo con id", blockResult.StructuredContent)
+	}
+	if blockResult.StructuredContent.StartMin == nil || *blockResult.StructuredContent.StartMin != 600 {
+		t.Fatalf("start_min = %v, se esperaba 600", blockResult.StructuredContent.StartMin)
+	}
+
+	extra := callTool(t, fixture.handler, ownerCaller, addHoursExceptionTool,
+		`{"staff_id":"`+bookingStaffID+`","kind":"extra","start_date":"2026-12-05","end_date":"2026-12-05","start_min":600,"end_min":840}`)
+	if extra.Error != nil {
+		t.Fatalf("add_hours_exception(extra) = %+v, se esperaba una respuesta", extra.Error)
+	}
+
+	list := callTool(t, fixture.handler, ownerCaller, listStaffScheduleTool,
+		`{"staff_id":"`+bookingStaffID+`"}`)
+	if list.Error != nil {
+		t.Fatalf("list_staff_schedule = %+v, se esperaba una respuesta", list.Error)
+	}
+	var listResult struct {
+		StructuredContent scheduleWire `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(list.Result, &listResult); err != nil {
+		t.Fatalf("result ilegible: %v (%s)", err, list.Result)
+	}
+	listed := listResult.StructuredContent
+	if len(listed.Windows) != 2 || listed.BufferMin != 15 {
+		t.Fatalf("horario listado = %+v, se esperaban las dos ventanas y el buffer 15", listed)
+	}
+	if len(listed.Exceptions) != 2 {
+		t.Fatalf("excepciones listadas = %+v, se esperaban las dos", listed.Exceptions)
+	}
+	// Ordered by start date: the December 5th extra comes before the December 24th block.
+	if listed.Exceptions[0].Kind != "extra" || listed.Exceptions[1].Kind != "bloqueo" {
+		t.Fatalf("orden de excepciones = %+v, se esperaba extra y después bloqueo", listed.Exceptions)
+	}
+
+	remove := callTool(t, fixture.handler, ownerCaller, removeExceptionTool,
+		`{"staff_id":"`+bookingStaffID+`","exception_id":"`+blockResult.StructuredContent.ID+`"}`)
+	if remove.Error != nil {
+		t.Fatalf("remove_hours_exception = %+v, se esperaba una respuesta", remove.Error)
+	}
+
+	list = callTool(t, fixture.handler, ownerCaller, listStaffScheduleTool,
+		`{"staff_id":"`+bookingStaffID+`"}`)
+	if err := json.Unmarshal(list.Result, &listResult); err != nil {
+		t.Fatalf("result ilegible: %v (%s)", err, list.Result)
+	}
+	if len(listResult.StructuredContent.Exceptions) != 1 {
+		t.Fatalf("excepciones tras borrar = %+v, se esperaba una", listResult.StructuredContent.Exceptions)
 	}
 }
