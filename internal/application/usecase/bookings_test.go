@@ -1988,10 +1988,6 @@ func TestCreateBookingServiceNeverPrefills(t *testing.T) {
 	}
 }
 
-// TestCreateBookingWithoutAddressReaderKeepsTheDomainRejection pins the optional wiring:
-// a composition without the reader (the transport doubles) behaves exactly as before —
-// the pre-fill is inert and the domain still refuses a domicilio without an address.
-
 // TestCreateBookingKeepsAFailingAddressReadInternal pins the failure class: a repository
 // error while reading the client's place is an internal failure (never a semantic one),
 // so it cannot masquerade as "the client has no address".
