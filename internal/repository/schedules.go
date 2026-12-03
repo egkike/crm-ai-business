@@ -161,6 +161,55 @@ func (r *SchedulesRepo) ReplaceSchedule(ctx context.Context, accountID string, e
 	return nil
 }
 
+// ReplaceWeekAndBuffer writes the staff calendar aggregate in ONE transaction: the weekly
+// windows and, when bufferMin is not nil, the buffer that lives on the same account (rider
+// R1-buffer-week-non-atomic, review-70e4bdf3dfdd4d1b).
+//
+// found=false means NOTHING was written. The buffer's guarded UPDATE is the same re-proof
+// BookableStaffDirectory.BookableStaff gives, and it now runs inside the transaction that
+// writes the week, so an account deactivated in between can receive neither half — which is
+// what the two-statement version could not promise.
+func (r *SchedulesRepo) ReplaceWeekAndBuffer(ctx context.Context, accountID string, entries []domain.ScheduleEntry, bufferMin *int) (bool, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return false, errors.New("repositorio de horarios: se requiere el id de la cuenta")
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("repositorio de horarios: abrir el reemplazo del horario: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if bufferMin != nil {
+		result, err := tx.ExecContext(ctx, saveBufferMin, *bufferMin, accountID)
+		if err != nil {
+			return false, fmt.Errorf("repositorio de horarios: guardar el buffer del staff: %w", err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return false, fmt.Errorf("repositorio de horarios: confirmar el buffer guardado: %w", err)
+		}
+		if affected == 0 {
+			// The defer rolls the (empty) transaction back: the pair is all-or-nothing.
+			return false, nil
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, deleteSchedule, accountID); err != nil {
+		return false, fmt.Errorf("repositorio de horarios: vaciar el horario semanal: %w", err)
+	}
+	for _, entry := range entries {
+		if _, err := tx.ExecContext(ctx, insertScheduleEntry, accountID, entry.Weekday, entry.StartMin, entry.EndMin); err != nil {
+			return false, fmt.Errorf("repositorio de horarios: guardar el horario semanal: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("repositorio de horarios: confirmar el horario semanal: %w", err)
+	}
+	return true, nil
+}
+
 // ListExceptions returns the exceptions of the account that touch the date window,
 // ordered by start date and start minute. Both directions travel together: the
 // caller applies RF10's rule (`semanal ∪ extras − bloqueos`), which is why the kind

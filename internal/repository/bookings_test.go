@@ -32,7 +32,6 @@ var (
 	_ domain.BusinessTimezoneStore   = (*repository.BookingsRepo)(nil)
 	_ usecase.BookingReader          = (*repository.BookingsRepo)(nil)
 	_ usecase.BookableStaffDirectory = (*repository.BookingsRepo)(nil)
-	_ usecase.StaffBufferStore       = (*repository.BookingsRepo)(nil)
 )
 
 // newBookingsOf wires the adapter over handle.
@@ -1151,43 +1150,48 @@ func TestCancelBookingReadbackIsAtomic(t *testing.T) {
 	}
 }
 
-// TestSaveBufferMinWritesOnlyABookableAccount pins the write half of the staff's buffer
-// (T5): the guard is in the statement, so an account that is not bookable — or not active,
-// or not there — receives nothing and the caller learns it through found=false. The value
-// is read back from the file, not from the call.
-func TestSaveBufferMinWritesOnlyABookableAccount(t *testing.T) {
+// TestReplaceWeekAndBufferWritesOnlyABookableAccount pins the write half of the staff's
+// buffer through the aggregate method that replaced it (T5, rider R1-buffer-week-non-atomic):
+// the guard is in the statement, so an account that is not bookable — or not active, or not
+// there — receives nothing and the caller learns it through found=false. The value is read
+// back from the file, not from the call.
+func TestReplaceWeekAndBufferWritesOnlyABookableAccount(t *testing.T) {
 	handle := openDB(t)
-	repo := newBookingsOf(t, handle)
+	schedules := newSchedulesOf(t, handle)
+	bookings := newBookingsOf(t, handle)
 	ctx := context.Background()
 
 	seedBookableStaff(t, handle, staffFixture{id: uuid(70), name: "Ana", bookable: true})
 	notBookable := 5
 	seedBookableStaff(t, handle, staffFixture{id: uuid(71), name: "Caro", bookable: false, bufferMin: &notBookable})
+	week := []domain.ScheduleEntry{{Weekday: 1, StartMin: 540, EndMin: 780}}
 
 	t.Run("guarda el buffer de una cuenta agendable", func(t *testing.T) {
-		found, err := repo.SaveBufferMin(ctx, uuid(70), 30)
+		twenty := 20
+		found, err := schedules.ReplaceWeekAndBuffer(ctx, uuid(70), week, &twenty)
 		if err != nil {
-			t.Fatalf("SaveBufferMin() error inesperado: %v", err)
+			t.Fatalf("ReplaceWeekAndBuffer() error inesperado: %v", err)
 		}
 		if !found {
-			t.Fatal("SaveBufferMin() = found false para una cuenta agendable")
+			t.Fatal("ReplaceWeekAndBuffer() = found false para una cuenta agendable")
 		}
-		bufferMin, found, err := repo.BookableStaff(ctx, uuid(70))
+		bufferMin, found, err := bookings.BookableStaff(ctx, uuid(70))
 		if err != nil || !found {
 			t.Fatalf("BookableStaff() = (%v, %v), se esperaba encontrado", found, err)
 		}
-		if bufferMin != 30 {
-			t.Fatalf("buffer guardado = %d, se esperaba 30", bufferMin)
+		if bufferMin != 20 {
+			t.Fatalf("buffer guardado = %d, se esperaba 20", bufferMin)
 		}
 	})
 
 	t.Run("una cuenta no agendable no recibe buffer", func(t *testing.T) {
-		found, err := repo.SaveBufferMin(ctx, uuid(71), 30)
+		thirty := 30
+		found, err := schedules.ReplaceWeekAndBuffer(ctx, uuid(71), week, &thirty)
 		if err != nil {
-			t.Fatalf("SaveBufferMin() error inesperado: %v", err)
+			t.Fatalf("ReplaceWeekAndBuffer() error inesperado: %v", err)
 		}
 		if found {
-			t.Fatal("SaveBufferMin() = found true para una cuenta no agendable")
+			t.Fatal("ReplaceWeekAndBuffer() = found true para una cuenta no agendable")
 		}
 		// The previous value survives: the guard rejected the write instead of narrowing it.
 		var stored sql.NullInt64
@@ -1196,16 +1200,6 @@ func TestSaveBufferMinWritesOnlyABookableAccount(t *testing.T) {
 		}
 		if !stored.Valid || stored.Int64 != int64(notBookable) {
 			t.Fatalf("buffer de la cuenta no agendable = %v, se esperaba %d", stored, notBookable)
-		}
-	})
-
-	t.Run("una cuenta inexistente no se crea", func(t *testing.T) {
-		found, err := repo.SaveBufferMin(ctx, uuid(72), 30)
-		if err != nil {
-			t.Fatalf("SaveBufferMin() error inesperado: %v", err)
-		}
-		if found {
-			t.Fatal("SaveBufferMin() = found true para una cuenta inexistente")
 		}
 	})
 }

@@ -842,21 +842,3 @@ func scanBookings(rows *sql.Rows) ([]domain.Booking, error) {
 	}
 	return bookings, nil
 }
-
-// SaveBufferMin stores the buffer of the bookable staff account, reporting found=false —
-// having written nothing — when the account is unknown, not bookable or inactive.
-func (r *BookingsRepo) SaveBufferMin(ctx context.Context, accountID string, bufferMin int) (bool, error) {
-	if strings.TrimSpace(accountID) == "" {
-		return false, errors.New("repositorio de reservas: se requiere el id del staff agendable")
-	}
-
-	result, err := r.db.ExecContext(ctx, saveBufferMin, bufferMin, accountID)
-	if err != nil {
-		return false, fmt.Errorf("repositorio de reservas: guardar el buffer del staff: %w", err)
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("repositorio de reservas: confirmar el buffer guardado: %w", err)
-	}
-	return affected > 0, nil
-}

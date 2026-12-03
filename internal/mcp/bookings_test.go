@@ -240,11 +240,16 @@ func (f *fakeBookingStack) DeleteException(_ context.Context, accountID, id stri
 
 // --- usecase.StaffBufferStore ----------------------------------------------
 
-func (f *fakeBookingStack) SaveBufferMin(_ context.Context, accountID string, bufferMin int) (bool, error) {
+func (f *fakeBookingStack) ReplaceWeekAndBuffer(_ context.Context, accountID string, entries []domain.ScheduleEntry, bufferMin *int) (bool, error) {
 	if _, bookable := f.buffers[accountID]; !bookable {
 		return false, nil
 	}
-	f.buffers[accountID] = bufferMin
+	if bufferMin != nil {
+		f.buffers[accountID] = *bufferMin
+	}
+	stored := append([]domain.ScheduleEntry(nil), entries...)
+	f.scheduleWrites = append(f.scheduleWrites, stored)
+	f.schedule[accountID] = stored
 	return true, nil
 }
 
@@ -1080,7 +1085,7 @@ func newScheduleAdminFixture(t *testing.T) *scheduleAdminFixture {
 		Schedules: stack,
 		Staff:     stack,
 		Profiles:  stack,
-		Buffers:   stack,
+		Calendar:  stack,
 	})
 	if err != nil {
 		t.Fatalf("NewScheduleAdmin() error inesperado: %v", err)

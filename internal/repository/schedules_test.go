@@ -243,3 +243,47 @@ func TestSaveExceptionUpserts(t *testing.T) {
 
 // intPtr builds the pointer the exception windows need.
 func intPtr(value int) *int { return &value }
+
+// TestReplaceWeekAndBufferIsOneTransaction pins rider R1-buffer-week-non-atomic
+// (review-70e4bdf3dfdd4d1b): the buffer lives on `accounts` and the week on `schedules`, so the
+// two-statement version could leave an account with a new buffer beside an old week, and a
+// retry without a buffer (nil means "leave it") would keep the mismatch forever.
+//
+// The failure is injected with the schema itself instead of a fake: repeating a
+// (weekday, start) pair breaks the schedules primary key, so the insert fails INSIDE the
+// transaction, after the buffer statement already ran. If the write were not atomic, the buffer
+// would survive the failure — that is exactly what the assertion looks for.
+func TestReplaceWeekAndBufferIsOneTransaction(t *testing.T) {
+	handle := openDB(t)
+	schedules := newSchedulesOf(t, handle)
+	bookings := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	previous := 5
+	seedBookableStaff(t, handle, staffFixture{id: uuid(80), name: "Beto", bookable: true, bufferMin: &previous})
+
+	duplicated := []domain.ScheduleEntry{
+		{Weekday: 1, StartMin: 540, EndMin: 780},
+		{Weekday: 1, StartMin: 540, EndMin: 1020},
+	}
+	wanted := 30
+	if _, err := schedules.ReplaceWeekAndBuffer(ctx, uuid(80), duplicated, &wanted); err == nil {
+		t.Fatal("ReplaceWeekAndBuffer() = nil error con una semana que el schema rechaza")
+	}
+
+	bufferMin, found, err := bookings.BookableStaff(ctx, uuid(80))
+	if err != nil || !found {
+		t.Fatalf("BookableStaff() = (%v, %v), se esperaba encontrado", found, err)
+	}
+	if bufferMin != previous {
+		t.Fatalf("buffer tras el fallo = %d, se esperaba el previo %d (la transacción debe revertirlo)", bufferMin, previous)
+	}
+
+	var rows int
+	if err := handle.QueryRow(`SELECT COUNT(*) FROM schedules WHERE account_id = ?`, uuid(80)).Scan(&rows); err != nil {
+		t.Fatalf("contar el horario guardado: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("filas de horario tras el fallo = %d, se esperaban 0", rows)
+	}
+}

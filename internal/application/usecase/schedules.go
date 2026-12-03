@@ -54,24 +54,25 @@ import (
 // cannot fix it.
 const CodeHoursExceptionNotFound ErrorCode = "hours_exception_not_found"
 
-// StaffBufferStore is the write half of the staff's buffer between appointments
-// (accounts.buffer_min, RF10: "traslado/preparación entre reservas").
+// StaffCalendarStore writes the staff calendar aggregate — the weekly windows and the buffer
+// that belongs to the same account — in ONE transaction (rider R1-buffer-week-non-atomic,
+// review-70e4bdf3dfdd4d1b).
 //
-// It is a port of its own instead of a domain.ScheduleStore method because the buffer is
-// NOT part of the weekly aggregate: it belongs to the account row (the schema puts it on
-// `accounts`, next to is_bookable), and the schedule adapter owns two tables it replaces
-// as a week. The read half already exists (BookableStaffDirectory.BookableStaff), which is
-// what the slot arithmetic uses.
-type StaffBufferStore interface {
-	// SaveBufferMin stores the buffer of the bookable staff account, reporting
-	// found=false when the account is unknown, not bookable or inactive — the same
-	// answer BookableStaffDirectory.BookableStaff gives, re-proved by the write itself so
-	// an account deactivated in between cannot receive a buffer.
+// The buffer lives on `accounts` and the week on `schedules`, so two separate writes could leave
+// the account with a new buffer and the old week if the second failed; a caller retrying without a
+// buffer (nil means "leave it as it is") would then keep the mismatch forever. It is a port of its
+// own, not a domain.ScheduleStore method, because the schedule port is the week's aggregate and
+// nothing about the buffer belongs to it.
+type StaffCalendarStore interface {
+	// ReplaceWeekAndBuffer stores the week and, when bufferMin is not nil, the buffer, inside one
+	// transaction. found=false means NOTHING was written: the buffer's own guard re-proves the
+	// account is still bookable inside that same transaction, so an account deactivated in
+	// between cannot receive either half.
 	//
-	// The value is NOT re-validated here: domain.ValidateBufferMin is the use case's
-	// rule, and the adapter persists what it is given (the schema's 0..1440 CHECK remains
-	// the last barrier).
-	SaveBufferMin(ctx context.Context, accountID string, bufferMin int) (bool, error)
+	// The buffer value is NOT re-validated here: domain.ValidateBufferMin is the use case's rule,
+	// and the adapter persists what it is given (the schema's 0..1440 CHECK remains the last
+	// barrier).
+	ReplaceWeekAndBuffer(ctx context.Context, accountID string, entries []domain.ScheduleEntry, bufferMin *int) (bool, error)
 }
 
 // ScheduleAdminDeps is the wiring of the schedule administration: the two reads of the
@@ -92,8 +93,8 @@ type ScheduleAdminDeps struct {
 	// class is what the buffer guard must leave room for.
 	Profiles domain.BookingProfileStore
 
-	// Buffers writes the buffer between appointments.
-	Buffers StaffBufferStore
+	// Calendar writes the week and the buffer as one aggregate.
+	Calendar StaffCalendarStore
 }
 
 // SetScheduleRequest is the input of SetSchedule: the staff, the whole week and the
@@ -178,8 +179,8 @@ func NewScheduleAdmin(deps ScheduleAdminDeps) (*ScheduleAdmin, error) {
 	if deps.Profiles == nil {
 		return nil, errors.New("horarios: se requiere un BookingProfileStore para medir el buffer contra la clase más corta")
 	}
-	if deps.Buffers == nil {
-		return nil, errors.New("horarios: se requiere un StaffBufferStore para guardar el buffer entre reservas")
+	if deps.Calendar == nil {
+		return nil, errors.New("horarios: se requiere un StaffCalendarStore para guardar la semana y el buffer en una transacción")
 	}
 	return &ScheduleAdmin{deps: deps}, nil
 }
@@ -219,18 +220,16 @@ func requireScheduleAdmin(caller auth.Caller) error {
 //     windows of the same weekday overlapping or touching;
 //  3. the buffer, when one was sent: domain.ValidateBufferMin refuses a value that leaves
 //     no room for a slot of the shortest configured class;
-//  4. only then the writes — the buffer (a guarded single statement) and the week (the
-//     port's one transaction);
+//  4. only then the write: the week and the buffer go through ONE store method, inside one
+//     transaction;
 //  5. the answer is read back from the store, so what the caller reads is what is
 //     stored.
 //
-// A note on atomicity, stated instead of left to be discovered: the buffer and the week are
-// two statements, because they are two owners — the buffer is a column of `accounts`
-// (StaffBufferStore) and the week is the `schedules` aggregate, whose replace is one
-// transaction of its own. A REJECTION touches neither (every rule runs before the first
-// write), which is the contract that matters here; the only window left is an internal
-// failure BETWEEN the two writes, and that surfaces as the generic internal error, never as
-// a partial success the caller can mistake for a configuration.
+// A note on atomicity: the buffer is a column of `accounts` and the week rows live in
+// `schedules`, so the two halves are written by one adapter method that owns a single
+// transaction (rider R1-buffer-week-non-atomic). Either both land or neither does; a
+// REJECTION touches nothing because every rule above runs before the write, and an internal
+// failure rolls the pair back instead of leaving a new buffer beside an old week.
 func (uc *ScheduleAdmin) SetSchedule(ctx context.Context, caller auth.Caller, request SetScheduleRequest) (StaffSchedule, error) {
 	if err := requireScheduleAdmin(caller); err != nil {
 		return StaffSchedule{}, err
@@ -253,20 +252,16 @@ func (uc *ScheduleAdmin) SetSchedule(ctx context.Context, caller auth.Caller, re
 		if err := domain.ValidateBufferMin(*request.BufferMin, shortest); err != nil {
 			return StaffSchedule{}, err
 		}
-		// The buffer write comes FIRST: its guard re-proves the account is bookable, so
-		// the aggregate write that follows cannot land on an account that stopped being
-		// bookable between the two.
-		found, err := uc.deps.Buffers.SaveBufferMin(ctx, staffID, *request.BufferMin)
-		if err != nil {
-			return StaffSchedule{}, fmt.Errorf("horarios: guardar el buffer del staff: %w", err)
-		}
-		if !found {
-			return StaffSchedule{}, staffNotBookableError()
-		}
 	}
 
-	if err := uc.deps.Schedules.ReplaceSchedule(ctx, staffID, entries); err != nil {
+	// One write, one transaction: the week and the buffer land together or not at all, so a
+	// failure cannot leave the account with a new buffer and the old week.
+	found, err := uc.deps.Calendar.ReplaceWeekAndBuffer(ctx, staffID, entries, request.BufferMin)
+	if err != nil {
 		return StaffSchedule{}, fmt.Errorf("horarios: guardar el horario semanal: %w", err)
+	}
+	if !found {
+		return StaffSchedule{}, staffNotBookableError()
 	}
 	return uc.read(ctx, staffID)
 }

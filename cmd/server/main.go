@@ -370,7 +370,7 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 		Schedules: schedules,
 		Staff:     bookings,
 		Profiles:  bookings,
-		Buffers:   bookings,
+		Calendar:  schedules,
 	})
 	if err != nil {
 		return app{}, err
