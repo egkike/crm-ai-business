@@ -287,3 +287,36 @@ func TestReplaceWeekAndBufferIsOneTransaction(t *testing.T) {
 		t.Fatalf("filas de horario tras el fallo = %d, se esperaban 0", rows)
 	}
 }
+
+// TestReplaceWeekAndBufferGuardsTheWeekWithoutABuffer pins rider R1-nil-buffer-no-guard
+// (review-9acbf3ac9bdc06e4): the guarded buffer UPDATE was the only re-proof that the account
+// is bookable, so the path WITHOUT a buffer wrote the week for any account id — including a
+// deactivated one, while found=false promised nothing had been written.
+func TestReplaceWeekAndBufferGuardsTheWeekWithoutABuffer(t *testing.T) {
+	handle := openDB(t)
+	schedules := newSchedulesOf(t, handle)
+	ctx := context.Background()
+
+	inactive := staffFixture{id: uuid(81), name: "Caro", bookable: true}
+	seedBookableStaff(t, handle, inactive)
+	if _, err := handle.Exec(`UPDATE accounts SET is_active = 0 WHERE id = ?`, uuid(81)); err != nil {
+		t.Fatalf("desactivar la cuenta: %v", err)
+	}
+
+	week := []domain.ScheduleEntry{{Weekday: 1, StartMin: 540, EndMin: 780}}
+	found, err := schedules.ReplaceWeekAndBuffer(ctx, uuid(81), week, nil)
+	if err != nil {
+		t.Fatalf("ReplaceWeekAndBuffer() error inesperado: %v", err)
+	}
+	if found {
+		t.Fatal("ReplaceWeekAndBuffer() = found true para una cuenta desactivada")
+	}
+
+	var rows int
+	if err := handle.QueryRow(`SELECT COUNT(*) FROM schedules WHERE account_id = ?`, uuid(81)).Scan(&rows); err != nil {
+		t.Fatalf("contar el horario: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("filas de horario = %d, se esperaban 0: el guard debe correr también sin buffer", rows)
+	}
+}

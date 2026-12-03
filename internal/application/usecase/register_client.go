@@ -157,7 +157,18 @@ func NewRegisterClient(clients ClientStore, accounts AccountIdentifierChecker, l
 // Every returned error is either a semantic one of this package, the shared
 // auth.ErrMissingCallerID, or an internal failure the transport must collapse
 // into a generic error.
+// Execute runs the chain over this use case's own client store. It exists so the
+// wrapper that widens the seam (RegisterClientWithAddress) can run the SAME chain over a
+// decorated store without copying this struct: a copy would freeze whatever field the chain
+// gains next, and the one thing this seam cannot afford is a silent snapshot of its state.
 func (uc *RegisterClient) Execute(ctx context.Context, cmd dto.RegisterClientCommand) (dto.RegisterClientResult, error) {
+	return uc.executeWith(ctx, cmd, uc.clients)
+}
+
+// executeWith is the chain itself: everything Execute did, with the client store supplied by
+// the caller. Authorization, budget and collision refusals are untouched by the substitution —
+// only the two client-store calls below read the parameter.
+func (uc *RegisterClient) executeWith(ctx context.Context, cmd dto.RegisterClientCommand, clients ClientStore) (dto.RegisterClientResult, error) {
 	// 1. No identity at all. The caller-id is used verbatim: no trimming, for
 	// the same reason the resolver does not trim — a padded phone is a
 	// different phone.
@@ -192,7 +203,7 @@ func (uc *RegisterClient) Execute(ctx context.Context, cmd dto.RegisterClientCom
 	// sender is its own row, so nothing is created and nothing is linked; the
 	// caller gets the stored identity back (RF3: the gateway's single retry must
 	// work once and only once).
-	existing, found, err := uc.clients.ClientByIdentifier(ctx, channel, callerID)
+	existing, found, err := clients.ClientByIdentifier(ctx, channel, callerID)
 	if err != nil {
 		return dto.RegisterClientResult{}, fmt.Errorf("registro de clientes: buscar el cliente del identificador: %w", err)
 	}
@@ -216,7 +227,7 @@ func (uc *RegisterClient) Execute(ctx context.Context, cmd dto.RegisterClientCom
 		DisplayName: displayNameOrDefault(cmd.DisplayName, channel, callerID),
 	}
 
-	if err := uc.clients.CreateClient(ctx, row); err != nil {
+	if err := clients.CreateClient(ctx, row); err != nil {
 		var taken *dto.IdentifierTakenError
 		if errors.As(err, &taken) {
 			// Fail-closed: the identifier belongs to another client row and RF3

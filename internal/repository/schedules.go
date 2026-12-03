@@ -193,6 +193,20 @@ func (r *SchedulesRepo) ReplaceWeekAndBuffer(ctx context.Context, accountID stri
 			// The defer rolls the (empty) transaction back: the pair is all-or-nothing.
 			return false, nil
 		}
+	} else {
+		// No buffer to write, but the guard must still hold: without this read the week
+		// would be written for ANY account id — an account that is deactivated or not
+		// bookable received a calendar while found=false promised nothing was written
+		// (rider R1-nil-buffer-no-guard). The read re-proves the same predicate the
+		// guarded UPDATE proves, inside the same transaction.
+		var declaredBuffer int
+		err := tx.QueryRowContext(ctx, selectBookableStaff, accountID).Scan(&declaredBuffer)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("repositorio de horarios: verificar el staff agendable: %w", err)
+		}
 	}
 
 	if _, err := tx.ExecContext(ctx, deleteSchedule, accountID); err != nil {
