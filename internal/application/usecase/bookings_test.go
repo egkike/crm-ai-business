@@ -478,6 +478,108 @@ func TestCreateBookingResolvesTheDuration(t *testing.T) {
 	}
 }
 
+// TestItemDurationOverridesTheClassOnEveryKindPerRF10 pins RF10's duration rule
+// VERBATIM (PRD 1.14, quoted in odd/tasks/bookings.md S1): “cuando el ítem del catálogo
+// lleva `duration_min`, ese valor **sobrescribe** la duración de su clase (el ítem manda
+// si está cargado; sin él, manda la clase)”.
+//
+// “El ítem manda” is KIND-BLIND by design, and that is what this test pins: the override
+// is a property of the ITEM, not of the class the appointment takes. A *servicio* item
+// carrying `duration_min=45` used as the context of a *delivery* appointment sizes that
+// appointment at 45 minutes, even though the business configured `delivery_min=20` — the
+// appointment keeps being a delivery, only its window follows the item. A future reader
+// who finds this surprising should read RF10 before “fixing” it: the assertion below says
+// so in the failure message, so the mistake cannot be mistaken for a bug.
+//
+// The second half is the negation that makes the first one an OVERRIDE and not a
+// coincidence: with an item that states no duration, the same delivery lasts
+// `delivery_min`. Both halves assert the STORED row, because the window is what the
+// overlap guard and the agenda read.
+func TestItemDurationOverridesTheClassOnEveryKindPerRF10(t *testing.T) {
+	const address = "Av. Siempreviva 742"
+
+	// deliveryFixture configures the class the item will override: delivery_min=20.
+	deliveryFixture := func(t *testing.T) *bookingFixture {
+		t.Helper()
+		fixture := newBookingFixture(t)
+		fixture.profiles.minutes[domain.KindDelivery] = 20
+		return fixture
+	}
+
+	t.Run("el ítem de servicio manda sobre delivery_min", func(t *testing.T) {
+		fortyFive := 45
+		fixture := deliveryFixture(t)
+		fixture.items.items[uuidItem(1)] = dto.CatalogItemRecord{
+			ID: uuidItem(1), Kind: dto.CatalogKindServicio, Name: "Instalación de bomba",
+			DurationMin: &fortyFive,
+		}
+
+		created, err := fixture.uc.CreateBooking(context.Background(),
+			bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+				Kind:          domain.KindDelivery,
+				StartsAt:      at(10, 0),
+				StaffID:       anaStaff,
+				Address:       address,
+				CatalogItemID: uuidItem(1),
+			})
+		if err != nil {
+			t.Fatalf("CreateBooking() error inesperado: %v", err)
+		}
+
+		// RF10: el ítem manda si está cargado, aunque su clase sea otra.
+		if created.DurationMin != 45 {
+			t.Fatalf("duración = %d, se esperaba 45 (RF10: el ítem manda si está cargado, aunque delivery_min sea 20)",
+				created.DurationMin)
+		}
+		if created.EndsAt != at(10, 45) {
+			t.Fatalf("fin = %s, se esperaba %s (45 minutos del ítem, no los 20 de delivery_min)",
+				created.EndsAt, at(10, 45))
+		}
+		// The class is still the appointment's: the item gives context and duration, it
+		// does not turn a delivery into a service.
+		if created.Kind != domain.KindDelivery {
+			t.Fatalf("clase = %q, se esperaba %q", created.Kind, domain.KindDelivery)
+		}
+		if len(fixture.bookings.inserted) != 1 {
+			t.Fatalf("escrituras = %d, se esperaba 1", len(fixture.bookings.inserted))
+		}
+		stored := fixture.bookings.inserted[0]
+		if stored.CatalogItemID != uuidItem(1) {
+			t.Fatalf("ítem almacenado = %q, se esperaba %q", stored.CatalogItemID, uuidItem(1))
+		}
+		if stored.EndsAt != at(10, 45) {
+			t.Fatalf("ventana almacenada termina en %s, se esperaba %s (RF10: el ítem manda si está cargado)",
+				stored.EndsAt, at(10, 45))
+		}
+	})
+
+	t.Run("sin duration_min manda la clase", func(t *testing.T) {
+		fixture := deliveryFixture(t)
+		fixture.items.items[uuidItem(2)] = dto.CatalogItemRecord{
+			ID: uuidItem(2), Kind: dto.CatalogKindServicio, Name: "Instalación de bomba",
+		}
+
+		created, err := fixture.uc.CreateBooking(context.Background(),
+			bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+				Kind:          domain.KindDelivery,
+				StartsAt:      at(10, 0),
+				StaffID:       anaStaff,
+				Address:       address,
+				CatalogItemID: uuidItem(2),
+			})
+		if err != nil {
+			t.Fatalf("CreateBooking() error inesperado: %v", err)
+		}
+		if created.DurationMin != 20 {
+			t.Fatalf("duración = %d, se esperaba 20 (delivery_min: el ítem no carga duración)",
+				created.DurationMin)
+		}
+		if created.EndsAt != at(10, 20) {
+			t.Fatalf("fin = %s, se esperaba %s (los 20 de delivery_min)", created.EndsAt, at(10, 20))
+		}
+	})
+}
+
 // uuidBooking builds a UUID-shaped booking id for the lifecycle operations.
 func uuidBooking(n int) string {
 	return "77777777-7777-4777-8777-00000000000" + string(rune('0'+n))

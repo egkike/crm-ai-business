@@ -1370,3 +1370,271 @@ func TestScheduleAdminRoundTripsThroughTheWire(t *testing.T) {
 		t.Fatalf("excepciones tras borrar = %+v, se esperaba una", listResult.StructuredContent.Exceptions)
 	}
 }
+
+// --- T6: the fused paths the DoD verified by halves -------------------------
+
+// TestDeliveryBookingUsesTheBusinessWindowAndTheItemAsContext pins RF10's delivery
+// criterion END TO END over the wire (odd/tasks/bookings.md S1, criterion 7): a delivery
+// of a product the business sells without an online store is booked with kind=delivery,
+// sized by the BUSINESS's delivery window (`delivery_min` of the business profile), and
+// carrying the sold product as context.
+//
+// The three facts are asserted together because none of them alone is the criterion: the
+// window is `delivery_min` and nothing else (40 minutes here, while service_min is 30 and
+// onsite_min 90 — and a catalog PRODUCT cannot state a duration at all: catalog
+// validation refuses it and the schema CHECK enforces `kind='servicio' OR duration_min IS
+// NULL`), the `catalog_item_id` is stored AND echoed, and the address travels with the
+// appointment. The negative arm asks the same question from the other side: with
+// `delivery_min` unconfigured the SAME call is refused by the delivery-specific semantic
+// rejection and nothing is written — the item is context, never the source of the window.
+func TestDeliveryBookingUsesTheBusinessWindowAndTheItemAsContext(t *testing.T) {
+	const (
+		productID = "99999999-9999-4999-8999-0000000000c1"
+		address   = "Av. Siempreviva 742, timbre 3"
+	)
+
+	// seedProduct stores the sold product: a 'producto' item that states no duration,
+	// which is the only shape the catalog accepts for one.
+	seedProduct := func(stack *fakeBookingStack) {
+		stack.items[productID] = dto.CatalogItemRecord{
+			ID: productID, Kind: dto.CatalogKindProducto, Name: "Repuesto de bomba de agua",
+		}
+	}
+	arguments := `{"kind":"delivery","starts_at":"` + bookingInstant(10, 0) + `",` +
+		`"staff_id":"` + bookingStaffID + `","address":"` + address + `",` +
+		`"catalog_item_id":"` + productID + `"}`
+
+	t.Run("con delivery_min la ventana es la del negocio", func(t *testing.T) {
+		fixture := newBookingsFixture(t)
+		fixture.stack.minutes[domain.KindDelivery] = 40
+		seedProduct(fixture.stack)
+
+		response := callTool(t, fixture.handler, bookingClientCaller, bookingCreateTool, arguments)
+		var created bookingWire
+		structuredContent(t, response, &created)
+
+		if created.Kind != string(domain.KindDelivery) {
+			t.Fatalf("clase = %q, se esperaba %q", created.Kind, domain.KindDelivery)
+		}
+		if created.StartsAt != bookingInstant(10, 0) || created.EndsAt != bookingInstant(10, 40) {
+			t.Fatalf("ventana = (%s, %s), se esperaban 40 minutos desde las 10:00 (delivery_min), no otra duración",
+				created.StartsAt, created.EndsAt)
+		}
+		if created.DurationMin != 40 {
+			t.Fatalf("duration_min = %d, se esperaba 40 (delivery_min)", created.DurationMin)
+		}
+		if created.CatalogItemID != productID {
+			t.Fatalf("catalog_item_id devuelto = %q, se esperaba el ítem vendido %q", created.CatalogItemID, productID)
+		}
+		if created.Address != address {
+			t.Fatalf("dirección devuelta = %q, se esperaba %q", created.Address, address)
+		}
+		if created.ClientID != bookingClientID {
+			t.Fatalf("cliente = %q, se esperaba el caller %q", created.ClientID, bookingClientID)
+		}
+
+		// The stored row is what the next read sees: a delivery with the item frozen as
+		// context, the address it has to reach and the business window.
+		if len(fixture.stack.writes) != 1 {
+			t.Fatalf("escrituras = %d, se esperaba 1", len(fixture.stack.writes))
+		}
+		stored := fixture.stack.writes[0]
+		if stored.Kind != domain.KindDelivery || stored.CatalogItemID != productID {
+			t.Fatalf("fila almacenada = (clase %q, ítem %q), se esperaba (%q, %q)",
+				stored.Kind, stored.CatalogItemID, domain.KindDelivery, productID)
+		}
+		if stored.Address != address {
+			t.Fatalf("dirección almacenada = %q, se esperaba %q", stored.Address, address)
+		}
+		starts, err := time.Parse(domain.InstantLayout, stored.StartsAt)
+		if err != nil {
+			t.Fatalf("inicio almacenado ilegible: %v (%q)", err, stored.StartsAt)
+		}
+		ends, err := time.Parse(domain.InstantLayout, stored.EndsAt)
+		if err != nil {
+			t.Fatalf("fin almacenado ilegible: %v (%q)", err, stored.EndsAt)
+		}
+		if window := ends.Sub(starts); window != 40*time.Minute {
+			t.Fatalf("ventana almacenada = %v, se esperaban 40 minutos (delivery_min)", window)
+		}
+	})
+
+	t.Run("sin delivery_min el mismo delivery se rechaza y no escribe", func(t *testing.T) {
+		fixture := newBookingsFixture(t)
+		seedProduct(fixture.stack)
+		delete(fixture.stack.minutes, domain.KindDelivery)
+
+		response := callTool(t, fixture.handler, bookingClientCaller, bookingCreateTool, arguments)
+		if response.Error == nil || response.Error.Code != -32002 {
+			t.Fatalf("delivery sin delivery_min = %+v, se esperaba -32002 (rechazo de negocio)", response.Error)
+		}
+		if code := response.dataCode(t); code != string(domain.CodeBookingDurationNotConfigured) {
+			t.Fatalf("data.code = %q, se esperaba %q", code, domain.CodeBookingDurationNotConfigured)
+		}
+		// The rejection has to name the class that is missing: the operator's only signal
+		// about which of the three durations to configure is this sentence.
+		if !strings.Contains(response.Error.Message, string(domain.KindDelivery)) {
+			t.Fatalf("mensaje = %q, debe nombrar la clase %q que no está configurada",
+				response.Error.Message, domain.KindDelivery)
+		}
+		if len(fixture.stack.writes) != 0 {
+			t.Fatalf("escrituras = %d, se esperaba 0 (un rechazo no escribe; el ítem no aporta duración)",
+				len(fixture.stack.writes))
+		}
+	})
+}
+
+// TestAreaAvailabilityAndDomicilioCreationFuseOnTheSameMember pins the FUSED path of
+// RF10's domicilio criterion (criterion 6): the availability read by AREA answers the
+// earliest slot of any bookable member, and the creation by the SAME area with
+// kind=domicilio and the client's address lands on the member that OWNS that slot.
+//
+// The fixture is built for exactly the ambiguity that makes the fuse worth testing: the
+// rotation-first member of the area (Beto) opens its day at 10:00, while Ana opens at
+// 9:00 — so the earliest slot belongs to the SECOND member of the rotation. A creation
+// that returned the rotation head, or that offered one agenda and booked another, would
+// hand the client a technician who was never offered.
+//
+// The appointment itself must read as a domicilio: the class, the address the client
+// sent, the 90 minutes of `onsite_min`, and the CALLER's own client.
+func TestAreaAvailabilityAndDomicilioCreationFuseOnTheSameMember(t *testing.T) {
+	const (
+		rotationFirstStaff = "44444444-4444-4444-8444-0000000000c1"
+		address            = "Calle Falsa 123, piso 2"
+	)
+
+	fixture := newBookingsFixture(t)
+	fixture.stack.buffers[rotationFirstStaff] = 0
+	fixture.stack.schedule[rotationFirstStaff] = []domain.ScheduleEntry{
+		{Weekday: 1, StartMin: 10 * 60, EndMin: 14 * 60},
+	}
+	fixture.stack.areaStaff[bookingAreaID] = []string{rotationFirstStaff, bookingStaffID}
+
+	offered := callTool(t, fixture.handler, bookingClientCaller, bookingAvailabilityTool,
+		`{"kind":"domicilio","area":"ventas","from":"`+bookingInstant(9, 0)+`","to":"`+bookingInstant(14, 0)+`"}`)
+	var availability availabilityWire
+	structuredContent(t, offered, &availability)
+
+	if availability.NextSlot != bookingInstant(9, 0) {
+		t.Fatalf("próximo slot del área = %q, se esperaba %q (Ana abre a las 9:00)",
+			availability.NextSlot, bookingInstant(9, 0))
+	}
+	if availability.AccountID != bookingStaffID {
+		t.Fatalf("staff del próximo slot = %q, se esperaba %q (el dueño del horario ofrecido)",
+			availability.AccountID, bookingStaffID)
+	}
+
+	created := callTool(t, fixture.handler, bookingClientCaller, bookingCreateTool,
+		`{"kind":"domicilio","area":"ventas","starts_at":"`+availability.NextSlot+`",`+
+			`"address":"`+address+`"}`)
+	var appointment bookingWire
+	structuredContent(t, created, &appointment)
+
+	// The fuse: whoever the availability said owns the slot is the member the appointment
+	// is assigned to — the two tools are one decision, not two.
+	if appointment.AccountID != availability.AccountID {
+		t.Fatalf("staff asignado = %q, se esperaba %q (el que ofreció el slot)",
+			appointment.AccountID, availability.AccountID)
+	}
+	if appointment.AccountID != bookingStaffID {
+		t.Fatalf("staff asignado = %q, se esperaba %q y no el primero de la rotación (%q)",
+			appointment.AccountID, bookingStaffID, rotationFirstStaff)
+	}
+	if appointment.Kind != string(domain.KindOnsite) {
+		t.Fatalf("clase = %q, se esperaba %q", appointment.Kind, domain.KindOnsite)
+	}
+	if appointment.Address != address {
+		t.Fatalf("dirección devuelta = %q, se esperaba la del cliente %q", appointment.Address, address)
+	}
+	if appointment.StartsAt != availability.NextSlot {
+		t.Fatalf("inicio = %q, se esperaba el slot ofrecido %q", appointment.StartsAt, availability.NextSlot)
+	}
+	if appointment.EndsAt != bookingInstant(10, 30) || appointment.DurationMin != 90 {
+		t.Fatalf("ventana = (%s, duración %d), se esperaban 90 minutos desde las 9:00 (onsite_min)",
+			appointment.EndsAt, appointment.DurationMin)
+	}
+	if appointment.ClientID != bookingClientID {
+		t.Fatalf("cliente = %q, se esperaba el caller %q", appointment.ClientID, bookingClientID)
+	}
+
+	if len(fixture.stack.writes) != 1 {
+		t.Fatalf("escrituras = %d, se esperaba 1", len(fixture.stack.writes))
+	}
+	stored := fixture.stack.writes[0]
+	if stored.AccountID != bookingStaffID || stored.Kind != domain.KindOnsite || stored.Address != address {
+		t.Fatalf("fila almacenada = (staff %q, clase %q, dirección %q), se esperaba (%q, %q, %q)",
+			stored.AccountID, stored.Kind, stored.Address, bookingStaffID, domain.KindOnsite, address)
+	}
+	if stored.ClientID != bookingClientID {
+		t.Fatalf("cliente almacenado = %q, se esperaba el caller %q", stored.ClientID, bookingClientID)
+	}
+}
+
+// TestCreateBookingEchoesTheAddressAndTheCoordinates pins the repo side of RF10's
+// criterion 8 ("la reserva congela dirección y coordenadas y confirma la dirección en
+// texto"): confirming the address in text is Hermes reading it back to the client, so the
+// answer of create_booking has to CARRY the address the caller sent — and the coordinates
+// when it sent them — for BOTH classes that have a place. Without the echo the agent has
+// nothing to read back and that step of the criterion is unverifiable from this product.
+//
+// The echo is asserted against what was WRITTEN as well: a response that echoed the
+// request while storing something else would confirm an address nobody has.
+func TestCreateBookingEchoesTheAddressAndTheCoordinates(t *testing.T) {
+	const (
+		address = "Av. Corrientes 1234, 5º B"
+		lat     = -34.603684
+		lng     = -58.411234
+	)
+
+	cases := []struct {
+		name     string
+		kind     domain.BookingKind
+		wantEnds string
+		wantMin  int
+	}{
+		{name: "domicilio", kind: domain.KindOnsite, wantEnds: bookingInstant(11, 30), wantMin: 90},
+		{name: "delivery", kind: domain.KindDelivery, wantEnds: bookingInstant(10, 45), wantMin: 45},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newBookingsFixture(t)
+
+			response := callTool(t, fixture.handler, bookingClientCaller, bookingCreateTool,
+				`{"kind":"`+string(tc.kind)+`","starts_at":"`+bookingInstant(10, 0)+`",`+
+					`"staff_id":"`+bookingStaffID+`","address":"`+address+`",`+
+					`"lat":-34.603684,"lng":-58.411234}`)
+			var created bookingWire
+			structuredContent(t, response, &created)
+
+			if created.Address != address {
+				t.Fatalf("dirección devuelta = %q, se esperaba %q (es lo que el agente lee de vuelta al cliente)",
+					created.Address, address)
+			}
+			if created.Lat == nil || created.Lng == nil {
+				t.Fatalf("coordenadas devueltas = (%v, %v), se esperaban las que el cliente compartió",
+					created.Lat, created.Lng)
+			}
+			if *created.Lat != lat || *created.Lng != lng {
+				t.Fatalf("coordenadas devueltas = (%v, %v), se esperaban (%v, %v)",
+					*created.Lat, *created.Lng, lat, lng)
+			}
+			if created.Kind != string(tc.kind) || created.DurationMin != tc.wantMin || created.EndsAt != tc.wantEnds {
+				t.Fatalf("reserva devuelta = (clase %q, duración %d, fin %s), se esperaba (%q, %d, %s)",
+					created.Kind, created.DurationMin, created.EndsAt, tc.kind, tc.wantMin, tc.wantEnds)
+			}
+
+			if len(fixture.stack.writes) != 1 {
+				t.Fatalf("escrituras = %d, se esperaba 1", len(fixture.stack.writes))
+			}
+			stored := fixture.stack.writes[0]
+			if stored.Address != address {
+				t.Fatalf("dirección almacenada = %q, se esperaba %q", stored.Address, address)
+			}
+			if stored.Lat == nil || stored.Lng == nil || *stored.Lat != lat || *stored.Lng != lng {
+				t.Fatalf("coordenadas almacenadas = (%v, %v), se esperaban (%v, %v) congeladas",
+					stored.Lat, stored.Lng, lat, lng)
+			}
+		})
+	}
+}
