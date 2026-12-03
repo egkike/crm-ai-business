@@ -586,3 +586,95 @@ func TestClientAddressRoundTrip(t *testing.T) {
 func ptr(value float64) *float64 {
 	return &value
 }
+
+// TestCreateClientWithAddressIsOneTransaction pins advisories R4-001 and R3-001 of
+// the T7 review (review-4752ce9307f33209): the client row and the place it declared
+// arrive together at registration, so the write that admits them is ONE transaction.
+// The two-statement version left a registered client with no stored address on any
+// failure between the insert and the address write — a state indistinguishable from a
+// client that never shared a place, answered with an internal error.
+//
+// The failure is injected with the schema itself, exactly as the buffer/week rider did
+// (TestReplaceWeekAndBufferIsOneTransaction): this direct call is the only way to reach
+// the store with a longitude outside -180..180 (the transport refuses it and the use
+// case refuses it), so the SECOND statement of the write is what the CHECK rejects —
+// after the clients row has already been inserted inside the transaction. If the two
+// statements were not one unit, the client would survive the failure.
+func TestCreateClientWithAddressIsOneTransaction(t *testing.T) {
+	handle := openDB(t)
+	repo, err := repository.NewClientsRepo(handle)
+	if err != nil {
+		t.Fatalf("NewClientsRepo() error inesperado: %v", err)
+	}
+
+	refused := usecase.ClientAddress{
+		Address: "Av. Siempreviva 742",
+		Lat:     ptr(-34.6037),
+		Lng:     ptr(190),
+	}
+	err = repo.CreateClientWithAddress(context.Background(), dto.NewClient{
+		ID: uuid(1100), Channel: dto.ChannelPhone, Identifier: "+5491100001100", DisplayName: "Ana",
+	}, refused)
+	if err == nil {
+		t.Fatal("CreateClientWithAddress() = nil error con una longitud que el schema rechaza")
+	}
+
+	if got := countClients(t, handle); got != 0 {
+		t.Fatalf("filas de clients tras el fallo = %d, se esperaban 0 (no hay cliente a medio registrar)", got)
+	}
+}
+
+// TestCreateClientWithAddressStoresTheRowAndItsPlace pins the positive half of that
+// transaction: the admitted client resolves by its identifier and carries the place,
+// read back through the same statement the booking pre-fill uses.
+func TestCreateClientWithAddressStoresTheRowAndItsPlace(t *testing.T) {
+	handle := openDB(t)
+	repo, err := repository.NewClientsRepo(handle)
+	if err != nil {
+		t.Fatalf("NewClientsRepo() error inesperado: %v", err)
+	}
+
+	place := usecase.ClientAddress{Address: "Av. Siempreviva 742", Lat: ptr(-34.6037), Lng: ptr(-58.3816)}
+	row := dto.NewClient{ID: uuid(1101), Channel: dto.ChannelPhone, Identifier: "+5491100001101", DisplayName: "Ana"}
+	if err := repo.CreateClientWithAddress(context.Background(), row, place); err != nil {
+		t.Fatalf("CreateClientWithAddress() error inesperado: %v", err)
+	}
+
+	if got := countClients(t, handle); got != 1 {
+		t.Fatalf("filas de clients = %d, se esperaba 1", got)
+	}
+	record, found, err := repo.ClientByIdentifier(context.Background(), dto.ChannelPhone, row.Identifier)
+	if err != nil || !found || record.ID != row.ID {
+		t.Fatalf("ClientByIdentifier() = (%+v, %t, %v), se esperaba el cliente %s", record, found, err, row.ID)
+	}
+	stored, found, err := repo.ClientAddressByID(context.Background(), row.ID)
+	if err != nil || !found {
+		t.Fatalf("ClientAddressByID() = (%+v, %t, %v), se esperaba el lugar guardado", stored, found, err)
+	}
+	if stored.Address != place.Address || stored.Lat == nil || stored.Lng == nil ||
+		*stored.Lat != *place.Lat || *stored.Lng != *place.Lng {
+		t.Fatalf("lugar guardado = %+v, se esperaba %+v", stored, place)
+	}
+}
+
+// TestCreateClientWithAddressKeepsTheIdentifierConflictTyped pins that the atomic
+// admission did not change the collision contract the registration chain depends on:
+// an identifier another row owns still surfaces as *dto.IdentifierTakenError (never as
+// a driver error), and the rejected attempt writes neither a client nor a place.
+func TestCreateClientWithAddressKeepsTheIdentifierConflictTyped(t *testing.T) {
+	handle := openDB(t)
+	seedClient(t, handle, client{id: uuid(1102), phone: "+5491100001102", name: "Existente"})
+	repo, err := repository.NewClientsRepo(handle)
+	if err != nil {
+		t.Fatalf("NewClientsRepo() error inesperado: %v", err)
+	}
+
+	err = repo.CreateClientWithAddress(context.Background(), dto.NewClient{
+		ID: uuid(1103), Channel: dto.ChannelPhone, Identifier: "+5491100001102", DisplayName: "Nuevo",
+	}, usecase.ClientAddress{Address: "Av. Siempreviva 742"})
+	assertIdentifierTaken(t, err, dto.ChannelPhone)
+
+	if got := countClients(t, handle); got != 1 {
+		t.Fatalf("filas de clients = %d, se esperaba la fila previa y ninguna nueva", got)
+	}
+}

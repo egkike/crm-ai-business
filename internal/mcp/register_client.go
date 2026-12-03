@@ -43,14 +43,29 @@ const (
 	// to hide a payload; the column itself is unbounded because a real address has no
 	// fixed width.
 	maxAddressLen = 500
+
+	// The coordinate bounds the wire publishes and the decoder applies. They are ONE
+	// statement: the input schema below is built from these four numbers, and
+	// decodeRegisterClientArgs refuses anything outside them, so a published bound
+	// cannot exist without being enforced (advisory R3-004, review-4752ce9307f33209).
+	// Out of range is a PROTOCOL fact (-32602), not a business rejection: the value
+	// could not be a latitude at all.
+	minLatitude  = -90.0
+	maxLatitude  = 90.0
+	minLongitude = -180.0
+	maxLongitude = 180.0
 )
 
 // The tool's wire schema. additionalProperties is false because an unknown key
 // in this tool is an attempt to smuggle a second contract in — a "role",
 // "client_id" or "verified" flag would be exactly the injection seam PRD §3.8
 // forbids — and it is refused, not ignored.
+//
+// The coordinate bounds are interpolated from the constants the decoder enforces
+// instead of being typed twice: a schema that advertises a range nobody applies is
+// a promise the caller cannot rely on.
 var (
-	registerClientInputSchema = json.RawMessage(`{
+	registerClientInputSchema = json.RawMessage(fmt.Sprintf(`{
   "type": "object",
   "properties": {
     "display_name": {
@@ -65,19 +80,19 @@ var (
     },
     "lat": {
       "type": "number",
-      "minimum": -90,
-      "maximum": 90,
+      "minimum": %g,
+      "maximum": %g,
       "description": "Latitud de la ubicación que el cliente compartió. Opcional, y sólo junto con lng y con una dirección."
     },
     "lng": {
       "type": "number",
-      "minimum": -180,
-      "maximum": 180,
+      "minimum": %g,
+      "maximum": %g,
       "description": "Longitud de la ubicación que el cliente compartió. Opcional, y sólo junto con lat y con una dirección."
     }
   },
   "additionalProperties": false
-}`)
+}`, minLatitude, maxLatitude, minLongitude, maxLongitude))
 
 	registerClientOutputSchema = json.RawMessage(`{
   "type": "object",
@@ -217,7 +232,8 @@ type registerClientArguments struct {
 //
 // The SDK's raw tool path performs no validation (we use AddTool rather than the
 // inferred AddTool[In, Out] so the schema stays a hand-written contract with
-// additionalProperties:false), so the check is explicit here:
+// additionalProperties:false), so the check is explicit here, in the order the
+// schema lists the properties (so the first rejection is deterministic):
 //
 //   - no arguments, or JSON null → the default display name and no place
 //   - an unknown key → refused (never ignored: ignoring it would let a caller
@@ -226,15 +242,20 @@ type registerClientArguments struct {
 //   - address must be a JSON string of at most maxAddressLen runes
 //   - lat / lng must be JSON numbers (a string that looks like a coordinate is
 //     refused: reading it would turn a caller's typo into a silent "no coordinate")
+//   - lat / lng must fall inside the bounds the schema publishes
 //
-// The TYPES are the protocol's business and the RANGES are not: whether the
-// coordinates are a valid pair, inside -90..90 / -180..180 and accompanied by an
-// address is the business rule usecase.ClientAddress.Validate phrases in Spanish,
-// and the transport must not answer it twice with a second wording.
+// The TYPES and the RANGES are the protocol's business, because the schema
+// advertises both: an out-of-range coordinate is answered here with its own
+// -32602 message and never reaches the application layer. What the transport does
+// NOT decide is the shape of the place — that the coordinates travel as a pair and
+// only with an address — which stays the business rule
+// usecase.ClientAddress.Validate phrases in Spanish, so a value that passes
+// decoding can still be refused semantically and the two layers agree instead of
+// diverging.
 //
 // Every rejection is a protocol-level -32602 with a Spanish message and no echo of
-// the offending value: attacker-controlled text has no business travelling back into
-// the agent's context.
+// the offending value: attacker-controlled bytes have no business travelling back
+// into the agent's context.
 func decodeRegisterClientArgs(raw json.RawMessage) (registerClientArguments, error) {
 	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return registerClientArguments{}, nil
@@ -274,6 +295,18 @@ func decodeRegisterClientArgs(raw json.RawMessage) (registerClientArguments, err
 	}
 	if utf8.RuneCountInString(decoded.Address.Address) > maxAddressLen {
 		return registerClientArguments{}, invalidArguments("address es demasiado larga (máximo 500 caracteres).")
+	}
+	// Coordinate bounds: the same four numbers the schema publishes (they are built
+	// from these constants). Each coordinate names itself so the caller knows which
+	// half to re-send, and neither is echoed: the message states the range, not the
+	// value that missed it.
+	if decoded.Address.Lat != nil && (*decoded.Address.Lat < minLatitude || *decoded.Address.Lat > maxLatitude) {
+		return registerClientArguments{}, invalidArguments(fmt.Sprintf(
+			"lat está fuera del rango válido (%g a %g).", minLatitude, maxLatitude))
+	}
+	if decoded.Address.Lng != nil && (*decoded.Address.Lng < minLongitude || *decoded.Address.Lng > maxLongitude) {
+		return registerClientArguments{}, invalidArguments(fmt.Sprintf(
+			"lng está fuera del rango válido (%g a %g).", minLongitude, maxLongitude))
 	}
 
 	return decoded, nil

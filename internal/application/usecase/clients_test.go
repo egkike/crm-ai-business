@@ -21,10 +21,13 @@ import (
 // fakeClientAddresses is the ClientAddressStore double: it records the writes and
 // replays the place it is configured with.
 type fakeClientAddresses struct {
-	stored  usecase.ClientAddress
-	found   bool
-	readErr error
-	saveErr error
+	stored    usecase.ClientAddress
+	found     bool
+	readErr   error
+	saveErr   error
+	createErr error
+
+	createdIDs []string
 
 	savedIDs    []string
 	savedPlaces []usecase.ClientAddress
@@ -37,6 +40,20 @@ func (f *fakeClientAddresses) SaveClientAddress(_ context.Context, clientID stri
 	if f.saveErr != nil {
 		return f.saveErr
 	}
+	f.stored, f.found = place, true
+	return nil
+}
+
+// CreateClientWithAddress is the capability the wrapper requires at construction: the
+// double admits the row and its place in one call, and createErr is what a broken store
+// looks like on that path.
+func (f *fakeClientAddresses) CreateClientWithAddress(_ context.Context, client dto.NewClient, place usecase.ClientAddress) error {
+	f.createdIDs = append(f.createdIDs, client.ID)
+	if f.createErr != nil {
+		return f.createErr
+	}
+	f.savedIDs = append(f.savedIDs, client.ID)
+	f.savedPlaces = append(f.savedPlaces, place)
 	f.stored, f.found = place, true
 	return nil
 }
@@ -80,44 +97,39 @@ func TestNewRegisterClientWithAddressRejectsNilPorts(t *testing.T) {
 	}
 }
 
-// TestRegisterClientWithAddressStoresThePlace pins the whole point of the unit: a
-// first admission that carries a place stores it on the row that was just created,
-// and the registration itself is the untouched F1 chain.
-func TestRegisterClientWithAddressStoresThePlace(t *testing.T) {
+// TestNewRegisterClientWithAddressRequiresTheAtomicCapability pins the wiring rule that
+// replaced the old compatibility path: a store that cannot admit the row and its place
+// together is REFUSED at construction, so the registration can never silently degrade to
+// two statements per request — the shape that left a registered client with no stored
+// place whenever the second write failed.
+func TestNewRegisterClientWithAddressRequiresTheAtomicCapability(t *testing.T) {
 	clients := &fakeClients{}
-	limiter := &countingLimiter{allow: true}
-	addresses := &fakeClientAddresses{}
-	uc := newAddressUseCase(t, clients, nil, limiter, addresses)
+	register := newUseCase(t, clients, nil, nil, nil)
 
-	place := usecase.ClientAddress{Address: "Av. Siempreviva 742", Lat: point(-34.6037), Lng: point(-58.3816)}
-	result, err := uc.ExecuteWithAddress(context.Background(), dto.RegisterClientCommand{
-		CallerID:    "+5491100000001",
-		DisplayName: "Ana",
-	}, place)
-	if err != nil {
-		t.Fatalf("ExecuteWithAddress() error inesperado: %v", err)
+	uc, err := usecase.NewRegisterClientWithAddress(register, readWriteOnlyAddresses{inner: &fakeClientAddresses{}})
+	if err == nil || uc != nil {
+		t.Fatalf("NewRegisterClientWithAddress(store sin admisión atómica) = (%v, %v), se esperaba rechazo", uc, err)
 	}
+	if !strings.Contains(err.Error(), "una sola transacción") {
+		t.Fatalf("err = %v, se esperaba que nombre la transacción que falta", err)
+	}
+}
 
-	if !result.Created {
-		t.Fatal("created = false, se esperaba una primera admisión")
-	}
-	if clients.createCalls != 1 {
-		t.Fatalf("CreateClient llamadas = %d, se esperaba 1", clients.createCalls)
-	}
-	if limiter.calls != 1 {
-		t.Fatalf("rate limit consultado %d veces, se esperaba 1 (la cadena de RF3 no se toca)", limiter.calls)
-	}
+// readWriteOnlyAddresses is a ClientAddressStore that deliberately LACKS the atomic
+// admission, which is exactly what the constructor has to refuse.
+// It DELEGATES instead of embedding: embedding would promote CreateClientWithAddress
+// and the type would silently satisfy the capability, which is the test passing for the
+// wrong reason.
+type readWriteOnlyAddresses struct {
+	inner *fakeClientAddresses
+}
 
-	if len(addresses.savedIDs) != 1 {
-		t.Fatalf("SaveClientAddress llamadas = %d, se esperaba 1", len(addresses.savedIDs))
-	}
-	if addresses.savedIDs[0] != result.ClientID {
-		t.Fatalf("dirección guardada sobre %q, se esperaba la fila creada %q", addresses.savedIDs[0], result.ClientID)
-	}
-	if stored := addresses.savedPlaces[0]; stored.Address != place.Address ||
-		stored.Lat == nil || stored.Lng == nil || *stored.Lat != *place.Lat || *stored.Lng != *place.Lng {
-		t.Fatalf("lugar guardado = %+v, se esperaba %+v", stored, place)
-	}
+func (r readWriteOnlyAddresses) SaveClientAddress(ctx context.Context, clientID string, place usecase.ClientAddress) error {
+	return r.inner.SaveClientAddress(ctx, clientID, place)
+}
+
+func (r readWriteOnlyAddresses) ClientAddressByID(ctx context.Context, clientID string) (usecase.ClientAddress, bool, error) {
+	return r.inner.ClientAddressByID(ctx, clientID)
 }
 
 // TestRegisterClientWithAddressRejectsInvalidPlaceBeforeWriting pins the rule: a
@@ -262,7 +274,7 @@ func TestRegisterClientWithAddressPropagatesTheChainRejection(t *testing.T) {
 // wire.
 func TestRegisterClientWithAddressFailsClosedOnTheAddressWrite(t *testing.T) {
 	clients := &fakeClients{}
-	addresses := &fakeClientAddresses{saveErr: errors.New("database is locked")}
+	addresses := &fakeClientAddresses{createErr: errors.New("database is locked")}
 	uc := newAddressUseCase(t, clients, nil, nil, addresses)
 
 	_, err := uc.ExecuteWithAddress(context.Background(),
@@ -275,7 +287,139 @@ func TestRegisterClientWithAddressFailsClosedOnTheAddressWrite(t *testing.T) {
 	if errors.As(err, &semantic) {
 		t.Fatalf("err = %v, un fallo de almacenamiento no es un rechazo de negocio", err)
 	}
-	if !strings.Contains(err.Error(), "guardar la dirección del cliente") {
+	if !strings.Contains(err.Error(), "crear el cliente") {
 		t.Fatalf("err = %v, se esperaba el contexto del paso que falló", err)
+	}
+}
+
+// atomicClientAddresses is the ClientAddressStore double that ALSO knows how to admit a
+// client row and its place in one write — the capability the adapter gained for
+// advisories R4-001/R3-001 of the T7 review (review-4752ce9307f33209). It records the
+// admissions so a test can tell the atomic path from the compatibility one.
+type atomicClientAddresses struct {
+	*fakeClientAddresses
+	admitErr error
+
+	admittedIDs    []string
+	admittedPlaces []usecase.ClientAddress
+}
+
+func newAtomicClientAddresses() *atomicClientAddresses {
+	return &atomicClientAddresses{fakeClientAddresses: &fakeClientAddresses{}}
+}
+
+// CreateClientWithAddress implements usecase.ClientPlaceRegistrar.
+func (f *atomicClientAddresses) CreateClientWithAddress(_ context.Context, client dto.NewClient, place usecase.ClientAddress) error {
+	f.admittedIDs = append(f.admittedIDs, client.ID)
+	f.admittedPlaces = append(f.admittedPlaces, place)
+	if f.admitErr != nil {
+		return f.admitErr
+	}
+	return nil
+}
+
+// newAtomicAddressUseCase wires the seam over a store that can admit the row and its
+// place together.
+func newAtomicAddressUseCase(t *testing.T, clients *fakeClients, limiter usecase.RegistrationLimiter, addresses *atomicClientAddresses) *usecase.RegisterClientWithAddress {
+	t.Helper()
+	uc, err := usecase.NewRegisterClientWithAddress(newUseCase(t, clients, nil, limiter, nil), addresses)
+	if err != nil {
+		t.Fatalf("NewRegisterClientWithAddress() error inesperado: %v", err)
+	}
+	return uc
+}
+
+// TestRegisterClientWithAddressAdmitsTheRowAndItsPlaceInOneWrite pins advisories
+// R4-001/R3-001 of the T7 review (review-4752ce9307f33209): when the store can admit the
+// client and the place together, a registration carrying a place uses that ONE write.
+// The row is never created by one statement and the address by another, which is the
+// half-registered state a failure between them used to leave behind.
+func TestRegisterClientWithAddressAdmitsTheRowAndItsPlaceInOneWrite(t *testing.T) {
+	clients := &fakeClients{}
+	limiter := &countingLimiter{allow: true}
+	addresses := newAtomicClientAddresses()
+	uc := newAtomicAddressUseCase(t, clients, limiter, addresses)
+
+	place := usecase.ClientAddress{Address: "Av. Siempreviva 742", Lat: point(-34.6037), Lng: point(-58.3816)}
+	result, err := uc.ExecuteWithAddress(context.Background(),
+		dto.RegisterClientCommand{CallerID: "+5491100000010", DisplayName: "Ana"}, place)
+	if err != nil {
+		t.Fatalf("ExecuteWithAddress() error inesperado: %v", err)
+	}
+	if !result.Created {
+		t.Fatal("created = false, se esperaba una primera admisión")
+	}
+
+	if len(addresses.admittedIDs) != 1 {
+		t.Fatalf("admisiones atómicas = %d, se esperaba 1 (el cliente y su lugar en una sola escritura)", len(addresses.admittedIDs))
+	}
+	if addresses.admittedIDs[0] != result.ClientID {
+		t.Fatalf("admisión sobre %q, se esperaba la fila creada %q", addresses.admittedIDs[0], result.ClientID)
+	}
+	if admitted := addresses.admittedPlaces[0]; admitted.Address != place.Address ||
+		admitted.Lat == nil || admitted.Lng == nil || *admitted.Lat != *place.Lat || *admitted.Lng != *place.Lng {
+		t.Fatalf("lugar admitido = %+v, se esperaba %+v", admitted, place)
+	}
+	if len(addresses.savedIDs) != 0 {
+		t.Fatalf("SaveClientAddress llamadas = %d, se esperaba 0: el lugar no es una segunda sentencia", len(addresses.savedIDs))
+	}
+	if clients.createCalls != 0 {
+		t.Fatalf("CreateClient llamadas = %d, se esperaba 0: la admisión atómica reemplaza el insert simple", clients.createCalls)
+	}
+}
+
+// TestRegisterClientWithAddressKeepsTheIdempotentPathAPlaceOnlyUpdate pins the second
+// half of that decision: a registration that resolves to an EXISTING row creates nothing,
+// so there is nothing to admit — only the place moves, exactly as before this unit.
+func TestRegisterClientWithAddressKeepsTheIdempotentPathAPlaceOnlyUpdate(t *testing.T) {
+	const existingID = "44444444-4444-4444-8444-444444444444"
+	clients := &fakeClients{existing: dto.ClientRecord{ID: existingID, DisplayName: "Ana"}, found: true}
+	addresses := newAtomicClientAddresses()
+	uc := newAtomicAddressUseCase(t, clients, nil, addresses)
+
+	result, err := uc.ExecuteWithAddress(context.Background(),
+		dto.RegisterClientCommand{CallerID: "+5491100000011"},
+		usecase.ClientAddress{Address: "Calle Nueva 456"})
+	if err != nil {
+		t.Fatalf("ExecuteWithAddress() error inesperado: %v", err)
+	}
+	if result.Created {
+		t.Fatal("created = true en un registro idempotente")
+	}
+	if len(addresses.admittedIDs) != 0 {
+		t.Fatalf("admisiones atómicas = %d, se esperaba 0 (el cliente ya existía)", len(addresses.admittedIDs))
+	}
+	if len(addresses.savedIDs) != 1 || addresses.savedIDs[0] != existingID {
+		t.Fatalf("dirección guardada sobre %v, se esperaba la fila existente %q", addresses.savedIDs, existingID)
+	}
+}
+
+// TestRegisterClientWithAddressKeepsAnAtomicFailureInternal pins the failure class of the
+// new write: a store failure inside the admission is an INTERNAL error (never a semantic
+// one, never a second statement retried on its own), nothing else is written, and the
+// rate-limit budget of the attempt is spent ONCE — the chain is consulted one time and the
+// failed write is not retried, so a caller's retry is what costs the next hit.
+func TestRegisterClientWithAddressKeepsAnAtomicFailureInternal(t *testing.T) {
+	clients := &fakeClients{}
+	limiter := &countingLimiter{allow: true}
+	addresses := newAtomicClientAddresses()
+	addresses.admitErr = errors.New("database is locked")
+	uc := newAtomicAddressUseCase(t, clients, limiter, addresses)
+
+	_, err := uc.ExecuteWithAddress(context.Background(),
+		dto.RegisterClientCommand{CallerID: "+5491100000012"},
+		usecase.ClientAddress{Address: "Av. Siempreviva 742"})
+	if err == nil {
+		t.Fatal("ExecuteWithAddress() debía fallar con el almacenamiento roto")
+	}
+	var semantic *usecase.SemanticError
+	if errors.As(err, &semantic) {
+		t.Fatalf("err = %v, un fallo de almacenamiento no es un rechazo de negocio", err)
+	}
+	if len(addresses.savedIDs) != 0 {
+		t.Fatalf("SaveClientAddress llamadas = %d, se esperaba 0 (la admisión falló entera)", len(addresses.savedIDs))
+	}
+	if limiter.calls != 1 {
+		t.Fatalf("rate limit consultado %d veces, se esperaba 1 (la cadena corre una vez; el fallo no se reintenta)", limiter.calls)
 	}
 }

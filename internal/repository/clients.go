@@ -145,6 +145,65 @@ func (r *ClientsRepo) SaveClientAddress(ctx context.Context, clientID string, pl
 	return nil
 }
 
+// CreateClientWithAddress implements usecase.ClientPlaceRegistrar: it admits a NEW
+// client row and stores the place it declared in ONE transaction.
+//
+// The advisory this closes (R4-001/R3-001 of the T7 review, review-4752ce9307f33209)
+// was the two-statement shape: CreateClient committed the row and SaveClientAddress
+// wrote the place after it, so a failure in between registered a client with no stored
+// address — a state a reader cannot distinguish from a client that never shared a
+// place, answered with an internal error. Here the second statement reuses the same
+// saveClientAddress constant, and its failure rolls the insert back with it.
+//
+// The place is NOT re-validated here: the shape of a place (pair, ranges, address)
+// belongs to usecase.ClientAddress.Validate, and the schema CHECKs are the last word on
+// what the columns accept — the same division SaveClientAddress already documents. The
+// conflict classification is the insert's: a UNIQUE violation on a natural identifier
+// still surfaces as *dto.IdentifierTakenError, the type the registration chain renders
+// as its Spanish rejection.
+func (r *ClientsRepo) CreateClientWithAddress(ctx context.Context, client dto.NewClient, place usecase.ClientAddress) error {
+	if err := validateNewClient(client); err != nil {
+		return err
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("repositorio de clientes: abrir el registro del cliente: %w", err)
+	}
+	// A returned error rolls back; an explicit commit is what makes the two statements
+	// one unit, so the deferred rollback is the safety net and never the happy path.
+	defer func() { _ = tx.Rollback() }()
+
+	phone, email := identifierColumns(client)
+	if _, err := tx.ExecContext(ctx, insertClient, client.ID, phone, email, client.DisplayName); err != nil {
+		if taken, ok := identifierTaken(client.Channel, err); ok {
+			return taken
+		}
+		return fmt.Errorf("repositorio de clientes: insertar el cliente: %w", err)
+	}
+
+	saved, err := tx.ExecContext(ctx, saveClientAddress,
+		nullableAddress(place.Address), nullableCoordinate(place.Lat), nullableCoordinate(place.Lng), client.ID)
+	if err != nil {
+		return fmt.Errorf("repositorio de clientes: guardar la dirección del cliente: %w", err)
+	}
+	affected, err := saved.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("repositorio de clientes: verificar la dirección guardada: %w", err)
+	}
+	if affected != 1 {
+		// The row was inserted by this very transaction, so the UPDATE must have found
+		// it. Zero rows means the write is not what this method believes it is, and
+		// committing would store a client without its place.
+		return fmt.Errorf("repositorio de clientes: la dirección del cliente %s no se escribió", client.ID)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("repositorio de clientes: confirmar el registro del cliente: %w", err)
+	}
+	return nil
+}
+
 // ClientAddressByID implements usecase.ClientAddressReader: it answers the place a
 // client shared, or found=false when the row carries none.
 //

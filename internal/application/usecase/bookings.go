@@ -734,6 +734,14 @@ func (uc *Bookings) resolveClient(ctx context.Context, caller auth.Caller, reque
 //   - A client with no stored address changes nothing: the request is stored as it
 //     came, and Booking.Validate keeps rejecting a domicilio without one. The
 //     pre-fill only ever ADDS a fact; it cannot weaken the entity's rules.
+//   - A FAILING read is neither of the above: it is an infrastructure failure, and it
+//     deliberately stays one. "The client has no address" is a statement about the
+//     data, and a broken read reports nothing about the data — reading it as "no stored
+//     place" would answer the semantic rejection for a fact the repository never
+//     confirmed, and the caller would re-ask the client forever instead of surfacing a
+//     database it cannot reach. So the two outcomes are different error classes by
+//     design: an empty place keeps the domain's invalid_booking_address, a failure keeps
+//     an internal error (advisory R4-002, review-4752ce9307f33209).
 //   - The coordinates follow the same field-by-field precedence: the address comes
 //     from the client's place, but a point the request carried (a location shared in
 //     the conversation) is kept as sent.
@@ -749,6 +757,10 @@ func (uc *Bookings) bookingPlace(ctx context.Context, clientID string, request B
 
 	stored, found, err := uc.deps.Addresses.ClientAddressByID(ctx, clientID)
 	if err != nil {
+		// An unusable repository is NOT "the client has no address": reporting the
+		// latter would be a claim about the data that nothing measured. The internal
+		// error keeps the class (the sanitization boundary collapses it to the generic
+		// message) and is pinned apart from the semantic rejection above.
 		return ClientAddress{}, fmt.Errorf("reservas: leer la dirección del cliente: %w", err)
 	}
 	if !found {

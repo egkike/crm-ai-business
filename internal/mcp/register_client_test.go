@@ -369,6 +369,11 @@ func TestRegisterClientWithoutAddressStoresNoPlace(t *testing.T) {
 // half: a malformed or partial coordinate, coordinates without an address, or a
 // blank address rejects the WHOLE registration with the application's Spanish
 // semantic error, and no client row is created.
+//
+// The out-of-range coordinates live in
+// TestRegisterClientRejectsOutOfRangeCoordinatesAsProtocolErrors: those are the
+// protocol's business since the decoder applies the bounds the schema advertises
+// (advisory R3-004, review-4752ce9307f33209).
 func TestRegisterClientRejectsAnInvalidAddressAndCreatesNothing(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -376,8 +381,6 @@ func TestRegisterClientRejectsAnInvalidAddressAndCreatesNothing(t *testing.T) {
 	}{
 		{name: "coordenada sola", arguments: `{"address":"Av. Siempreviva 742","lat":-34.6037}`},
 		{name: "coordenadas sin dirección", arguments: `{"lat":-34.6037,"lng":-58.3816}`},
-		{name: "latitud fuera de rango", arguments: `{"address":"Av. Siempreviva 742","lat":91,"lng":-58.3816}`},
-		{name: "longitud fuera de rango", arguments: `{"address":"Av. Siempreviva 742","lat":-34.6037,"lng":181}`},
 		{name: "dirección vacía", arguments: `{"address":"   "}`},
 	}
 
@@ -431,4 +434,136 @@ func TestRegisterClientRejectsMalformedCoordinateTypes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRegisterClientRejectsOutOfRangeCoordinatesAsProtocolErrors pins advisory
+// R3-004 (review-4752ce9307f33209): the input schema advertises minimum/maximum for
+// lat and lng, so an out-of-range coordinate is a PROTOCOL error at the decode layer
+// (-32602 invalid_arguments) and never reaches the use case, where it used to be
+// answered as the business rejection -32002 invalid_client_address.
+//
+// The two layers now agree instead of diverging: the schema and the decoder apply the
+// same bounds, and usecase.ClientAddress.Validate keeps the pair/address rules.
+func TestRegisterClientRejectsOutOfRangeCoordinatesAsProtocolErrors(t *testing.T) {
+	cases := []struct {
+		name      string
+		arguments string
+		property  string
+	}{
+		{name: "latitud por encima del máximo", arguments: `{"address":"Av. Siempreviva 742","lat":90.0001,"lng":-58.3816}`, property: "lat"},
+		{name: "latitud por debajo del mínimo", arguments: `{"address":"Av. Siempreviva 742","lat":-90.0001,"lng":-58.3816}`, property: "lat"},
+		{name: "longitud por encima del máximo", arguments: `{"address":"Av. Siempreviva 742","lat":-34.6037,"lng":180.0001}`, property: "lng"},
+		{name: "longitud por debajo del mínimo", arguments: `{"address":"Av. Siempreviva 742","lat":-34.6037,"lng":-180.0001}`, property: "lng"},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			fixture := newAddressFixture(t)
+
+			response := callTool(t, fixture.handler, "+5491100026666", "register_client", testCase.arguments)
+			if response.Error == nil {
+				t.Fatalf("se espera un error de protocolo, result: %s", response.Result)
+			}
+			if response.Error.Code != -32602 {
+				t.Fatalf("code = %d, se espera -32602 (el schema publicado declara los límites)", response.Error.Code)
+			}
+			if got := response.dataCode(t); got != "invalid_arguments" {
+				t.Fatalf("data.code = %q, se espera invalid_arguments", got)
+			}
+			if !strings.Contains(response.Error.Message, testCase.property) {
+				t.Fatalf("message = %q, se espera que nombre %q", response.Error.Message, testCase.property)
+			}
+			if rows := fixture.clients.rows(); len(rows) != 0 {
+				t.Fatalf("se crearon %d clientes con una coordenada fuera de rango: %+v", len(rows), rows)
+			}
+		})
+	}
+}
+
+// TestRegisterClientAcceptsTheCoordinateBoundaries pins the inclusive edges of that
+// bound: -90/90 and -180/180 are valid coordinates (the extremes of the range), so a
+// registration carrying them must still be admitted AND still store the place. Without
+// this half, a decoder that refused everything would pass the rejection test.
+func TestRegisterClientAcceptsTheCoordinateBoundaries(t *testing.T) {
+	cases := []struct {
+		name      string
+		sender    string
+		arguments string
+		lat, lng  float64
+	}{
+		{name: "mínimos", sender: "+5491100027771", arguments: `{"address":"Av. Siempreviva 742","lat":-90,"lng":-180}`, lat: -90, lng: -180},
+		{name: "máximos", sender: "+5491100027772", arguments: `{"address":"Av. Siempreviva 742","lat":90,"lng":180}`, lat: 90, lng: 180},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			fixture := newAddressFixture(t)
+
+			response := callTool(t, fixture.handler, testCase.sender, "register_client", testCase.arguments)
+			if response.Error != nil {
+				t.Fatalf("register_client = %+v, se espera éxito en el borde del rango", response.Error)
+			}
+			if !createdOf(t, response) {
+				t.Fatal("created = false, se espera true en el primer registro")
+			}
+
+			place, found := fixture.clients.placeOf(testCase.sender)
+			if !found {
+				t.Fatal("la dirección no se guardó en el borde del rango")
+			}
+			if place.Lat == nil || place.Lng == nil || *place.Lat != testCase.lat || *place.Lng != testCase.lng {
+				t.Fatalf("coordenadas = (%v, %v), se esperaban (%v, %v)", place.Lat, place.Lng, testCase.lat, testCase.lng)
+			}
+		})
+	}
+}
+
+// TestRegisterClientSchemaDeclaresTheBoundsTheDecoderEnforces pins advisory R3-004's
+// "one statement, not two": the bounds published in the input schema and the bounds
+// the decoder applies are the same four numbers. A change to either side alone breaks
+// this test, which is the point — an advertised bound that the wire never enforced was
+// exactly the defect.
+func TestRegisterClientSchemaDeclaresTheBoundsTheDecoderEnforces(t *testing.T) {
+	fixture := newAddressFixture(t)
+
+	_, response := post(t, fixture.handler, ownerCaller, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	if response.Error != nil {
+		t.Fatalf("tools/list falló: %+v", response.Error)
+	}
+
+	var listed struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			InputSchema struct {
+				Properties map[string]struct {
+					Minimum *float64 `json:"minimum"`
+					Maximum *float64 `json:"maximum"`
+				} `json:"properties"`
+			} `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(response.Result, &listed); err != nil {
+		t.Fatalf("tools/list ilegible: %v", err)
+	}
+
+	want := map[string][2]float64{"lat": {-90, 90}, "lng": {-180, 180}}
+	for _, tool := range listed.Tools {
+		if tool.Name != "register_client" {
+			continue
+		}
+		for property, bounds := range want {
+			declared, ok := tool.InputSchema.Properties[property]
+			if !ok {
+				t.Fatalf("inputSchema no declara %q", property)
+			}
+			if declared.Minimum == nil || declared.Maximum == nil {
+				t.Fatalf("%s no declara minimum/maximum: %+v", property, declared)
+			}
+			if *declared.Minimum != bounds[0] || *declared.Maximum != bounds[1] {
+				t.Fatalf("%s declara %v..%v, se esperaba %v..%v", property, *declared.Minimum, *declared.Maximum, bounds[0], bounds[1])
+			}
+		}
+		return
+	}
+	t.Fatal("register_client no aparece en tools/list")
 }

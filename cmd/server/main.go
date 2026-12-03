@@ -225,6 +225,12 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	// registration resolved and the appointment pre-fill reads it later. The seam is
 	// unchanged in what it decides — no role, no identifier argument — and the address
 	// is the caller's self-description.
+	//
+	// The atomic admission (usecase.ClientPlaceRegistrar) is discovered by type
+	// assertion, so this assertion is where the composition states that the adapter in
+	// use really can write the client and its place as one unit. Without it a store that
+	// lacks the capability would silently fall back to two statements.
+	var _ usecase.ClientPlaceRegistrar = (*repository.ClientsRepo)(nil)
 	registerClientWithAddress, err := usecase.NewRegisterClientWithAddress(registerClient, clients)
 	if err != nil {
 		return app{}, err
