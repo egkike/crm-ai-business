@@ -185,3 +185,25 @@ excepciones en ambas direcciones. PRD 1.14.
   prueba que el cambio esté entero; se verifica con `git status --ignored` o `git add -n`.
   Evidencia de T4a: 8/8 paquetes con `-race`, `golangci-lint` 0 issues, `gofmt`/`vet`/`build`
   limpios; la fila T4 estrena SHAs cuando T4b toque este doc.
+
+- **L16** — T4b entregado (issue **#112**) en **tres slices** de commits, porque el unit completo
+  dio ~2.294 líneas: (1) `5fc84f4` atomicidad del cancel, (2) `ed7b616` `BookingDeps.Zone` como
+  `BusinessZone{Location, Configured}`, (3) `c07c087` los cuatro tools + wiring + composición.
+  Decisiones que quedan fijadas acá:
+  - **Horizonte de disponibilidad** (confirmado por el owner, 2026-12-03): default **7 días**
+    cuando el cliente no acota, tope duro **60 días** por request, y `to` +
+    `horizon_days` mutuamente excluyentes. RF10 no lo fijaba; ahora sí.
+  - `R3-cancel-readback-race` cerrado: el UPDATE guardado y su lectura son una sola sentencia
+    (`UPDATE … RETURNING`), y el fallback de lectura sólo corre en la rama donde **no** se
+    escribió nada — por eso no reabre la carrera.
+  - Un `*time.Location` pelado no distinguía "el negocio no configuró zona" de "el wiring se
+    olvidó de pasarla"; el par `BusinessZone{Location, Configured}` sí, y el constructor rechaza
+    combinaciones contradictorias. El RBAC se decide **antes** de la zona, así un caller no
+    autorizado no aprende nada de la configuración.
+  - Sin zona configurada el server arranca (contrato de T4a) y los cuatro tools rechazan con el
+    mismo `business_timezone_missing` nombrando `setup --timezone`, probado sobre el handler
+    compuesto, no sólo en el use case.
+  - Evidencia: 9/9 paquetes con `-race`, 1.107 entradas de test, 386 top-level PASS, 0 FAIL;
+    `golangci-lint` 0 issues, `gofmt`/`vet`/`build` limpios. RED observado en las cuatro piezas
+    (cancel con trigger, `BusinessZone` por build, transport por build, composición por
+    comportamiento).
