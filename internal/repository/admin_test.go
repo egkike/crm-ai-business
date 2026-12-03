@@ -106,6 +106,7 @@ func TestAreaUsageAndDelete(t *testing.T) {
 
 	ticketID := uuid(750)
 	if err := tickets.CreateTicket(ctx, dto.NewTicket{
+		At:         fixtureInstant,
 		ID:         ticketID,
 		TicketType: db.TicketTypeVentaName,
 		ClientID:   uuid(1),
@@ -256,6 +257,7 @@ func TestTicketCountsByState(t *testing.T) {
 
 	for index, state := range []string{"nuevo", "nuevo", "contactado"} {
 		if err := tickets.CreateTicket(ctx, dto.NewTicket{
+			At:         fixtureInstant,
 			ID:         uuid(760 + index),
 			TicketType: db.TicketTypeVentaName,
 			ClientID:   uuid(1),

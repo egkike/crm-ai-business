@@ -1128,3 +1128,86 @@ func TestTicketUseCasesWrapInternalFailures(t *testing.T) {
 	})
 	assertInternal(t, err, cause)
 }
+
+// TestTicketDeadlinesComeFromTheClockTheTestChose pins the determinism the clock port
+// buys (R3-tickets-rotation-renamed, review-3541f9c38c60e2af): the instant a deadline
+// is computed from is the fixture's, so the assertion is an EQUALITY instead of a
+// window around the wall clock — the same two halves the ±2 min window of
+// tickets_engine_test.go could only approximate.
+//
+// Both operations of the engine are pinned: the creation, whose deadline comes from
+// the initial state, and the transition, whose deadline comes from the state being
+// entered. Each one reads the clock exactly ONCE, because two reads of the same
+// request are two different instants.
+func TestTicketDeadlinesComeFromTheClockTheTestChose(t *testing.T) {
+	const (
+		instant        = "2026-03-01T10:00:00.000Z"
+		wantCreation   = "2026-03-02T10:00:00.000Z" // 'pedido' declara 24 horas
+		wantTransition = "2026-03-03T10:00:00.000Z" // 'en-proceso' declara 48 horas
+	)
+
+	t.Run("el alta calcula el deadline desde el reloj inyectado", func(t *testing.T) {
+		config := domain.WorkflowConfig{
+			TypeName:      "instalacion",
+			DefaultAreaID: ventasArea,
+			InitialState:  "pedido",
+			States: []domain.StateConfig{
+				{Name: "pedido", DeadlineHours: hours(24)},
+				{Name: "instalado"},
+			},
+			Transitions: []domain.TransitionConfig{
+				{From: "pedido", To: "instalado", MinRole: domain.TransitionRoleStaff},
+			},
+		}
+		store := engineStore(config)
+		clock := newFakeClock(t, instant)
+
+		uc, err := usecase.NewCreateTicket(store, newFakeClientDirectory(clientA), store.workflows, usecase.WithClock(clock))
+		if err != nil {
+			t.Fatalf("NewCreateTicket() error inesperado: %v", err)
+		}
+		result, err := uc.Execute(context.Background(), ticketCaller(clientA, auth.RoleClient), dto.CreateTicketCommand{
+			Motive:     "quiero instalar el equipo",
+			TicketType: "instalacion",
+		})
+		if err != nil {
+			t.Fatalf("Execute() error inesperado: %v", err)
+		}
+		if len(store.created) != 1 || store.created[0].DeadlineAt != wantCreation {
+			t.Fatalf("deadline escrito = %+v, se esperaba %s (el instante del reloj fijo + 24h)", store.created, wantCreation)
+		}
+		if result.Ticket.DeadlineAt != wantCreation {
+			t.Fatalf("deadline_at = %q, se esperaba %s", result.Ticket.DeadlineAt, wantCreation)
+		}
+		if clock.reads != 1 {
+			t.Fatalf("lecturas del reloj = %d, el alta debe leerlo una sola vez", clock.reads)
+		}
+	})
+
+	t.Run("la transición calcula el deadline desde el reloj inyectado", func(t *testing.T) {
+		store := engineStore(deadlineWorkflow())
+		store.seed(dto.TicketRecord{ID: "ticket-a", ClientID: clientA, TicketType: "soporte"})
+		clock := newFakeClock(t, instant)
+
+		uc, err := usecase.NewTransitionTicket(store, store.workflows, store.rotation, usecase.WithClock(clock))
+		if err != nil {
+			t.Fatalf("NewTransitionTicket() error inesperado: %v", err)
+		}
+		result, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), dto.TransitionCommand{
+			TicketID: "ticket-a",
+			State:    "en-proceso",
+		})
+		if err != nil {
+			t.Fatalf("Execute() error inesperado: %v", err)
+		}
+		if len(store.transitions) != 1 || store.transitions[0].DeadlineAt != wantTransition {
+			t.Fatalf("transiciones = %+v, se esperaba el deadline %s escrito (el instante del reloj fijo + 48h)", store.transitions, wantTransition)
+		}
+		if result.Ticket.DeadlineAt != wantTransition {
+			t.Fatalf("deadline_at = %q, se esperaba %s", result.Ticket.DeadlineAt, wantTransition)
+		}
+		if clock.reads != 1 {
+			t.Fatalf("lecturas del reloj = %d, la transición debe leerlo una sola vez", clock.reads)
+		}
+	})
+}

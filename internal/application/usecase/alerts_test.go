@@ -60,6 +60,13 @@ type fakeAlerts struct {
 	// sweeps ran.
 	sweepNow []string
 
+	// judgeDeadlines makes ListOverdueTickets answer what the SQL adapter answers:
+	// which candidates are already due AT THE INSTANT IT IS ASKED ABOUT. It is off
+	// by default because the dedupe and target tests only care about what the
+	// sweeper does with the candidates; switching it on is how a test pins that the
+	// due-ness of an alert follows the clock it was given.
+	judgeDeadlines bool
+
 	// overdueCreated is the answer InsertOverdueAlert gives: created=false is the
 	// dedupe ("the alert already exists").
 	overdueCreated bool
@@ -87,9 +94,21 @@ func (f *fakeAlerts) ListOverdueTickets(_ context.Context, now string) ([]domain
 		return nil, f.sweepErr
 	}
 	// The double remembers the instant it was asked about, so a test can pin that
-	// the sweeper compares against the wall clock in the ticket column's layout.
+	// the sweeper compares against the instant its clock answers.
 	f.sweepNow = append(f.sweepNow, now)
-	return append([]domain.OverdueTicket(nil), f.overdue...), nil
+	if !f.judgeDeadlines {
+		return append([]domain.OverdueTicket(nil), f.overdue...), nil
+	}
+	// The real statement compares the stored deadline with the instant it is given;
+	// both are written in the ticket column's layout, which is why the comparison is
+	// a plain string one here too (the layout is ISO-8601 UTC, so it sorts).
+	due := make([]domain.OverdueTicket, 0, len(f.overdue))
+	for _, ticket := range f.overdue {
+		if ticket.DeadlineAt < now {
+			due = append(due, ticket)
+		}
+	}
+	return due, nil
 }
 
 func (f *fakeAlerts) InsertOverdueAlert(_ context.Context, alert domain.Alert) (bool, error) {
@@ -343,6 +362,10 @@ func TestTransitionTicketEnqueuesTheStateAlerts(t *testing.T) {
 // the sweep enqueues one overdue alert per due open ticket, targets the area
 // first and the assigned account second, and skips a ticket nobody can be told
 // about.
+//
+// The instant it judges against is the CLOCK'S, not the wall clock's: the assertion
+// is an equality with the fixture's instant (R3-tickets-rotation-renamed,
+// review-3541f9c38c60e2af), and the sweep reads it exactly once per pass.
 func TestAlertSweepEnqueuesTheOverdueAlerts(t *testing.T) {
 	alerts := newFakeAlerts()
 	alerts.overdue = []domain.OverdueTicket{
@@ -350,13 +373,13 @@ func TestAlertSweepEnqueuesTheOverdueAlerts(t *testing.T) {
 		{TicketID: "ticket-b", AccountID: staffID, DeadlineAt: "2026-01-02T00:00:00.000Z"},
 		{TicketID: "ticket-c", DeadlineAt: "2026-01-03T00:00:00.000Z"},
 	}
+	clock := newFakeClock(t, "2026-03-01T10:00:00.000Z")
 
-	sweeper, err := usecase.NewAlertSweeper(alerts)
+	sweeper, err := usecase.NewAlertSweeper(alerts, usecase.WithClock(clock))
 	if err != nil {
 		t.Fatalf("NewAlertSweeper() error inesperado: %v", err)
 	}
 
-	before := time.Now().UTC()
 	created, err := sweeper.Sweep(context.Background())
 	if err != nil {
 		t.Fatalf("Sweep() error inesperado: %v", err)
@@ -382,17 +405,62 @@ func TestAlertSweepEnqueuesTheOverdueAlerts(t *testing.T) {
 		t.Fatalf("payload = %v, la clave de dedupe es (ticket, deadline)", payload)
 	}
 
-	// The instant the sweep compared against is the wall clock in the ticket
-	// column's own layout, so it sorts against the stored deadlines.
-	if len(alerts.sweepNow) != 1 {
-		t.Fatalf("barridos = %v, se esperaba uno", alerts.sweepNow)
+	// The instant the sweep compared against is the clock's, in the ticket column's
+	// own layout, so it sorts against the stored deadlines.
+	if len(alerts.sweepNow) != 1 || alerts.sweepNow[0] != "2026-03-01T10:00:00.000Z" {
+		t.Fatalf("barridos = %v, se esperaba el único instante del reloj inyectado", alerts.sweepNow)
 	}
-	now, err := time.Parse("2006-01-02T15:04:05.000Z", alerts.sweepNow[0])
+	if clock.reads != 1 {
+		t.Fatalf("lecturas del reloj = %d, el barrido debe leerlo una sola vez", clock.reads)
+	}
+}
+
+// TestAlertSweepJudgesDueAgainstItsClock pins the other half of the same rider: which
+// candidates are due is decided against the clock's instant, so advancing the fake
+// clock — with no sleep anywhere — turns a future deadline into a due one. The due-ness
+// itself is the store's statement (the use case hands it one instant); what the use
+// case owns is that the instant MOVES with its clock and that nothing is judged before
+// the deadline.
+func TestAlertSweepJudgesDueAgainstItsClock(t *testing.T) {
+	alerts := newFakeAlerts()
+	alerts.judgeDeadlines = true
+	alerts.overdue = []domain.OverdueTicket{
+		{TicketID: "ticket-a", AreaID: ventasArea, DeadlineAt: "2026-03-01T12:00:00.000Z"},
+	}
+	clock := newFakeClock(t, "2026-03-01T11:00:00.000Z")
+
+	sweeper, err := usecase.NewAlertSweeper(alerts, usecase.WithClock(clock))
 	if err != nil {
-		t.Fatalf("el instante del barrido %q no es ISO-8601 UTC con milisegundos: %v", alerts.sweepNow[0], err)
+		t.Fatalf("NewAlertSweeper() error inesperado: %v", err)
 	}
-	if now.Before(before.Add(-time.Minute)) || now.After(time.Now().UTC().Add(time.Minute)) {
-		t.Fatalf("el instante del barrido %s está fuera de la ventana del test", now)
+
+	// 11:00 is before the 12:00 deadline: nothing is due, and nothing is enqueued.
+	created, err := sweeper.Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep() error inesperado: %v", err)
+	}
+	if created != 0 || len(alerts.inserted) != 0 {
+		t.Fatalf("creadas = %d (%+v), una alerta antes de su deadline no está vencida", created, alerts.inserted)
+	}
+
+	// Advance the clock past the deadline — no sleeping, no wall clock. The scan is
+	// STRICT (`deadline_at < ahora`, selectOverdueTickets), so landing exactly on the
+	// deadline is still not due and the advance crosses it by a millisecond: the
+	// boundary is pinned, not worked around.
+	clock.Advance(time.Hour + time.Millisecond)
+	created, err = sweeper.Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep() error inesperado: %v", err)
+	}
+	if created != 1 || len(alerts.inserted) != 1 || alerts.inserted[0].Kind != domain.AlertKindOverdue {
+		t.Fatalf("creadas = %d (%+v), con el reloj avanzado la alerta está vencida", created, alerts.inserted)
+	}
+	if want := []string{"2026-03-01T11:00:00.000Z", "2026-03-01T12:00:00.001Z"}; len(alerts.sweepNow) != 2 ||
+		alerts.sweepNow[0] != want[0] || alerts.sweepNow[1] != want[1] {
+		t.Fatalf("barridos = %v, se esperaban %v (cada pasada con su instante)", alerts.sweepNow, want)
+	}
+	if clock.reads != 2 {
+		t.Fatalf("lecturas del reloj = %d, se esperaba una por barrido", clock.reads)
 	}
 }
 

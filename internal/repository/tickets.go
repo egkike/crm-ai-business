@@ -25,8 +25,8 @@ const (
 	// nothing, which the adapter reports instead of writing a ticket whose type
 	// does not exist.
 	insertTicket = `
-INSERT INTO tickets (id, ticket_type_id, client_id, state, area_id, deadline_at)
-SELECT ?, tt.id, ?, ?, ?, ? FROM ticket_types tt WHERE tt.name = ?`
+INSERT INTO tickets (id, ticket_type_id, client_id, state, area_id, deadline_at, created_at, updated_at)
+SELECT ?, tt.id, ?, ?, ?, ?, ?, ? FROM ticket_types tt WHERE tt.name = ?`
 
 	// ticketColumns is the projection every ticket read shares, so the carrier is
 	// filled by one scan helper and cannot drift between queries. It joins the
@@ -122,9 +122,9 @@ GROUP BY t.state`
 UPDATE tickets
 SET state = ?,
     deadline_at = ?,
-    closed_at = CASE WHEN ? = 1 THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE closed_at END,
+    closed_at = CASE WHEN ? = 1 THEN ? ELSE closed_at END,
     assigned_to = CASE WHEN ? = '' THEN assigned_to ELSE ? END,
-    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    updated_at = ?
 WHERE id = ? AND state = ?`
 
 	// touchTicket records activity on the ticket. It does not change the state:
@@ -189,6 +189,9 @@ func NewTicketsRepo(handle *sql.DB) (*TicketsRepo, error) {
 // creation event would be a history hole, and an event without its ticket could
 // not be stored at all (the FK forbids it).
 func (r *TicketsRepo) CreateTicket(ctx context.Context, ticket dto.NewTicket) error {
+	if ticket.At == "" {
+		return errors.New("repositorio de tickets: el alta requiere el instante de la operación")
+	}
 	if err := validateNewTicket(ticket); err != nil {
 		return err
 	}
@@ -212,6 +215,8 @@ func (r *TicketsRepo) CreateTicket(ctx context.Context, ticket dto.NewTicket) er
 		string(ticket.State),
 		nullText(ticket.AreaID),
 		nullText(ticket.DeadlineAt),
+		ticket.At,
+		ticket.At,
 		ticket.TicketType,
 	)
 	if err != nil {
@@ -356,6 +361,9 @@ func (r *TicketsRepo) queryTickets(ctx context.Context, query dto.TicketQuery) (
 // state change and no event — instead of recording a from-state that was not the
 // real one.
 func (r *TicketsRepo) TransitionTicket(ctx context.Context, transition dto.TicketTransition) (bool, error) {
+	if transition.At == "" {
+		return false, errors.New("repositorio de tickets: la transición requiere el instante de la operación")
+	}
 	if err := validateTransition(transition); err != nil {
 		return false, err
 	}
@@ -374,8 +382,10 @@ func (r *TicketsRepo) TransitionTicket(ctx context.Context, transition dto.Ticke
 		string(transition.To),
 		nullText(transition.DeadlineAt),
 		boolFlag(transition.Closes),
+		transition.At,
 		transition.AssignTo,
 		transition.AssignTo,
+		transition.At,
 		transition.TicketID,
 		string(transition.From),
 	)

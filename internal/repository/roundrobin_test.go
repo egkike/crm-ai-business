@@ -51,6 +51,7 @@ func assignTicketToArea(t *testing.T, fixture *ticketFixture, id, accountID, act
 	t.Helper()
 
 	if err := fixture.repo.CreateTicket(context.Background(), dto.NewTicket{
+		At:         fixtureInstant,
 		ID:         id,
 		TicketType: db.TicketTypeVentaName,
 		ClientID:   fixture.client,

@@ -142,6 +142,10 @@ func TestScaleCeiling(t *testing.T) {
 				TicketID: id,
 				From:     from,
 				To:       to,
+				// The probe carries the instant like every other caller: since the clock
+				// port, the adapter refuses a command without one instead of letting SQL
+				// stamp the row from a second read (row R3-tickets-rotation-renamed).
+				At: "2026-03-02T10:00:00.000Z",
 				Event: dto.NewTicketEvent{
 					TicketID: id,
 					Actor:    actorSystem,
