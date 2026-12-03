@@ -15,8 +15,16 @@ import (
 	"github.com/egkike/crm-ai-business/internal/domain"
 )
 
-// This file declares the five RF10 tools of the appointment surface: `get_availability`,
-// `create_booking`, `cancel_booking`, `reschedule_booking` (T4b) and `list_agenda` (T4c).
+// This file declares the RF10 appointment surface. Two families live here:
+//
+//   - the five tools of the BOOKING surface: `get_availability`, `create_booking`,
+//     `cancel_booking`, `reschedule_booking` (T4b) and `list_agenda` (T4c);
+//   - the four tools of the SCHEDULE ADMINISTRATION (T5): `set_staff_schedule`,
+//     `add_hours_exception`, `remove_hours_exception` and `list_staff_schedule`.
+//
+// They are one file and one feature (RF10) but TWO access declarations, and that is the
+// point: a booking is a conversation (every resolved role books or reads its own
+// agenda), while the hours themselves are configuration (owner and admin only).
 //
 // # Who may call what
 //
@@ -1126,5 +1134,720 @@ func newBookingTools(deps *BookingDependencies) ([]Tool, error) {
 		bookingCancelTool(deps.Cancel),
 		bookingRescheduleTool(deps.Reschedule),
 		bookingAgendaTool(deps.Agenda),
+	}, nil
+}
+
+// --- T5: the schedule administration surface -------------------------------
+
+// This half of the file declares the four tools the business's team uses to configure the
+// hours an appointment can be booked into (RF10: "staff con is_bookable tiene horarios
+// semanales, excepciones y buffer_min opcional").
+//
+// # Who may call what
+//
+// Owner and admin, and nobody else — the FIRST barrier of the double RBAC (the use case
+// re-asserts it). A staff member reading its own agenda is RF10's rule; a staff member
+// EDITING its own hours is the explicit non-goal of this slice, so the tool is not
+// announced to it and a call is refused before any handler runs.
+//
+// # The whole payload on the wire
+//
+// `set_staff_schedule` takes the WHOLE week, the way `save_workflow_config` takes the whole
+// config: a partial save would be availability the business never declared. The schema
+// declares the bounds (weekday 0..6, minutes 0..1440, at most 50 windows) and the use case
+// decides meaning — a window inside its day, no two windows of one weekday overlapping or
+// touching, and a buffer that still leaves room for a slot.
+
+const (
+	// setStaffScheduleToolName is the weekly-hours write ("horarios semanales").
+	setStaffScheduleToolName = "set_staff_schedule"
+
+	// addHoursExceptionToolName is the exception write, in both directions ("bloqueos" and
+	// "ventanas extra").
+	addHoursExceptionToolName = "add_hours_exception"
+
+	// removeHoursExceptionToolName is the exception removal ("sacá el bloqueo del 25").
+	removeHoursExceptionToolName = "remove_hours_exception"
+
+	// listStaffScheduleToolName is the calendar read: the week, the exceptions and the
+	// buffer of one staff member.
+	listStaffScheduleToolName = "list_staff_schedule"
+)
+
+// The argument names of the four administration tools, shared by the schemas and the
+// decoders so a rename cannot desynchronize them.
+const (
+	argWindows     = "windows"
+	argWeekday     = "weekday"
+	argStartMin    = "start_min"
+	argEndMin      = "end_min"
+	argBufferMin   = "buffer_min"
+	argStartDate   = "start_date"
+	argEndDate     = "end_date"
+	argExceptionID = "exception_id"
+)
+
+// maxScheduleWindows bounds one weekly save. A week has seven days and a business that
+// declares more than 50 windows in it is describing something other than a weekly schedule
+// (shifts, one per hour), which the tool does not model.
+const maxScheduleWindows = 50
+
+// The administration wire schemas.
+//
+// additionalProperties is false everywhere, for the same reason as in every other tool: an
+// unknown key is a second contract smuggled into the call (a "role", an "is_bookable") and
+// is refused, never ignored. The minute bounds mirror the domain's 0..1440
+// (domain.MinutesPerDay) and the weekday bound mirrors 0 = domingo … 6 = sábado.
+var (
+	setStaffScheduleInputSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "staff_id": {
+      "type": "string",
+      "description": "Cuenta del staff agendable cuyos horarios se reemplazan, tal como la devuelve el directorio."
+    },
+    "windows": {
+      "type": "array",
+      "maxItems": 50,
+      "description": "El horario semanal COMPLETO: lo que no esté en esta lista se borra. Una ventana es un rango continuo dentro de un día; días distintos son ventanas distintas.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "weekday": {"type": "integer", "minimum": 0, "maximum": 6, "description": "Día de la semana: 0 = domingo, 1 = lunes, … 6 = sábado."},
+          "start_min": {"type": "integer", "minimum": 0, "maximum": 1439, "description": "Inicio en minutos desde la medianoche (9:00 = 540)."},
+          "end_min": {"type": "integer", "minimum": 1, "maximum": 1440, "description": "Fin exclusivo en minutos desde la medianoche (13:00 = 780; 24:00 = 1440)."}
+        },
+        "required": ["weekday", "start_min", "end_min"],
+        "additionalProperties": false
+      }
+    },
+    "buffer_min": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 1440,
+      "description": "Buffer entre turnos, en minutos (traslado o preparación). Omitilo para no cambiarlo. Debe dejar lugar a por lo menos un turno de la clase más corta configurada."
+    }
+  },
+  "required": ["staff_id", "windows"],
+  "additionalProperties": false
+}`)
+
+	addHoursExceptionInputSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "staff_id": {
+      "type": "string",
+      "description": "Cuenta del staff agendable a la que pertenece la excepción."
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["bloqueo", "extra"],
+      "description": "Dirección de la excepción, SIEMPRE explícita: bloqueo cierra un rango que el horario semanal abría (vacaciones, feriado) y extra abre un rango que el semanal no cubría (un sábado especial). Ante solapamiento gana el bloqueo."
+    },
+    "start_date": {
+      "type": "string",
+      "description": "Primer día de la excepción, en formato YYYY-MM-DD."
+    },
+    "end_date": {
+      "type": "string",
+      "description": "Último día de la excepción, inclusive, en formato YYYY-MM-DD. Para un solo día, repetí la fecha."
+    },
+    "start_min": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 1439,
+      "description": "Inicio de la ventana, en minutos desde la medianoche. Omitelo junto con end_min solo si la excepción es un bloqueo de día completo."
+    },
+    "end_min": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "maximum": 1440,
+      "description": "Fin exclusivo de la ventana, en minutos desde la medianoche."
+    }
+  },
+  "required": ["staff_id", "kind", "start_date", "end_date"],
+  "additionalProperties": false
+}`)
+
+	removeHoursExceptionInputSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "staff_id": {
+      "type": "string",
+      "description": "Cuenta del staff agendable dueña de la excepción."
+    },
+    "exception_id": {
+      "type": "string",
+      "description": "Identificador de la excepción a eliminar, tal como lo devolvió add_hours_exception o list_staff_schedule."
+    }
+  },
+  "required": ["staff_id", "exception_id"],
+  "additionalProperties": false
+}`)
+
+	listStaffScheduleInputSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "staff_id": {
+      "type": "string",
+      "description": "Cuenta del staff agendable cuyo calendario se quiere leer."
+    }
+  },
+  "required": ["staff_id"],
+  "additionalProperties": false
+}`)
+
+	// scheduleWindowProperties is the property block of ONE weekly window on the wire,
+	// shared by the calendar read and the calendar write answer, so the two shapes cannot
+	// drift into two vocabularies for the same window.
+	scheduleWindowProperties = `    "weekday": {"type": "integer", "description": "Día de la semana: 0 = domingo … 6 = sábado."},
+    "start_min": {"type": "integer", "description": "Inicio en minutos desde la medianoche (9:00 = 540)."},
+    "end_min": {"type": "integer", "description": "Fin exclusivo en minutos desde la medianoche (13:00 = 780; 24:00 = 1440)."}`
+
+	// hoursExceptionProperties is the property block of ONE exception on the wire.
+	hoursExceptionProperties = `    "id": {"type": "string", "description": "Identificador de la excepción."},
+    "kind": {"type": "string", "enum": ["bloqueo", "extra"], "description": "bloqueo cierra un rango; extra lo abre."},
+    "start_date": {"type": "string", "description": "Primer día de la excepción (YYYY-MM-DD)."},
+    "end_date": {"type": "string", "description": "Último día, inclusive (YYYY-MM-DD)."},
+    "start_min": {"type": ["integer", "null"], "description": "Inicio de la ventana en minutos desde la medianoche, o null si el bloqueo cubre el día completo."},
+    "end_min": {"type": ["integer", "null"], "description": "Fin exclusivo de la ventana en minutos desde la medianoche, o null si el bloqueo cubre el día completo."}`
+
+	staffScheduleOutputSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "staff_id": {"type": "string", "description": "Cuenta del staff agendable."},
+    "buffer_min": {"type": "integer", "description": "Buffer entre turnos en minutos (0 si no hay ninguno configurado)."},
+    "windows": {
+      "type": "array",
+      "description": "Horario semanal, ordenado por día y hora de inicio.",
+      "items": {
+        "type": "object",
+        "properties": {
+` + scheduleWindowProperties + `
+        },
+        "required": ["weekday", "start_min", "end_min"]
+      }
+    },
+    "exceptions": {
+      "type": "array",
+      "description": "Excepciones en ambas direcciones, ordenadas por fecha de inicio.",
+      "items": {
+        "type": "object",
+        "properties": {
+` + hoursExceptionProperties + `
+        },
+        "required": ["id", "kind", "start_date", "end_date", "start_min", "end_min"]
+      }
+    }
+  },
+  "required": ["staff_id", "buffer_min", "windows", "exceptions"]
+}`)
+
+	hoursExceptionOutputSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+` + hoursExceptionProperties + `
+  },
+  "required": ["id", "kind", "start_date", "end_date", "start_min", "end_min"]
+}`)
+
+	removedHoursExceptionOutputSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "exception_id": {"type": "string", "description": "Identificador de la excepción eliminada."}
+  },
+  "required": ["exception_id"]
+}`)
+)
+
+// scheduleWindowOutput is the wire carrier of one weekly window.
+type scheduleWindowOutput struct {
+	Weekday  int `json:"weekday"`
+	StartMin int `json:"start_min"`
+	EndMin   int `json:"end_min"`
+}
+
+// hoursExceptionOutput is the wire carrier of one availability exception. The minute pair
+// travels as a nullable pair on purpose: both null means the whole day, and turning that
+// into 0..1440 would say the same thing in a shape the caller has to guess.
+type hoursExceptionOutput struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	StartDate string `json:"start_date"`
+	EndDate   string `json:"end_date"`
+	StartMin  *int   `json:"start_min"`
+	EndMin    *int   `json:"end_min"`
+}
+
+// staffScheduleOutput is the wire carrier of a staff member's whole calendar.
+type staffScheduleOutput struct {
+	StaffID    string                 `json:"staff_id"`
+	BufferMin  int                    `json:"buffer_min"`
+	Windows    []scheduleWindowOutput `json:"windows"`
+	Exceptions []hoursExceptionOutput `json:"exceptions"`
+}
+
+// removedHoursExceptionOutput is the wire carrier of the removal.
+type removedHoursExceptionOutput struct {
+	ExceptionID string `json:"exception_id"`
+}
+
+// newStaffScheduleOutput carries the calendar to the wire. Both collections are emitted as
+// empty arrays instead of null: an empty week is the honest answer, and one shape of
+// "nothing" is what the agent can handle.
+func newStaffScheduleOutput(schedule usecase.StaffSchedule) staffScheduleOutput {
+	output := staffScheduleOutput{
+		StaffID:    schedule.StaffID,
+		BufferMin:  schedule.BufferMin,
+		Windows:    make([]scheduleWindowOutput, 0, len(schedule.Entries)),
+		Exceptions: make([]hoursExceptionOutput, 0, len(schedule.Exceptions)),
+	}
+	for _, entry := range schedule.Entries {
+		output.Windows = append(output.Windows, scheduleWindowOutput{
+			Weekday: entry.Weekday, StartMin: entry.StartMin, EndMin: entry.EndMin,
+		})
+	}
+	for _, exception := range schedule.Exceptions {
+		output.Exceptions = append(output.Exceptions, newHoursExceptionOutput(exception))
+	}
+	return output
+}
+
+// newHoursExceptionOutput carries one exception to the wire.
+func newHoursExceptionOutput(exception domain.HoursException) hoursExceptionOutput {
+	return hoursExceptionOutput{
+		ID:        exception.ID,
+		Kind:      string(exception.Kind),
+		StartDate: exception.StartDate,
+		EndDate:   exception.EndDate,
+		StartMin:  exception.StartMin,
+		EndMin:    exception.EndMin,
+	}
+}
+
+// scheduleAdminAccess is the access declaration of the four administration tools: the two
+// roles that manage the business's configuration, and nobody else. The staff member that
+// works the agenda is deliberately absent — see the section comment.
+func scheduleAdminAccess() Access {
+	return Access{Roles: []auth.Role{auth.RoleOwner, auth.RoleAdmin}}
+}
+
+// scheduleSetTool declares the weekly-hours write.
+func scheduleSetTool(set ScheduleSet) Tool {
+	return Tool{
+		Definition: &gomcp.Tool{
+			Name: setStaffScheduleToolName,
+			Description: "Reemplaza el horario semanal completo de un staff agendable y, si se envía, su buffer entre turnos. " +
+				"Lo que no esté en la lista de ventanas se borra: mandá la semana entera. " +
+				"Se valida el payload completo antes de escribir, así que un horario inválido no cambia nada.",
+			InputSchema:  setStaffScheduleInputSchema,
+			OutputSchema: staffScheduleOutputSchema,
+		},
+		Access: scheduleAdminAccess(),
+		Handler: func(ctx context.Context, req *gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
+			caller, err := resolvedCaller(ctx, setStaffScheduleToolName)
+			if err != nil {
+				return nil, err
+			}
+			request, err := decodeSetScheduleArgs(rawArguments(req))
+			if err != nil {
+				return nil, err
+			}
+			schedule, err := set.SetSchedule(ctx, caller, request)
+			if err != nil {
+				return nil, err
+			}
+			return encodedResult(newStaffScheduleOutput(schedule))
+		},
+	}
+}
+
+// scheduleExceptionAddTool declares the exception write.
+func scheduleExceptionAddTool(add ScheduleExceptionAdd) Tool {
+	return Tool{
+		Definition: &gomcp.Tool{
+			Name: addHoursExceptionToolName,
+			Description: "Agrega una excepción de horario a un staff agendable, con su dirección explícita: " +
+				"bloqueo cierra un rango que el horario semanal abría (vacaciones, feriado) y extra abre un rango que no cubría (un sábado especial). " +
+				"Ante solapamiento, el bloqueo gana.",
+			InputSchema:  addHoursExceptionInputSchema,
+			OutputSchema: hoursExceptionOutputSchema,
+		},
+		Access: scheduleAdminAccess(),
+		Handler: func(ctx context.Context, req *gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
+			caller, err := resolvedCaller(ctx, addHoursExceptionToolName)
+			if err != nil {
+				return nil, err
+			}
+			request, err := decodeAddExceptionArgs(rawArguments(req))
+			if err != nil {
+				return nil, err
+			}
+			stored, err := add.AddException(ctx, caller, request)
+			if err != nil {
+				return nil, err
+			}
+			return encodedResult(newHoursExceptionOutput(stored))
+		},
+	}
+}
+
+// scheduleExceptionRemoveTool declares the exception removal.
+func scheduleExceptionRemoveTool(remove ScheduleExceptionRemove) Tool {
+	return Tool{
+		Definition: &gomcp.Tool{
+			Name: removeHoursExceptionToolName,
+			Description: "Elimina una excepción de horario de un staff agendable. " +
+				"El staff y la excepción viajan juntos: un identificador de otro staff no se puede borrar nombrándolo.",
+			InputSchema:  removeHoursExceptionInputSchema,
+			OutputSchema: removedHoursExceptionOutputSchema,
+		},
+		Access: scheduleAdminAccess(),
+		Handler: func(ctx context.Context, req *gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
+			caller, err := resolvedCaller(ctx, removeHoursExceptionToolName)
+			if err != nil {
+				return nil, err
+			}
+			request, err := decodeRemoveExceptionArgs(rawArguments(req))
+			if err != nil {
+				return nil, err
+			}
+			if err := remove.RemoveException(ctx, caller, request.StaffID, request.ExceptionID); err != nil {
+				return nil, err
+			}
+			return encodedResult(removedHoursExceptionOutput{ExceptionID: request.ExceptionID})
+		},
+	}
+}
+
+// scheduleListTool declares the calendar read.
+func scheduleListTool(list ScheduleView) Tool {
+	return Tool{
+		Definition: &gomcp.Tool{
+			Name: listStaffScheduleToolName,
+			Description: "Devuelve el calendario de un staff agendable: sus ventanas semanales, sus excepciones en ambas direcciones y su buffer entre turnos. " +
+				"Las ventanas viajan como día de la semana (0 = domingo) y minutos desde la medianoche; las excepciones, con sus fechas y su dirección.",
+			InputSchema:  listStaffScheduleInputSchema,
+			OutputSchema: staffScheduleOutputSchema,
+		},
+		Access: scheduleAdminAccess(),
+		Handler: func(ctx context.Context, req *gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
+			caller, err := resolvedCaller(ctx, listStaffScheduleToolName)
+			if err != nil {
+				return nil, err
+			}
+			staffID, err := decodeStaffScheduleArgs(rawArguments(req))
+			if err != nil {
+				return nil, err
+			}
+			schedule, err := list.ListSchedule(ctx, caller, staffID)
+			if err != nil {
+				return nil, err
+			}
+			return encodedResult(newStaffScheduleOutput(schedule))
+		},
+	}
+}
+
+// decodeSetScheduleArgs validates the weekly write payload: the staff, the whole week and
+// the optional buffer.
+//
+// The MINUTE, WEEKDAY and buffer bounds are the schema's promise and are re-enforced here —
+// a bounded contract the boundary does not check is a contract the caller cannot trust
+// (review R3-schema-decoder-bounds). Everything else — a window inside its day, the week's
+// overlaps and the buffer's room for a slot — is the use case's and the domain's, and their
+// Spanish rejections travel unchanged. Note the two buffer bounds are different rules: 1440
+// passes this one (the column's own range) and is then refused by domain.ValidateBufferMin,
+// which is the one that knows the configured class durations.
+func decodeSetScheduleArgs(raw json.RawMessage) (usecase.SetScheduleRequest, error) {
+	arguments, err := argumentObject(raw, setStaffScheduleToolName)
+	if err != nil {
+		return usecase.SetScheduleRequest{}, err
+	}
+
+	var request usecase.SetScheduleRequest
+	for key, value := range arguments {
+		switch key {
+		case argStaffID:
+			if request.StaffID, err = decodeText(value, argStaffID); err != nil {
+				return usecase.SetScheduleRequest{}, err
+			}
+		case argWindows:
+			if request.Entries, err = decodeScheduleWindows(value); err != nil {
+				return usecase.SetScheduleRequest{}, err
+			}
+		case argBufferMin:
+			if request.BufferMin, err = decodeOptionalBoundedInt(value, argBufferMin, 0, domain.MinutesPerDay); err != nil {
+				return usecase.SetScheduleRequest{}, err
+			}
+		default:
+			return usecase.SetScheduleRequest{}, invalidArguments(setStaffScheduleToolName + " no acepta parámetros adicionales.")
+		}
+	}
+
+	if _, present := arguments[argStaffID]; !present {
+		return usecase.SetScheduleRequest{}, invalidArguments("set_staff_schedule requiere el staff (staff_id).")
+	}
+	if _, present := arguments[argWindows]; !present {
+		return usecase.SetScheduleRequest{}, invalidArguments(
+			"set_staff_schedule requiere la semana completa (windows); una lista vacía borra el horario del staff.")
+	}
+	return request, nil
+}
+
+// decodeScheduleWindows decodes the weekly array and enforces the bounds the schema
+// declares: weekday 0..6, start 0..1439 and end 1..1440, three required fields and no
+// undeclared one.
+func decodeScheduleWindows(raw json.RawMessage) ([]domain.ScheduleEntry, error) {
+	items, err := decodeArgumentArray(raw, argWindows, maxScheduleWindows)
+	if err != nil {
+		return nil, err
+	}
+
+	entries := make([]domain.ScheduleEntry, 0, len(items))
+	for _, item := range items {
+		var entry domain.ScheduleEntry
+		var hasStart, hasEnd bool
+		for key, value := range item {
+			switch key {
+			case argWeekday:
+				weekday, err := decodeBoundedInt(value, argWeekday, domain.WeekdaySunday, domain.WeekdaySaturday)
+				if err != nil {
+					return nil, err
+				}
+				entry.Weekday = weekday
+			case argStartMin:
+				startMin, err := decodeBoundedInt(value, argStartMin, 0, domain.MinutesPerDay-1)
+				if err != nil {
+					return nil, err
+				}
+				entry.StartMin = startMin
+				hasStart = true
+			case argEndMin:
+				endMin, err := decodeBoundedInt(value, argEndMin, 1, domain.MinutesPerDay)
+				if err != nil {
+					return nil, err
+				}
+				entry.EndMin = endMin
+				hasEnd = true
+			default:
+				return nil, invalidArguments("cada ventana de " + argWindows + " admite weekday, start_min y end_min.")
+			}
+		}
+		if _, present := item[argWeekday]; !present {
+			return nil, invalidArguments("cada ventana de " + argWindows + " requiere weekday.")
+		}
+		if !hasStart || !hasEnd {
+			return nil, invalidArguments("cada ventana de " + argWindows + " requiere start_min y end_min.")
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+// decodeAddExceptionArgs validates the exception payload. The KIND is decoded as text and
+// validated by the domain, which owns the vocabulary and phrases its rejection — the same
+// shape decodeKind follows for the appointment class.
+func decodeAddExceptionArgs(raw json.RawMessage) (usecase.AddExceptionRequest, error) {
+	arguments, err := argumentObject(raw, addHoursExceptionToolName)
+	if err != nil {
+		return usecase.AddExceptionRequest{}, err
+	}
+
+	var request usecase.AddExceptionRequest
+	for key, value := range arguments {
+		switch key {
+		case argStaffID:
+			if request.StaffID, err = decodeText(value, argStaffID); err != nil {
+				return usecase.AddExceptionRequest{}, err
+			}
+		case argKind:
+			kind, err := decodeText(value, argKind)
+			if err != nil {
+				return usecase.AddExceptionRequest{}, err
+			}
+			request.Kind = domain.ExceptionKind(kind)
+		case argStartDate:
+			if request.StartDate, err = decodeText(value, argStartDate); err != nil {
+				return usecase.AddExceptionRequest{}, err
+			}
+		case argEndDate:
+			if request.EndDate, err = decodeText(value, argEndDate); err != nil {
+				return usecase.AddExceptionRequest{}, err
+			}
+		case argStartMin:
+			if request.StartMin, err = decodeOptionalBoundedInt(value, argStartMin, 0, domain.MinutesPerDay-1); err != nil {
+				return usecase.AddExceptionRequest{}, err
+			}
+		case argEndMin:
+			if request.EndMin, err = decodeOptionalBoundedInt(value, argEndMin, 1, domain.MinutesPerDay); err != nil {
+				return usecase.AddExceptionRequest{}, err
+			}
+		default:
+			return usecase.AddExceptionRequest{}, invalidArguments(addHoursExceptionToolName + " no acepta parámetros adicionales.")
+		}
+	}
+
+	for _, required := range []string{argStaffID, argKind, argStartDate, argEndDate} {
+		if _, present := arguments[required]; !present {
+			return usecase.AddExceptionRequest{}, invalidArguments(
+				addHoursExceptionToolName + " requiere staff_id, kind, start_date y end_date.")
+		}
+	}
+	return request, nil
+}
+
+// removeExceptionRequest is the decoded removal payload: both halves travel, because the
+// account is part of the delete's guard.
+type removeExceptionRequest struct {
+	StaffID     string
+	ExceptionID string
+}
+
+// decodeRemoveExceptionArgs validates the removal payload.
+func decodeRemoveExceptionArgs(raw json.RawMessage) (removeExceptionRequest, error) {
+	arguments, err := argumentObject(raw, removeHoursExceptionToolName)
+	if err != nil {
+		return removeExceptionRequest{}, err
+	}
+
+	var request removeExceptionRequest
+	for key, value := range arguments {
+		switch key {
+		case argStaffID:
+			if request.StaffID, err = decodeText(value, argStaffID); err != nil {
+				return removeExceptionRequest{}, err
+			}
+		case argExceptionID:
+			if request.ExceptionID, err = decodeText(value, argExceptionID); err != nil {
+				return removeExceptionRequest{}, err
+			}
+		default:
+			return removeExceptionRequest{}, invalidArguments(removeHoursExceptionToolName + " no acepta parámetros adicionales.")
+		}
+	}
+	if _, present := arguments[argStaffID]; !present {
+		return removeExceptionRequest{}, invalidArguments("remove_hours_exception requiere el staff (staff_id).")
+	}
+	if _, present := arguments[argExceptionID]; !present {
+		return removeExceptionRequest{}, invalidArguments("remove_hours_exception requiere la excepción (exception_id).")
+	}
+	return request, nil
+}
+
+// decodeStaffScheduleArgs validates the single staff argument of the calendar read.
+func decodeStaffScheduleArgs(raw json.RawMessage) (string, error) {
+	arguments, err := argumentObject(raw, listStaffScheduleToolName)
+	if err != nil {
+		return "", err
+	}
+
+	var staffID string
+	for key, value := range arguments {
+		if key != argStaffID {
+			return "", invalidArguments(listStaffScheduleToolName + " no acepta parámetros adicionales.")
+		}
+		if staffID, err = decodeText(value, argStaffID); err != nil {
+			return "", err
+		}
+	}
+	if _, present := arguments[argStaffID]; !present {
+		return "", invalidArguments("list_staff_schedule requiere el staff (staff_id).")
+	}
+	return staffID, nil
+}
+
+// decodeBoundedInt reads one integer argument and enforces its declared window. It decodes
+// into a Go integer instead of json.Number, so a quoted "540" is refused instead of silently
+// parsed.
+func decodeBoundedInt(raw json.RawMessage, label string, min, max int) (int, error) {
+	if isNull(raw) {
+		return 0, invalidArguments(label + " debe ser un número entero.")
+	}
+	var value int
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return 0, invalidArguments(label + " debe ser un número entero.")
+	}
+	if value < min || value > max {
+		return 0, invalidArguments(fmt.Sprintf("%s debe estar entre %d y %d.", label, min, max))
+	}
+	return value, nil
+}
+
+// decodeOptionalBoundedInt reads an optional integer argument (null and absent are the same
+// state for the exception window) and enforces its declared window.
+func decodeOptionalBoundedInt(raw json.RawMessage, label string, min, max int) (*int, error) {
+	if isNull(raw) {
+		return nil, nil
+	}
+	value, err := decodeBoundedInt(raw, label, min, max)
+	if err != nil {
+		return nil, err
+	}
+	return &value, nil
+}
+
+// The schedule administration use case ports (satisfied by *usecase.ScheduleAdmin).
+type (
+	// ScheduleSet is the weekly write (set_staff_schedule).
+	ScheduleSet interface {
+		SetSchedule(ctx context.Context, caller auth.Caller, request usecase.SetScheduleRequest) (usecase.StaffSchedule, error)
+	}
+
+	// ScheduleExceptionAdd is the exception write (add_hours_exception).
+	ScheduleExceptionAdd interface {
+		AddException(ctx context.Context, caller auth.Caller, request usecase.AddExceptionRequest) (domain.HoursException, error)
+	}
+
+	// ScheduleExceptionRemove is the exception removal (remove_hours_exception).
+	ScheduleExceptionRemove interface {
+		RemoveException(ctx context.Context, caller auth.Caller, staffID, exceptionID string) error
+	}
+
+	// ScheduleView is the calendar read (list_staff_schedule).
+	ScheduleView interface {
+		ListSchedule(ctx context.Context, caller auth.Caller, staffID string) (usecase.StaffSchedule, error)
+	}
+)
+
+// ScheduleAdminDependencies are the four schedule administration ports, wired as a whole.
+//
+// It is a SET and not four independent tools for the reason the booking dependencies are one:
+// a surface that could replace a week but never read it back, or add an exception it can
+// never remove, would announce a tool set the composition root never intended.
+type ScheduleAdminDependencies struct {
+	// Set backs set_staff_schedule.
+	Set ScheduleSet
+
+	// AddException backs add_hours_exception.
+	AddException ScheduleExceptionAdd
+
+	// RemoveException backs remove_hours_exception.
+	RemoveException ScheduleExceptionRemove
+
+	// List backs list_staff_schedule.
+	List ScheduleView
+}
+
+// errScheduleAdminPartiallyWired is the construction refusal of a partial administration
+// surface.
+var errScheduleAdminPartiallyWired = errors.New(
+	"transporte MCP: la administración de horarios se declara completa: se requieren el horario semanal, las excepciones en ambos sentidos y la lectura del calendario")
+
+// newScheduleAdminTools builds the four administration tools from their ports. A nil
+// ScheduleAdminDependencies means the composition root did not wire this surface, which is a
+// construction fact (no tools) and not an authorization rule.
+func newScheduleAdminTools(deps *ScheduleAdminDependencies) ([]Tool, error) {
+	if deps == nil {
+		return nil, nil
+	}
+	if deps.Set == nil || deps.AddException == nil || deps.RemoveException == nil || deps.List == nil {
+		return nil, errScheduleAdminPartiallyWired
+	}
+	return []Tool{
+		scheduleSetTool(deps.Set),
+		scheduleExceptionAddTool(deps.AddException),
+		scheduleExceptionRemoveTool(deps.RemoveException),
+		scheduleListTool(deps.List),
 	}, nil
 }

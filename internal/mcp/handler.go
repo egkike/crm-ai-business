@@ -87,6 +87,16 @@ type Dependencies struct {
 	// could book but never cancel — or never show the agenda it booked into — would be a
 	// half-wired product.
 	Bookings *BookingDependencies
+
+	// ScheduleAdmin carries the four RF10 administration tools (the weekly schedule, the
+	// exceptions in both directions and the calendar read). Nil means "this handler has no
+	// schedule administration"; a nil use case inside a wired set is a construction error.
+	//
+	// It is a SEPARATE set from Bookings, and that is an authorization fact as much as a
+	// wiring one: the booking surface is announced to every resolved role, while the hours
+	// are configuration (owner and admin only). Folding them together would either widen
+	// the administration surface or hide the booking tools.
+	ScheduleAdmin *ScheduleAdminDependencies
 }
 
 // NewHandler builds the /mcp handler with the F1 tool set.
@@ -105,13 +115,13 @@ func NewHandler(deps Dependencies) (http.Handler, error) {
 //
 // The default set is register_client plus, when the matching Dependencies field is
 // wired, the three RF4 catalog tools, the five RF5 ticket tools, the three RF6
-// administration tools, the six RF7 area tools, the two RF11 alert tools and the five
-// RF10 booking tools; the composition root decides which surfaces exist in this handler,
-// and the registry decides who may see each tool. Tools are validated as a whole: a nil
-// definition, a nil handler, a partially wired catalog, ticket, workflow-administration,
-// area, alert or booking set, or a duplicate name refuses construction, so a wiring
-// mistake cannot silently shadow a tool. The F1 core tool (register_client) is always
-// present and cannot be replaced.
+// administration tools, the six RF7 area tools, the two RF11 alert tools, the five RF10
+// booking tools and the four RF10 schedule administration tools; the composition root
+// decides which surfaces exist in this handler, and the registry decides who may see each
+// tool. Tools are validated as a whole: a nil definition, a nil handler, a partially wired
+// catalog, ticket, workflow-administration, area, alert, booking or schedule set, or a
+// duplicate name refuses construction, so a wiring mistake cannot silently shadow a tool.
+// The F1 core tool (register_client) is always present and cannot be replaced.
 func NewHandlerWithTools(deps Dependencies, extra ...Tool) (http.Handler, error) {
 	if deps.CallerResolver == nil {
 		return nil, errors.New("transporte MCP: se requiere un CallerResolver")
@@ -144,9 +154,13 @@ func NewHandlerWithTools(deps Dependencies, extra ...Tool) (http.Handler, error)
 	if err != nil {
 		return nil, err
 	}
+	scheduleAdminTools, err := newScheduleAdminTools(deps.ScheduleAdmin)
+	if err != nil {
+		return nil, err
+	}
 
 	count := len(extra) + 1 + len(catalogTools) + len(ticketTools) + len(workflowAdminTools) +
-		len(areaAdminTools) + len(alertTools) + len(bookingTools)
+		len(areaAdminTools) + len(alertTools) + len(bookingTools) + len(scheduleAdminTools)
 	tools := make([]Tool, 0, count)
 	tools = append(tools, registerClientTool(deps.RegisterClient))
 	tools = append(tools, catalogTools...)
@@ -155,6 +169,7 @@ func NewHandlerWithTools(deps Dependencies, extra ...Tool) (http.Handler, error)
 	tools = append(tools, areaAdminTools...)
 	tools = append(tools, alertTools...)
 	tools = append(tools, bookingTools...)
+	tools = append(tools, scheduleAdminTools...)
 
 	for _, tool := range extra {
 		// The anonymous principal exists for ONE reason: the RF3 registration

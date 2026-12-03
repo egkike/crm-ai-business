@@ -361,6 +361,21 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 		return app{}, err
 	}
 
+	// The RF10 administration surface (F3 T5): the weekly hours, the exceptions in both
+	// directions and the buffer of a bookable staff account. It shares the schedule adapter
+	// with the booking surface (the same rows) and the bookings repo twice (the bookable-staff
+	// read and the buffer write), and it is wired as its OWN dependency set because its access
+	// is narrower: owner and admin only.
+	scheduleAdmin, err := usecase.NewScheduleAdmin(usecase.ScheduleAdminDeps{
+		Schedules: schedules,
+		Staff:     bookings,
+		Profiles:  bookings,
+		Buffers:   bookings,
+	})
+	if err != nil {
+		return app{}, err
+	}
+
 	handler, err := mcp.NewHandler(mcp.Dependencies{
 		CallerResolver: resolver,
 		RegisterClient: registerClient,
@@ -389,6 +404,12 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			Cancel:       bookingsUseCase,
 			Reschedule:   bookingsUseCase,
 			Agenda:       bookingsUseCase,
+		},
+		ScheduleAdmin: &mcp.ScheduleAdminDependencies{
+			Set:             scheduleAdmin,
+			AddException:    scheduleAdmin,
+			RemoveException: scheduleAdmin,
+			List:            scheduleAdmin,
 		},
 	})
 	if err != nil {
