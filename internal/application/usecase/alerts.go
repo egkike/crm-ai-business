@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
 	"github.com/egkike/crm-ai-business/internal/auth"
@@ -213,7 +212,7 @@ func (uc *CreateTicket) notifyNewTicket(ctx context.Context, config domain.Workf
 	if err != nil {
 		return fmt.Errorf("tickets: notificar el ticket nuevo: %w", err)
 	}
-	return emitAlert(ctx, uc.alerts.writer, domain.AlertKindNewTicket, targetArea, targetAccount, payload)
+	return emitAlert(ctx, uc.wiring.writer, domain.AlertKindNewTicket, targetArea, targetAccount, payload)
 }
 
 // notifyStateAlerts enqueues the on-exit and on-enter alerts of one applied
@@ -264,12 +263,12 @@ func (uc *TransitionTicket) notifyStateAlerts(
 	}
 
 	if origin.OnExitAlert {
-		if err := emitAlert(ctx, uc.alerts.writer, domain.AlertKindOnExit, targetArea, targetAccount, payload); err != nil {
+		if err := emitAlert(ctx, uc.wiring.writer, domain.AlertKindOnExit, targetArea, targetAccount, payload); err != nil {
 			return err
 		}
 	}
 	if destination.OnEnterAlert {
-		if err := emitAlert(ctx, uc.alerts.writer, domain.AlertKindOnEnter, targetArea, targetAccount, payload); err != nil {
+		if err := emitAlert(ctx, uc.wiring.writer, domain.AlertKindOnEnter, targetArea, targetAccount, payload); err != nil {
 			return err
 		}
 	}
@@ -296,22 +295,37 @@ func (uc *TransitionTicket) notifyStateAlerts(
 //
 // # The clock
 //
-// The instant is read ONCE per sweep and compared against every candidate, which is
-// the answer to the R3-tickets-rotation-renamed rider (two clock reads of the same
-// statement disagreeing by fractions of a second): a sweep is one instant, and the
-// deadlines it compares are hours away, so a clock port would buy precision the
-// business does not have.
+// The instant is read ONCE per sweep and compared against every candidate: a sweep
+// is one moment, and every deadline it judges is judged against that same moment. It
+// comes from the Clock port (clock.go), so the moment is the one the caller's clock
+// answers — the wall clock in production, a fixed one in a test, which is what makes
+// "this alert is not due yet, and now it is" an assertion instead of a race against
+// time.Now().
 type AlertSweeper struct {
 	alerts domain.AlertStore
+	wiring *ticketOptions
 }
 
 // NewAlertSweeper wires the sweeper. The store is fail-closed: without it there is
 // nothing to scan and nothing to enqueue.
-func NewAlertSweeper(alerts domain.AlertStore) (*AlertSweeper, error) {
+//
+// It takes the ticket engine's option set (TicketOption) because the sweep belongs to
+// that engine and shares its one wiring that time depends on: the clock. A
+// notification seam passed here is REFUSED — the sweep enqueues its own alerts in the
+// store, it never re-notifies through the engine's writer, and accepting one would
+// turn a wiring mistake into a silent no-op.
+func NewAlertSweeper(alerts domain.AlertStore, options ...TicketOption) (*AlertSweeper, error) {
 	if alerts == nil {
 		return nil, errors.New("alerts: se requiere un AlertStore para barrer los vencidos")
 	}
-	return &AlertSweeper{alerts: alerts}, nil
+	wiring, err := applyTicketOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	if wiring.writer != nil {
+		return nil, errors.New("alerts: el barrido no acepta un AlertWriter: encola los vencidos en el AlertStore")
+	}
+	return &AlertSweeper{alerts: alerts, wiring: wiring}, nil
 }
 
 // Sweep is one tick: it returns how many alerts it CREATED, which is what a log
@@ -323,7 +337,10 @@ func NewAlertSweeper(alerts domain.AlertStore) (*AlertSweeper, error) {
 // keep ticking", which is the recovery RF11 describes ("si Hermes cae, las alertas
 // se acumulan": the backend neither retries nor gives up).
 func (uc *AlertSweeper) Sweep(ctx context.Context) (int, error) {
-	now := time.Now().UTC().Format(ticketTimestampLayout)
+	// One read of the clock for the whole pass: every candidate is judged against
+	// the same instant, formatted in the ticket column's layout so it sorts against
+	// the stored deadlines.
+	now := uc.wiring.clock.Now().UTC().Format(ticketTimestampLayout)
 
 	due, err := uc.alerts.ListOverdueTickets(ctx, now)
 	if err != nil {

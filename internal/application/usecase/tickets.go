@@ -145,39 +145,81 @@ type AlertWriter interface {
 	InsertAlert(ctx context.Context, alert domain.Alert) error
 }
 
-// TicketAlertOption is the wiring option of the two ticket use cases that produce
-// event-driven alerts (CreateTicket, TransitionTicket).
+// TicketOption is the wiring option of the ticket engine's use cases: the two that
+// produce event-driven alerts out of the operation that causes them (CreateTicket,
+// TransitionTicket) and the tick-driven sweep over the tickets' deadlines
+// (AlertSweeper).
 //
-// It is an OPTION and not a constructor parameter because the alert writer is a
+// It is ONE option set for the three of them because both things it wires are
+// engine-wide decisions rather than per-operation ones: the RF11 notification seam
+// and the Clock every one of them reads (clock.go). The sweep takes this option set
+// too and REFUSES a notification seam it would never use — see NewAlertSweeper.
+//
+// The notification seam is an OPTION and not a constructor parameter because it is a
 // NOTIFICATION seam, not a port the engine's decisions depend on: a use case built
 // without it executes the same workflow, applies the same guards and audits the
 // same way — it simply enqueues nothing. The tests that pin those decisions are
 // built over doubles that have no queue, and cmd/server (the production
 // composition root) is the one that wires it.
-type TicketAlertOption func(*ticketAlerts)
+type TicketOption func(*ticketOptions)
 
-// ticketAlerts holds what the ticket use cases need to notify. It is one struct
-// instead of one field per use case so both use cases read the same option.
-type ticketAlerts struct {
+// ticketOptions holds what a ticket-engine use case keeps from its wiring. It is one
+// struct instead of one field per use case so the three of them read the same option.
+type ticketOptions struct {
+	// writer is the RF11 notification seam. nil is a legitimate wiring: the
+	// operation executes and notifies nobody (see emitAlert).
 	writer AlertWriter
+
+	// clock is the instant every time-dependent value of the use case comes from.
+	// It is never nil: applyTicketOptions gives it the SystemClock default and
+	// refuses a nil one.
+	clock Clock
 }
 
 // WithAlertWriter returns the option that attaches the RF11 notification seam to a
 // ticket use case. It is the only way to give one a queue, and it lives beside the
 // ports because it wires one.
-func WithAlertWriter(writer AlertWriter) TicketAlertOption {
-	return func(alerts *ticketAlerts) { alerts.writer = writer }
+func WithAlertWriter(writer AlertWriter) TicketOption {
+	return func(options *ticketOptions) { options.writer = writer }
 }
 
-// applyTicketOptions folds the options into the seam the use case holds.
-func applyTicketOptions(options []TicketAlertOption) *ticketAlerts {
-	seam := &ticketAlerts{}
+// WithClock returns the option that gives a use case the clock it reads.
+//
+// Tests use it to hold one instant and advance it (no sleeping); production does not
+// pass it, because the default of applyTicketOptions IS the production clock
+// (SystemClock) — an option passed by every deployment would only restate it.
+func WithClock(clock Clock) TicketOption {
+	return func(options *ticketOptions) { options.clock = clock }
+}
+
+// applyTicketOptions folds the options into the wiring a use case holds.
+//
+// The clock gets an explicit DEFAULT and the notification seam a nil one, and the
+// asymmetry is the decision of this unit:
+//
+//   - The seam defaults to nil because "no queue" is a legitimate configuration of
+//     the engine (see TicketOption).
+//   - The clock defaults to SystemClock because there is no "unconfigured clock"
+//     state to fail closed on: "what instant is it?" always has an answer, and the
+//     wall clock is the one every deployment wants. The fail-closed treatment of the
+//     other ports exists for a nil that means "this use case could only fail" (no
+//     store, no configuration, no rotation); a nil clock means no such thing.
+//
+// What DOES fail closed is a clock that arrives nil, whichever way it arrives:
+// WithClock(nil) is a wiring mistake of the same family as a nil store, and a use
+// case carrying it would panic on its first operation instead of refusing to be
+// built.
+func applyTicketOptions(options []TicketOption) (*ticketOptions, error) {
+	seam := &ticketOptions{clock: SystemClock{}}
 	for _, option := range options {
 		if option != nil {
 			option(seam)
 		}
 	}
-	return seam
+	if seam.clock == nil {
+		return nil, errors.New("tickets: el reloj del caso de uso no puede ser nulo")
+	}
+	return seam, nil
 }
 
 const (
@@ -305,16 +347,17 @@ type CreateTicket struct {
 	tickets   TicketStore
 	clients   ClientDirectory
 	workflows domain.WorkflowConfigStore
-	alerts    *ticketAlerts
+	wiring    *ticketOptions
 }
 
 // NewCreateTicket wires the use case. A nil port is a fail-closed configuration
 // error: without persistence the use case could only fail, without the client
 // directory the internal "on behalf of" path could not tell a real client from a
 // typo, and without the workflow store the creation could not know the initial
-// state of the type it is opening. The alert writer arrives as an option (see
-// WithAlertWriter): it changes what the creation NOTIFIES, never what it decides.
-func NewCreateTicket(tickets TicketStore, clients ClientDirectory, workflows domain.WorkflowConfigStore, options ...TicketAlertOption) (*CreateTicket, error) {
+// state of the type it is opening. The notification seam and the clock arrive as
+// options (see WithAlertWriter and WithClock): they change what the creation
+// notifies and which instant it computes the deadline from, never what it decides.
+func NewCreateTicket(tickets TicketStore, clients ClientDirectory, workflows domain.WorkflowConfigStore, options ...TicketOption) (*CreateTicket, error) {
 	if tickets == nil {
 		return nil, errors.New("tickets: se requiere un TicketStore para crear tickets")
 	}
@@ -324,7 +367,11 @@ func NewCreateTicket(tickets TicketStore, clients ClientDirectory, workflows dom
 	if workflows == nil {
 		return nil, errors.New("tickets: se requiere un WorkflowConfigStore para crear tickets")
 	}
-	return &CreateTicket{tickets: tickets, clients: clients, workflows: workflows, alerts: applyTicketOptions(options)}, nil
+	wiring, err := applyTicketOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	return &CreateTicket{tickets: tickets, clients: clients, workflows: workflows, wiring: wiring}, nil
 }
 
 // Execute opens a ticket for the caller, or for cmd.ClientID when the caller is
@@ -398,13 +445,20 @@ func (uc *CreateTicket) Execute(ctx context.Context, caller auth.Caller, cmd dto
 		return dto.CreateTicketResult{}, fmt.Errorf("tickets: crear el ticket: %w", err)
 	}
 
+	// One clock read for the whole operation (clock.go): the deadline the ticket is
+	// born with is computed from THIS instant, and it is the only instant this call
+	// decides. The row's own created_at/updated_at are the adapter's stamps (the
+	// column defaults of the DDL), which is the residual documented in clock.go.
+	now := uc.wiring.clock.Now()
+
 	row := dto.NewTicket{
 		ID:         id,
 		TicketType: config.TypeName,
 		ClientID:   clientID,
 		State:      dto.TicketState(config.InitialState),
 		AreaID:     config.DefaultAreaID,
-		DeadlineAt: nextDeadline(initial, time.Now()),
+		At:         canonicalInstant(now),
+		DeadlineAt: nextDeadline(initial, now),
 		OpeningEvent: dto.NewTicketEvent{
 			// The id below belongs to the ticket, not to the event: the event's
 			// own id is the AUTOINCREMENT key the database assigns.
@@ -770,15 +824,15 @@ type TransitionTicket struct {
 	tickets   TicketStore
 	workflows domain.WorkflowConfigStore
 	rotation  AreaRotator
-	alerts    *ticketAlerts
+	wiring    *ticketOptions
 }
 
 // NewTransitionTicket wires the use case. Every port is fail-closed: without the
 // workflow store there is no engine (only a fixed vocabulary, which F2 retired),
 // and without the rotation the round-robin rule of a configured transition could
-// not resolve an assignee. The alert writer arrives as an option (see
-// WithAlertWriter).
-func NewTransitionTicket(tickets TicketStore, workflows domain.WorkflowConfigStore, rotation AreaRotator, options ...TicketAlertOption) (*TransitionTicket, error) {
+// not resolve an assignee. The notification seam and the clock arrive as options
+// (see WithAlertWriter and WithClock).
+func NewTransitionTicket(tickets TicketStore, workflows domain.WorkflowConfigStore, rotation AreaRotator, options ...TicketOption) (*TransitionTicket, error) {
 	if tickets == nil {
 		return nil, errors.New("tickets: se requiere un TicketStore para transicionar tickets")
 	}
@@ -788,7 +842,11 @@ func NewTransitionTicket(tickets TicketStore, workflows domain.WorkflowConfigSto
 	if rotation == nil {
 		return nil, errors.New("tickets: se requiere un AreaRotator para transicionar tickets")
 	}
-	return &TransitionTicket{tickets: tickets, workflows: workflows, rotation: rotation, alerts: applyTicketOptions(options)}, nil
+	wiring, err := applyTicketOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	return &TransitionTicket{tickets: tickets, workflows: workflows, rotation: rotation, wiring: wiring}, nil
 }
 
 // Execute moves the ticket through the transition the workflow declares.
@@ -869,13 +927,24 @@ func (uc *TransitionTicket) Execute(ctx context.Context, caller auth.Caller, cmd
 		return dto.TransitionTicketResult{}, fmt.Errorf("tickets: transicionar el ticket: %w", err)
 	}
 
+	// One clock read for the whole operation (clock.go): the deadline of the state
+	// this call enters is computed from THIS instant and from no other. The row's
+	// updated_at/closed_at of the same statement are the adapter's own stamps (SQL
+	// strftime('now')), so they remain a second read of the host clock — the
+	// residual clock.go names, closed by carrying this instant in the carrier (dto)
+	// and binding it in the adapter instead of calling strftime.
+	now := uc.wiring.clock.Now()
+
 	applied, err := uc.tickets.TransitionTicket(ctx, dto.TicketTransition{
 		TicketID: ticket.ID,
 		From:     ticket.State,
 		To:       target,
 		// The three computed columns are configuration answers, decided here and
 		// written by the adapter in the same guarded statement as the state.
-		DeadlineAt: nextDeadline(destination, time.Now()),
+		// One read for the whole operation: the deadline and the timestamps the adapter
+		// writes come from `now`, never from SQL's own clock (row R3-tickets-rotation-renamed).
+		At:         canonicalInstant(now),
+		DeadlineAt: nextDeadline(destination, now),
 		Closes:     config.IsTerminal(string(target)),
 		AssignTo:   assignee,
 		Event: dto.NewTicketEvent{
@@ -1154,9 +1223,20 @@ func transitionRoleOf(role auth.Role) domain.TransitionRole {
 // deadline_hours added to the instant of the transition (RF6: "`deadline` por
 // estado con aviso overdue").
 //
+// It is pure on purpose: `now` is a parameter, so the only thing that can make the
+// answer non-deterministic is the CALLER — and the caller reads it once from the
+// Clock port (clock.go) and passes that one instant.
+//
 // An empty answer means the state declares no deadline, which the column stores as
 // NULL — and which CLEARS the deadline of the previous state, so the scheduler
 // never compares an instant that belongs to a state the ticket already left.
+// canonicalInstant renders an instant in the exact form the schema stores
+// (UTC, milliseconds, Z), so a value computed here and a value stored by the adapter are
+// the same shape and can be compared.
+func canonicalInstant(instant time.Time) string {
+	return instant.UTC().Format(ticketTimestampLayout)
+}
+
 func nextDeadline(state domain.StateConfig, now time.Time) string {
 	if state.DeadlineHours == nil {
 		return ""

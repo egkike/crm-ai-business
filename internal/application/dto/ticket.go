@@ -146,6 +146,12 @@ type NewTicket struct {
 	// AreaID is the type's default area, or empty when it declares none.
 	AreaID string
 
+	// At is the instant the use case read ONCE for this operation, in the canonical
+	// stored form. The adapter binds it instead of asking SQL for its own now, so
+	// created_at/updated_at and the deadline of a row written by one command come from
+	// the same read and cannot differ by fractions of a second.
+	At string
+
 	// DeadlineAt is the deadline computed from the initial state's
 	// deadline_hours, or empty when that state declares no deadline.
 	DeadlineAt string
@@ -220,6 +226,11 @@ type TicketTransition struct {
 
 	// To is the target state.
 	To TicketState
+
+	// At is the instant the use case read ONCE for this operation (canonical stored
+	// form). Bound instead of SQL's own now, so updated_at/closed_at and the deadline of
+	// this transition share one read.
+	At string
 
 	// DeadlineAt is the deadline the destination state declares, or empty when
 	// it declares none. The write stores it (and clears the previous one), so

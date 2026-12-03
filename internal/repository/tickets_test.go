@@ -15,6 +15,10 @@ import (
 	"github.com/egkike/crm-ai-business/internal/repository"
 )
 
+// fixtureInstant is the instant a fixture command carries: the adapter requires one so a
+// row's timestamps and its deadline come from the same read (row R3-tickets-rotation-renamed).
+const fixtureInstant = "2026-03-02T10:00:00.000Z"
+
 // newTicketsOf wires the adapter over handle.
 func newTicketsOf(t *testing.T, handle *sql.DB) *repository.TicketsRepo {
 	t.Helper()
@@ -80,6 +84,7 @@ func (f *ticketFixture) createTicket(t *testing.T, ticket openTicket) {
 	}
 
 	err = f.repo.CreateTicket(context.Background(), dto.NewTicket{
+		At:         fixtureInstant,
 		ID:         ticket.id,
 		TicketType: dto.ConsultaTicketTypeName,
 		ClientID:   ticket.clientID,
@@ -209,6 +214,7 @@ func TestCreateTicketIsAtomic(t *testing.T) {
 	id := uuid(701)
 
 	err := fixture.repo.CreateTicket(context.Background(), dto.NewTicket{
+		At:           fixtureInstant,
 		ID:           id,
 		TicketType:   "no-existe", // no existe en ticket_types
 		ClientID:     fixture.client,
@@ -249,6 +255,7 @@ func TestCreateTicketPinsTheDroppedTypeBranchClassification(t *testing.T) {
 	id := uuid(703)
 
 	err := fixture.repo.CreateTicket(ctx, dto.NewTicket{
+		At:           fixtureInstant,
 		ID:           id,
 		TicketType:   "tipo-eliminado-a-mitad",
 		ClientID:     fixture.client,
@@ -474,6 +481,7 @@ func TestTransitionTicketIsGuarded(t *testing.T) {
 
 	payload := `{"from":"nuevo","to":"atendido"}`
 	applied, err := fixture.repo.TransitionTicket(ctx, dto.TicketTransition{
+		At:       fixtureInstant,
 		TicketID: id,
 		From:     stateNew,
 		To:       stateAttended,
@@ -511,6 +519,7 @@ func TestTransitionTicketIsGuarded(t *testing.T) {
 
 	// The same `from` is now stale: the guarded update applies nothing.
 	applied, err = fixture.repo.TransitionTicket(ctx, dto.TicketTransition{
+		At:       fixtureInstant,
 		TicketID: id,
 		From:     stateNew,
 		To:       stateResolved,
@@ -541,6 +550,7 @@ func TestTransitionTicketIsGuarded(t *testing.T) {
 	// A ticket that does not exist behaves like a stale guard: found=false, no
 	// event, no state.
 	applied, err = fixture.repo.TransitionTicket(ctx, dto.TicketTransition{
+		At:       fixtureInstant,
 		TicketID: uuid(721),
 		From:     stateNew,
 		To:       stateAttended,
@@ -791,6 +801,7 @@ func TestTicketsRepoPropagatesDatabaseFailure(t *testing.T) {
 		t.Fatal("ListTickets() debía fallar con la tabla ausente")
 	}
 	if _, err := fixture.repo.TransitionTicket(ctx, dto.TicketTransition{
+		At:       fixtureInstant,
 		TicketID: id,
 		From:     stateNew,
 		To:       stateResolved,
@@ -817,4 +828,62 @@ func hasTicketID(tickets []dto.TicketRecord, want string) bool {
 		}
 	}
 	return false
+}
+
+// TestOneCommandStampsItsRowFromOneRead pins the second half of rider
+// R3-tickets-rotation-renamed: after the clock port, the instant a command carries is what the
+// adapter writes, so created_at/updated_at/closed_at and the deadline of ONE command cannot
+// differ by fractions of a second — the SQL no longer asks for its own now.
+func TestOneCommandStampsItsRowFromOneRead(t *testing.T) {
+	fixture := newTicketFixture(t)
+	ctx := context.Background()
+	const created = "2026-03-03T10:00:00.000Z"
+
+	err := fixture.repo.CreateTicket(ctx, dto.NewTicket{
+		ID:           uuid(900),
+		TicketType:   dto.ConsultaTicketTypeName,
+		ClientID:     fixture.client,
+		State:        stateNew,
+		At:           created,
+		DeadlineAt:   "2026-03-04T10:00:00.000Z",
+		OpeningEvent: dto.NewTicketEvent{Actor: fixture.client, Kind: dto.TicketEventKindCreated},
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket() error inesperado: %v", err)
+	}
+
+	var createdAt, updatedAt string
+	if err := fixture.handle.QueryRow(
+		`SELECT created_at, updated_at FROM tickets WHERE id = ?`, uuid(900)).
+		Scan(&createdAt, &updatedAt); err != nil {
+		t.Fatalf("leer las marcas del ticket: %v", err)
+	}
+	if createdAt != created || updatedAt != created {
+		t.Fatalf("created_at/updated_at = %q/%q, se esperaba el instante de la operación %q",
+			createdAt, updatedAt, created)
+	}
+
+	const closed = "2026-03-05T12:30:00.000Z"
+	applied, err := fixture.repo.TransitionTicket(ctx, dto.TicketTransition{
+		TicketID: uuid(900),
+		From:     stateNew,
+		To:       stateResolved,
+		At:       closed,
+		Closes:   true,
+		Event:    dto.NewTicketEvent{Actor: fixture.client, Kind: dto.TicketEventKindNote},
+	})
+	if err != nil || !applied {
+		t.Fatalf("TransitionTicket() = (%v, %v), se esperaba aplicada", applied, err)
+	}
+
+	var updated, closedAt string
+	if err := fixture.handle.QueryRow(
+		`SELECT updated_at, closed_at FROM tickets WHERE id = ?`, uuid(900)).
+		Scan(&updated, &closedAt); err != nil {
+		t.Fatalf("leer las marcas de la transición: %v", err)
+	}
+	if updated != closed || closedAt != closed {
+		t.Fatalf("updated_at/closed_at = %q/%q, se esperaba el instante de la transición %q",
+			updated, closedAt, closed)
+	}
 }

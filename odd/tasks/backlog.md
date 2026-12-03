@@ -16,11 +16,10 @@
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (2)
+## Abiertos (1)
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
-| R3-tickets-rotation-renamed (review-3541f9c38c60e2af) | nextDeadline uses time.Now() at the use case boundary, so deadline_at and updated_at of the same statement can disagree by fractions of a second | **Fold into T6's clock-port decision** — the scheduler is the consumer that cares; a clock port (or transactional timestamp) belongs there |
 | R3-visibilityf-staff-test-authority (review-66ae34a0119d47f4) | the usecase fake mirrors the repository SQL semantics of `page()`; a change in the real visibility predicate could pass the usecase suite silently | **Advisory 2026-11-29** — mitigated by the real-SQL repository coverage (the RF8 listing tests run against migrated SQLite). Keep the double and the adapter predicate in sync, or move an assertion down to the repository test |
 
 ## Aceptados (28)
@@ -56,9 +55,9 @@
 | R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
 | loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | **Aceptado (verificado 2026-11-29)** — el servicio no tiene logger estructurado (no hay slog/zap; `log.Printf` es la convención); la condición del advisory («si el servicio usa uno») es falsa. Se revisita cuando exista una fachada de logging |
 
-## Cerrados (122)
+## Cerrados (123)
 
-### Fixed (110)
+### Fixed (111)
 
 | ID | Evidencia |
 |---|---|
@@ -172,6 +171,7 @@
 | R3-003 / R4-001 (review-3bedea9422c35a63) | clase del fallo del camino idempotente decidida y documentada (interno, el lugar previo intacto) y pinneada con test (#140) |
 | R2-001 (review-31ae9e99067acc33) | los cuatro helpers son un solo camino: `matchRow[T]` (`callerlookup.go:213`) es el único ejecutor de statements y los cuatro usos son datos (`accountLookup:186`, `clientLookup:190`); consumidores en `:83` y `:91` |
 | R3-002 (review-31ae9e99067acc33) | `auth.ErrCallerNotFound` se produce en **un** lugar (`callerlookup.go:105`): `matchRow` reporta «sin fila» como `found=false, err=nil` y «no pudo correr» como error, con la distinción escrita en su doc (`:200-210`) y pinneada por `TestLookupSeparatesNoRowFromQueryFailure` |
+| R3-tickets-rotation-renamed (review-3541f9c38c60e2af) | port `Clock` en `internal/application/usecase/clock.go` (una lectura por operación en alta, transición y barrido) **y** el instante viaja en el comando: el adapter bindea `created_at`/`updated_at`/`closed_at` en vez de pedirle `strftime('now')` a SQL, así que las marcas y el deadline de un mismo comando salen de una sola lectura — `internal/repository/tickets_test.go` `TestOneCommandStampsItsRowFromOneRead` (RED observado al devolver `strftime` a la sentencia) |
 
 ### Obsolete (11)
 

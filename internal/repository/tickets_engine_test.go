@@ -25,6 +25,7 @@ func TestCreateTicketResolvesTheTypeByName(t *testing.T) {
 	id := uuid(750)
 
 	err := fixture.repo.CreateTicket(ctx, dto.NewTicket{
+		At:         fixtureInstant,
 		ID:         id,
 		TicketType: db.TicketTypeVentaName,
 		ClientID:   fixture.client,
@@ -74,6 +75,7 @@ func TestTransitionWritesTheComputedColumns(t *testing.T) {
 	fixture.createTicket(t, openTicket{id: id, clientID: fixture.client})
 
 	applied, err := fixture.repo.TransitionTicket(ctx, dto.TicketTransition{
+		At:         fixtureInstant,
 		TicketID:   id,
 		From:       stateNew,
 		To:         stateAttended,
@@ -101,6 +103,7 @@ func TestTransitionWritesTheComputedColumns(t *testing.T) {
 
 	// Entering the terminal state stamps closed_at and CLEARS the deadline.
 	applied, err = fixture.repo.TransitionTicket(ctx, dto.TicketTransition{
+		At:       fixtureInstant,
 		TicketID: id,
 		From:     stateAttended,
 		To:       stateResolved,
@@ -218,6 +221,7 @@ func TestListFilterFollowsTheConfiguredTerminalState(t *testing.T) {
 	// terminal is not affected by it.
 	ventaID := uuid(773)
 	if err := fixture.repo.CreateTicket(ctx, dto.NewTicket{
+		At: fixtureInstant,
 		ID: ventaID, TicketType: db.TicketTypeVentaName, ClientID: fixture.client, State: "cerrado",
 		OpeningEvent: dto.NewTicketEvent{Actor: fixture.client, Kind: dto.TicketEventKindCreated},
 	}); err != nil {
