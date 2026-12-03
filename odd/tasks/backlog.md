@@ -16,12 +16,10 @@
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (4)
+## Abiertos (2)
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
-| R2-001 (review-31ae9e99067acc33) | lookupAccount/lookupClient/findAccount/findClient structural duplicates (4 places) | **Post-F1 refactor sweep** — unify helpers in a type:refactor work-unit |
-| R3-002 (review-31ae9e99067acc33) | ErrCallerNotFound sentinel reused across 4 queries — 'no match' vs 'table absent' needs query order to distinguish | **Post-F1 refactor sweep** — same pass as R2-001 |
 | R3-tickets-rotation-renamed (review-3541f9c38c60e2af) | nextDeadline uses time.Now() at the use case boundary, so deadline_at and updated_at of the same statement can disagree by fractions of a second | **Fold into T6's clock-port decision** — the scheduler is the consumer that cares; a clock port (or transactional timestamp) belongs there |
 | R3-visibilityf-staff-test-authority (review-66ae34a0119d47f4) | the usecase fake mirrors the repository SQL semantics of `page()`; a change in the real visibility predicate could pass the usecase suite silently | **Advisory 2026-11-29** — mitigated by the real-SQL repository coverage (the RF8 listing tests run against migrated SQLite). Keep the double and the adapter predicate in sync, or move an assertion down to the repository test |
 
@@ -58,9 +56,9 @@
 | R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
 | loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | **Aceptado (verificado 2026-11-29)** — el servicio no tiene logger estructurado (no hay slog/zap; `log.Printf` es la convención); la condición del advisory («si el servicio usa uno») es falsa. Se revisita cuando exista una fachada de logging |
 
-## Cerrados (120)
+## Cerrados (122)
 
-### Fixed (108)
+### Fixed (110)
 
 | ID | Evidencia |
 |---|---|
@@ -172,6 +170,8 @@
 | R1-nil-buffer-no-guard (review-9acbf3ac9bdc06e4) | el guard (`selectBookableStaff`) corre también cuando no hay buffer, dentro de la transacción; test con cuenta desactivada (#140) |
 | R1-store-copy-of-register-chain / R3-002 (review-3bedea9422c35a63) | `executeWith(ctx, cmd, clients)` recibe el store por parámetro: ya no se copia el use case de registro (#140) |
 | R3-003 / R4-001 (review-3bedea9422c35a63) | clase del fallo del camino idempotente decidida y documentada (interno, el lugar previo intacto) y pinneada con test (#140) |
+| R2-001 (review-31ae9e99067acc33) | los cuatro helpers son un solo camino: `matchRow[T]` (`callerlookup.go:213`) es el único ejecutor de statements y los cuatro usos son datos (`accountLookup:186`, `clientLookup:190`); consumidores en `:83` y `:91` |
+| R3-002 (review-31ae9e99067acc33) | `auth.ErrCallerNotFound` se produce en **un** lugar (`callerlookup.go:105`): `matchRow` reporta «sin fila» como `found=false, err=nil` y «no pudo correr» como error, con la distinción escrita en su doc (`:200-210`) y pinneada por `TestLookupSeparatesNoRowFromQueryFailure` |
 
 ### Obsolete (11)
 
