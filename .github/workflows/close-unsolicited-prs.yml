@@ -73,11 +73,11 @@ jobs:
           # reaches a URL and a hostile ref cannot widen the result set at all. What
           # authorizes the close is the head-SHA equality below: only the pull request
           # this run saw can match, and two of them matching is handled by refusing.
-          # per_page=100 bounds one page: a pull request beyond it stays open for a human,
-          # which is the safe direction (this policy closes strangers, never silently skips
-          # the one it meant to close without saying so).
+          # --paginate walks every page, so the list is the whole set of open pull
+          # requests (per_page=100 is only the page size): a fork PR cannot fall off the
+          # end and be skipped without a line saying so.
           rc=0
-          pulls="$(gh api "repos/$GH_REPO/pulls?state=open&per_page=100" \
+          pulls="$(gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" \
             -q '.[] | "\(.number) \(.head.sha)"' 2>/dev/null)" || rc=$?
           if [ "$rc" -ne 0 ]; then
             printf '::warning::%s\n' \
