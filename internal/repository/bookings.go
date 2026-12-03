@@ -143,6 +143,12 @@ WHERE id = ? AND is_bookable = 1 AND is_active = 1`
 	// the derived-rotation rule the ticket queue uses (internal/repository/roundrobin.go).
 	// The tiebreaker is account_id, so two never-booked members always resolve in
 	// the same order instead of "whatever the planner returned".
+	//
+	// Only an 'activa' booking counts as having received an appointment (rider
+	// R3-rotation-counts-cancelled, review-13c4be7caf94a3e0). A cancelled appointment
+	// freed its window and a 'reprogramada' row is the history of a move: counting
+	// either as load would push a member whose whole agenda was cancelled to the BACK
+	// while holding no work at all, which is the opposite of what a rotation is for.
 	selectBookableStaffOfArea = `
 SELECT aa.account_id
 FROM areas_accounts aa
@@ -150,6 +156,7 @@ JOIN accounts a ON a.id = aa.account_id AND a.is_bookable = 1 AND a.is_active = 
 LEFT JOIN (
     SELECT b.account_id AS account_id, MAX(b.created_at) AS last_booking
     FROM bookings b
+    WHERE b.state = 'activa'
     GROUP BY b.account_id
 ) rotation ON rotation.account_id = aa.account_id
 WHERE aa.area_id = ?
@@ -186,6 +193,18 @@ FROM business_profile WHERE id = 1`
 	// CASE reads the row being updated): "configure only the zone" must not erase the
 	// business name. On a missing row the adapter never gets here with a blank name —
 	// it refuses first, see SaveTimezone.
+	// saveBufferMin stores the buffer between appointments of a bookable staff account
+	// (T5). The guard is the statement: an account that is not bookable, not active or not
+	// there matches no row, so the write is a no-op the caller reads as found=false instead
+	// of a silently narrowed update. The value's own bound (0..1440) is the schema's CHECK;
+	// the narrower rule — still room for a slot of the shortest configured class — is the
+	// use case's (domain.ValidateBufferMin), so the adapter persists what a validated call
+	// gives it.
+	saveBufferMin = `
+UPDATE accounts
+SET buffer_min = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND is_bookable = 1 AND is_active = 1`
+
 	saveTimezone = `
 INSERT INTO business_profile (id, name, timezone, updated_at)
 VALUES (1, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
@@ -822,4 +841,22 @@ func scanBookings(rows *sql.Rows) ([]domain.Booking, error) {
 		return nil, fmt.Errorf("repositorio de reservas: leer las reservas: %w", err)
 	}
 	return bookings, nil
+}
+
+// SaveBufferMin stores the buffer of the bookable staff account, reporting found=false —
+// having written nothing — when the account is unknown, not bookable or inactive.
+func (r *BookingsRepo) SaveBufferMin(ctx context.Context, accountID string, bufferMin int) (bool, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return false, errors.New("repositorio de reservas: se requiere el id del staff agendable")
+	}
+
+	result, err := r.db.ExecContext(ctx, saveBufferMin, bufferMin, accountID)
+	if err != nil {
+		return false, fmt.Errorf("repositorio de reservas: guardar el buffer del staff: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("repositorio de reservas: confirmar el buffer guardado: %w", err)
+	}
+	return affected > 0, nil
 }

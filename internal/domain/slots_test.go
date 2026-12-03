@@ -1,7 +1,9 @@
 package domain
 
 import (
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -557,5 +559,105 @@ func TestAvailableSlotsEmitsCanonicalInstants(t *testing.T) {
 		if i > 0 && got[i-1] >= value {
 			t.Fatalf("los slots no están en orden ascendente: %q antes de %q", got[i-1], value)
 		}
+	}
+}
+
+// TestAvailableSlotsOnDSTFallBackDay pins the OTHER transition of the calendar
+// (T5 rider 1, odd/tasks/bookings.md L10): the day the clocks fall back, where one
+// wall-clock hour happens TWICE.
+//
+// America/New_York, 2026-11-01: at 02:00 EDT the clocks go back to 01:00 EST, so the
+// local day lasts 25 hours and 01:00–02:00 is lived twice. The window is declared in
+// wall-clock minutes (01:00–05:00 of a SUNDAY), which is FIVE real hours: both
+// occurrences of the repeated hour are offered — they are two different instants a
+// caller may book — and the answer is still strictly ascending with no duplicate
+// instant. A wall-clock-arithmetic bug would emit the same canonical instant twice
+// (or drop the second occurrence), which is what this test refuses.
+func TestAvailableSlotsOnDSTFallBackDay(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("no se pudo cargar la zona del caso DST: %v", err)
+	}
+
+	query := SlotQuery{
+		Schedule:    []ScheduleEntry{weekly(WeekdaySunday, 60, 5*60)},
+		DurationMin: 30,
+		From:        time.Date(2026, time.November, 1, 0, 0, 0, 0, loc),
+		To:          time.Date(2026, time.November, 2, 0, 0, 0, 0, loc),
+		Location:    loc,
+	}
+
+	got, err := AvailableSlots(query)
+	if err != nil {
+		t.Fatalf("cálculo rechazado en el día de la hora repetida: %v", err)
+	}
+	want := []string{
+		"2026-11-01T05:00:00.000Z", // 01:00 EDT
+		"2026-11-01T05:30:00.000Z", // 01:30 EDT
+		"2026-11-01T06:00:00.000Z", // 01:00 EST: la hora repetida, otro instante
+		"2026-11-01T06:30:00.000Z", // 01:30 EST
+		"2026-11-01T07:00:00.000Z", // 02:00 EST
+		"2026-11-01T07:30:00.000Z",
+		"2026-11-01T08:00:00.000Z",
+		"2026-11-01T08:30:00.000Z",
+		"2026-11-01T09:00:00.000Z",
+		"2026-11-01T09:30:00.000Z", // termina a las 05:00 EST
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("slots del día de la hora repetida = %v, se esperaba %v (ambas ocurrencias, ascendente y sin duplicados)", got, want)
+	}
+}
+
+// TestValidateBufferMin pins the save-time guard of RF10's buffer (T5): the schema
+// accepts 0..1440, and a buffer near that ceiling makes a whole day unreachable
+// because every appointment is inflated by the buffer on both ends.
+//
+// The rule is the narrowest one that keeps the day usable: a slot of the SHORTEST
+// configured appointment must still fit in the widest possible day, so
+// 2·buffer + shortest <= 1440. With service_min=30 the ceiling is 705 minutes.
+// "No configured class" is not a licence to accept everything: the shortest
+// appointment that could exist is one minute, so the ceiling becomes 719.
+func TestValidateBufferMin(t *testing.T) {
+	cases := []struct {
+		name       string
+		buffer     int
+		shortest   int
+		wantCode   ErrorCode
+		wantErrTxt string
+	}{
+		{name: "sin buffer", buffer: 0, shortest: 30},
+		{name: "un buffer razonable", buffer: 15, shortest: 30},
+		{name: "justo en el máximo del día para turnos de 30", buffer: 705, shortest: 30},
+		{name: "un minuto de más para turnos de 30", buffer: 706, shortest: 30, wantCode: CodeInvalidBufferMin,
+			wantErrTxt: "el máximo es 705 minutos."},
+		{name: "el máximo del schema deja el día inalcanzable", buffer: MinutesPerDay, shortest: 30, wantCode: CodeInvalidBufferMin,
+			wantErrTxt: "el máximo es 705 minutos."},
+		{name: "sin clases configuradas el tope es el turno mínimo", buffer: 719, shortest: 0},
+		{name: "sin clases configuradas un día entero de buffer se rechaza", buffer: MinutesPerDay, shortest: 0,
+			wantCode: CodeInvalidBufferMin, wantErrTxt: "el máximo es 719 minutos."},
+		{name: "un buffer negativo", buffer: -1, shortest: 30, wantCode: CodeInvalidBufferMin,
+			wantErrTxt: "debe estar entre 0 y 1440."},
+		{name: "un buffer fuera del rango del schema", buffer: MinutesPerDay + 1, shortest: 30, wantCode: CodeInvalidBufferMin,
+			wantErrTxt: "debe estar entre 0 y 1440."},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateBufferMin(tc.buffer, tc.shortest)
+			if tc.wantCode == "" {
+				if err != nil {
+					t.Fatalf("ValidateBufferMin(%d, %d) = %v, se esperaba aceptado", tc.buffer, tc.shortest, err)
+				}
+				return
+			}
+			rejectCode(t, err, tc.wantCode)
+			var semantic *SemanticError
+			if !errors.As(err, &semantic) {
+				t.Fatalf("se esperaba *SemanticError, obtuve %T", err)
+			}
+			if !strings.Contains(semantic.Message(), tc.wantErrTxt) {
+				t.Fatalf("mensaje = %q, debía contener %q", semantic.Message(), tc.wantErrTxt)
+			}
+		})
 	}
 }

@@ -27,6 +27,52 @@ import (
 // mistake, not the configuration's.
 const CodeInvalidSlotQuery ErrorCode = "invalid_slot_query"
 
+// CodeInvalidBufferMin: the staff's buffer between appointments (accounts.buffer_min)
+// is rejected at SAVE time because it leaves no usable slot. It is its own class and
+// not CodeInvalidSlotQuery: the save is a configuration write, so the rejection has to
+// name the value the Owner configured, and the administration surface reports it apart
+// from a read that could not be computed.
+const CodeInvalidBufferMin ErrorCode = "invalid_buffer_min"
+
+// ValidateBufferMin refuses a buffer between appointments that would make a day
+// unreachable (RF10: `buffer_min` optional, "traslado/preparación entre reservas").
+//
+// The schema accepts 0..1440 minutes (ddlAccountsBufferMin), which is an honest COLUMN
+// bound and a dishonest CONFIGURATION bound: the buffer inflates every appointment on
+// BOTH ends, so the smallest appointment the business can schedule needs
+// 2·buffer + duration minutes of continuous availability. A buffer of 720 minutes
+// leaves nothing for a 30-minute service in a whole day, and 1440 leaves nothing for
+// anything. The guard therefore keeps ONE slot of the SHORTEST configured appointment
+// inside the widest possible day (MinutesPerDay).
+//
+// shortestDurationMin is the shortest duration the business configured for an appointment
+// class. Zero (or negative) means "no class is configured yet": the shortest appointment
+// that could exist is one minute, which still refuses the extreme values instead of
+// accepting anything just because the profile is empty.
+//
+// The slot arithmetic is NOT changed by this rule: it already accepts 0..1440 and refuses
+// the rest (validateSlotQuery). What the guard adds is the save-time rejection, so the
+// value that reaches the arithmetic is one a day can actually hold.
+func ValidateBufferMin(bufferMin, shortestDurationMin int) error {
+	if bufferMin < 0 || bufferMin > MinutesPerDay {
+		return NewSemanticError(CodeInvalidBufferMin, fmt.Sprintf(
+			"el buffer entre reservas (%d minutos) debe estar entre 0 y %d.",
+			bufferMin, MinutesPerDay))
+	}
+
+	shortest := shortestDurationMin
+	if shortest < 1 {
+		shortest = 1
+	}
+	maxBuffer := (MinutesPerDay - shortest) / 2
+	if bufferMin > maxBuffer {
+		return NewSemanticError(CodeInvalidBufferMin, fmt.Sprintf(
+			"el buffer entre reservas (%d minutos) no deja lugar a un turno de %d minutos en un día completo (%d minutos): el máximo es %d minutos.",
+			bufferMin, shortest, MinutesPerDay, maxBuffer))
+	}
+	return nil
+}
+
 // SlotQuery is the complete input of AvailableSlots: one bookable staff account,
 // one requested window, and the appointment being scheduled.
 //
