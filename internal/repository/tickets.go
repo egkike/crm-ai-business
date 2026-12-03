@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
 )
@@ -62,6 +63,12 @@ SELECT ?, tt.id, ?, ?, ?, ?, ?, ? FROM ticket_types tt WHERE tt.name = ?`
 	// accept no activity instead of accepting everything.
 	ticketIsOpen = `(t.ticket_type_id, t.state) IN ` +
 		`(SELECT ticket_type_id, from_state FROM ticket_transitions)`
+
+	// canonicalInstantLayout is the exact form the ticket timestamp columns carry
+	// (UTC, milliseconds, literal Z). The adapter validates the instant it is given
+	// against it because the column is bound verbatim: a non-canonical string would be
+	// stored as-is and later compared lexicographically by the scheduler.
+	canonicalInstantLayout = "2006-01-02T15:04:05.000Z"
 
 	// selectTickets is the single list statement of both views. Its filters are
 	// BOUND, not built: an empty client filter means "every client" and
@@ -188,9 +195,23 @@ func NewTicketsRepo(handle *sql.DB) (*TicketsRepo, error) {
 // inicial del tipo ... y un evento de creación auditado", so a ticket without its
 // creation event would be a history hole, and an event without its ticket could
 // not be stored at all (the FK forbids it).
+// validateInstant rejects an instant that is not in the canonical stored form. It runs
+// where the value is written, so the guarantee does not rest on every caller being
+// careful: the column is bound verbatim and read back lexicographically.
+func validateInstant(field, instant string) error {
+	parsed, err := time.Parse(canonicalInstantLayout, instant)
+	if err != nil || parsed.UTC().Format(canonicalInstantLayout) != instant {
+		return fmt.Errorf("repositorio de tickets: %s debe ser un instante canónico (UTC, milisegundos, Z): %q", field, instant)
+	}
+	return nil
+}
+
 func (r *TicketsRepo) CreateTicket(ctx context.Context, ticket dto.NewTicket) error {
 	if ticket.At == "" {
 		return errors.New("repositorio de tickets: el alta requiere el instante de la operación")
+	}
+	if err := validateInstant("el alta", ticket.At); err != nil {
+		return err
 	}
 	if err := validateNewTicket(ticket); err != nil {
 		return err
@@ -363,6 +384,9 @@ func (r *TicketsRepo) queryTickets(ctx context.Context, query dto.TicketQuery) (
 func (r *TicketsRepo) TransitionTicket(ctx context.Context, transition dto.TicketTransition) (bool, error) {
 	if transition.At == "" {
 		return false, errors.New("repositorio de tickets: la transición requiere el instante de la operación")
+	}
+	if err := validateInstant("la transición", transition.At); err != nil {
+		return false, err
 	}
 	if err := validateTransition(transition); err != nil {
 		return false, err

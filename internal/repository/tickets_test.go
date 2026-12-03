@@ -887,3 +887,168 @@ func TestOneCommandStampsItsRowFromOneRead(t *testing.T) {
 			updated, closedAt, closed)
 	}
 }
+
+// TestTicketListVisibilityPredicate pins the RF8 predicate WHERE THE SQL LIVES, so the
+// use case double cannot drift away from the adapter unnoticed (rider
+// R3-visibilityf-staff-test-authority):
+//
+//	unrestricted            → every ticket
+//	restricted to a viewer  → the UNASSIGNED ones plus the ones assigned to that viewer
+//	the client view         → only that client's rows
+//
+// The AREA narrowing is NOT in this statement: the adapter receives a viewer id, and the
+// use case composes the area filter on top of it. That split is the contract this test
+// pins; the area narrowing itself is pinned by the RF8 use case tests.
+func TestTicketListVisibilityPredicate(t *testing.T) {
+	fixture := newTicketFixture(t)
+	ctx := context.Background()
+
+	other := uuid(3)
+	seedClient(t, fixture.handle, client{id: other, phone: "+5491100000003", name: "Cliente ****0003"})
+	staffID := uuid(900)
+	seedStaff(t, fixture, staffID, "Santi Staff")
+
+	mine := uuid(910)
+	theirs := uuid(911)
+	fixture.createTicket(t, openTicket{id: mine, clientID: fixture.client})
+	fixture.createTicket(t, openTicket{id: theirs, clientID: other})
+
+	assigned := uuid(912)
+	fixture.createTicket(t, openTicket{id: assigned, clientID: other})
+	if applied, err := fixture.repo.TransitionTicket(ctx, dto.TicketTransition{
+		At:       fixtureInstant,
+		TicketID: assigned,
+		From:     stateNew,
+		To:       stateAttended,
+		AssignTo: staffID,
+		Event:    dto.NewTicketEvent{Actor: staffID, Kind: dto.TicketEventKindTransition},
+	}); err != nil || !applied {
+		t.Fatalf("asignar el ticket = (%v, %v), se esperaba aplicada", applied, err)
+	}
+
+	ids := func(records []dto.TicketRecord) map[string]bool {
+		out := make(map[string]bool, len(records))
+		for _, record := range records {
+			out[record.ID] = true
+		}
+		return out
+	}
+
+	t.Run("sin restricción ve todo", func(t *testing.T) {
+		got, err := fixture.repo.ListTickets(ctx, dto.TicketQuery{
+			Limit: 100, Visibility: dto.TicketVisibility{Unrestricted: true},
+		})
+		if err != nil {
+			t.Fatalf("ListTickets() error inesperado: %v", err)
+		}
+		if seen := ids(got); !seen[mine] || !seen[theirs] || !seen[assigned] {
+			t.Fatalf("vista sin restricción = %v, se esperaban los tres tickets", seen)
+		}
+	})
+
+	t.Run("el staff restringido ve los no asignados y los suyos", func(t *testing.T) {
+		got, err := fixture.repo.ListTickets(ctx, dto.TicketQuery{
+			Limit: 100, Visibility: dto.TicketVisibility{ViewerID: staffID},
+		})
+		if err != nil {
+			t.Fatalf("ListTickets() error inesperado: %v", err)
+		}
+		seen := ids(got)
+		if !seen[assigned] {
+			t.Fatal("el ticket asignado al staff no aparece en su vista")
+		}
+		if !seen[mine] || !seen[theirs] {
+			t.Fatalf("los tickets sin asignar no aparecen en la vista restringida: %v", seen)
+		}
+	})
+
+	t.Run("el staff restringido no ve lo asignado a otro", func(t *testing.T) {
+		otherStaff := uuid(901)
+		seedStaff(t, fixture, otherStaff, "Otro Staff")
+		foreign := uuid(913)
+		fixture.createTicket(t, openTicket{id: foreign, clientID: other})
+		if applied, err := fixture.repo.TransitionTicket(ctx, dto.TicketTransition{
+			At:       fixtureInstant,
+			TicketID: foreign,
+			From:     stateNew,
+			To:       stateAttended,
+			AssignTo: otherStaff,
+			Event:    dto.NewTicketEvent{Actor: otherStaff, Kind: dto.TicketEventKindTransition},
+		}); err != nil || !applied {
+			t.Fatalf("asignar a otro staff = (%v, %v)", applied, err)
+		}
+		got, err := fixture.repo.ListTickets(ctx, dto.TicketQuery{
+			Limit: 100, Visibility: dto.TicketVisibility{ViewerID: staffID},
+		})
+		if err != nil {
+			t.Fatalf("ListTickets() error inesperado: %v", err)
+		}
+		if ids(got)[foreign] {
+			t.Fatal("un ticket asignado a otro staff aparece en la vista restringida")
+		}
+	})
+
+	t.Run("la vista del cliente no incluye a otro cliente", func(t *testing.T) {
+		got, err := fixture.repo.ListTicketsByClient(ctx, fixture.client, false, dto.TicketVisibility{}, 100, 0)
+		if err != nil {
+			t.Fatalf("ListTicketsByClient() error inesperado: %v", err)
+		}
+		seen := ids(got)
+		if !seen[mine] {
+			t.Fatal("el ticket propio no aparece en la vista del cliente")
+		}
+		if seen[theirs] || seen[assigned] || seen[uuid(913)] {
+			t.Fatalf("la vista del cliente incluye tickets ajenos: %v", seen)
+		}
+	})
+}
+
+// TestTicketInstantsMustBeCanonical pins the adapter's second half of
+// R3-at-unvalidated: the instant is bound verbatim, so a non-canonical string is refused
+// instead of written into a column the scheduler later compares lexicographically.
+func TestTicketInstantsMustBeCanonical(t *testing.T) {
+	fixture := newTicketFixture(t)
+	ctx := context.Background()
+
+	cases := map[string]string{
+		"con offset":        "2026-03-02T07:00:00.000-03:00",
+		"sin milisegundos":  "2026-03-02T10:00:00Z",
+		"sin zona":          "2026-03-02T10:00:00.000",
+		"con microsegundos": "2026-03-02T10:00:00.000123Z",
+	}
+	for name, instant := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := fixture.repo.CreateTicket(ctx, dto.NewTicket{
+				ID:           uuid(920),
+				TicketType:   dto.ConsultaTicketTypeName,
+				ClientID:     fixture.client,
+				State:        stateNew,
+				At:           instant,
+				OpeningEvent: dto.NewTicketEvent{Actor: fixture.client, Kind: dto.TicketEventKindCreated},
+			})
+			if err == nil {
+				t.Fatalf("CreateTicket() aceptó el instante %q; se esperaba rechazo", instant)
+			}
+			var rows int
+			if err := fixture.handle.QueryRow(`SELECT COUNT(*) FROM tickets WHERE id = ?`, uuid(920)).Scan(&rows); err != nil {
+				t.Fatalf("contar: %v", err)
+			}
+			if rows != 0 {
+				t.Fatalf("el rechazo escribió %d filas", rows)
+			}
+		})
+	}
+
+	t.Run("el canónico entra", func(t *testing.T) {
+		if err := fixture.repo.CreateTicket(ctx, dto.NewTicket{
+			ID:           uuid(921),
+			TicketType:   dto.ConsultaTicketTypeName,
+			ClientID:     fixture.client,
+			State:        stateNew,
+			At:           fixtureInstant,
+			OpeningEvent: dto.NewTicketEvent{Actor: fixture.client, Kind: dto.TicketEventKindCreated},
+		}); err != nil {
+			t.Fatalf("CreateTicket() rechazó el instante canónico: %v", err)
+		}
+	})
+}
