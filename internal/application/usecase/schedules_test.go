@@ -151,15 +151,26 @@ func (f *scheduleAdminStaff) BookableStaffOfArea(context.Context, string) ([]str
 // stored value — which is what makes "el valor anterior sobrevive" a real assertion.
 type scheduleAdminBuffers struct {
 	staff   *scheduleAdminStaff
+	week    *scheduleAdminSchedules
 	written []int
 }
 
-func (f *scheduleAdminBuffers) SaveBufferMin(_ context.Context, accountID string, bufferMin int) (bool, error) {
+// ReplaceWeekAndBuffer is the aggregate write the use case now performs: the fake keeps the
+// same observable effects as the two calls it replaces (the buffer value, the week and the
+// replace record), so the existing assertions still mean what they meant.
+func (f *scheduleAdminBuffers) ReplaceWeekAndBuffer(_ context.Context, accountID string, entries []domain.ScheduleEntry, bufferMin *int) (bool, error) {
 	if _, found := f.staff.buffers[accountID]; !found {
 		return false, nil
 	}
-	f.written = append(f.written, bufferMin)
-	f.staff.buffers[accountID] = bufferMin
+	if bufferMin != nil {
+		f.written = append(f.written, *bufferMin)
+		f.staff.buffers[accountID] = *bufferMin
+	}
+	if f.week != nil {
+		stored := append([]domain.ScheduleEntry(nil), entries...)
+		f.week.replaces = append(f.week.replaces, scheduleReplaceCall{accountID: accountID, entries: stored})
+		f.week.week[accountID] = stored
+	}
 	return true, nil
 }
 
@@ -186,13 +197,13 @@ func newScheduleFixture(t *testing.T) *scheduleFixture {
 			domain.KindDelivery: 45,
 		}},
 	}
-	fixture.buffers = &scheduleAdminBuffers{staff: fixture.staff}
+	fixture.buffers = &scheduleAdminBuffers{staff: fixture.staff, week: fixture.schedules}
 
 	uc, err := usecase.NewScheduleAdmin(usecase.ScheduleAdminDeps{
 		Schedules: fixture.schedules,
 		Staff:     fixture.staff,
 		Profiles:  fixture.profiles,
-		Buffers:   fixture.buffers,
+		Calendar:  fixture.buffers,
 	})
 	if err != nil {
 		t.Fatalf("NewScheduleAdmin() error inesperado: %v", err)
@@ -214,7 +225,7 @@ func TestNewScheduleAdminRejectsMissingDeps(t *testing.T) {
 			Schedules: newScheduleAdminSchedules(),
 			Staff:     newScheduleAdminStaff(),
 			Profiles:  &fakeProfiles{},
-			Buffers:   &scheduleAdminBuffers{staff: newScheduleAdminStaff()},
+			Calendar:  &scheduleAdminBuffers{staff: newScheduleAdminStaff()},
 		}
 	}
 
@@ -222,7 +233,7 @@ func TestNewScheduleAdminRejectsMissingDeps(t *testing.T) {
 		"sin horarios":             func(deps *usecase.ScheduleAdminDeps) { deps.Schedules = nil },
 		"sin directorio de staff":  func(deps *usecase.ScheduleAdminDeps) { deps.Staff = nil },
 		"sin perfil de duraciones": func(deps *usecase.ScheduleAdminDeps) { deps.Profiles = nil },
-		"sin buffer":               func(deps *usecase.ScheduleAdminDeps) { deps.Buffers = nil },
+		"sin calendario":           func(deps *usecase.ScheduleAdminDeps) { deps.Calendar = nil },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
