@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/egkike/crm-ai-business/internal/db"
+	"github.com/egkike/crm-ai-business/internal/mcp"
 )
 
 // procFDs is the kernel's table of this process's open file descriptors.
@@ -157,5 +162,233 @@ func seedBusinessTimezone(t *testing.T, path, timezone string) {
 	}
 	if err := handle.Close(); err != nil {
 		t.Fatalf("cerrar la base sembrada: %v", err)
+	}
+}
+
+// mcpEnvelope is the JSON-RPC reply the composition's handler produces.
+type mcpEnvelope struct {
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Code    int64           `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	} `json:"error"`
+}
+
+// dataCode decodes error.data.code of a failed call.
+func (e mcpEnvelope) dataCode(t *testing.T) string {
+	t.Helper()
+	if e.Error == nil || len(e.Error.Data) == 0 {
+		return ""
+	}
+	var data struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(e.Error.Data, &data); err != nil {
+		t.Fatalf("error.data no es JSON: %v (%s)", err, e.Error.Data)
+	}
+	return data.Code
+}
+
+// postMCP sends one JSON-RPC message through the COMPOSED handler, exactly as a gateway
+// would: the identity travels in the header, never in the payload.
+func postMCP(t *testing.T, handler http.Handler, callerID, body string) mcpEnvelope {
+	t.Helper()
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if callerID != "" {
+		req.Header.Set(mcp.CallerIDHeader, callerID)
+	}
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /mcp = %d, se espera 200 (cuerpo: %s)", rec.Code, rec.Body.String())
+	}
+	var envelope mcpEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("la respuesta no es JSON-RPC: %v (cuerpo: %s)", err, rec.Body.String())
+	}
+	return envelope
+}
+
+// callComposedTool posts a tools/call for name with the given raw arguments.
+func callComposedTool(t *testing.T, handler http.Handler, callerID, name, arguments string) mcpEnvelope {
+	t.Helper()
+
+	return postMCP(t, handler, callerID,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"`+name+`","arguments":`+arguments+`}}`)
+}
+
+// The identifiers of the composed booking surface. The phone is the fake shape the rest of
+// the suite uses (never a real identifier: the CI forbidden-identifiers scan covers the
+// tracked tree).
+const (
+	composedOwnerPhone = "+5491100000001"
+	composedOwnerID    = "11111111-1111-4111-8111-111111111111"
+	composedStaffID    = "22222222-2222-4222-8222-222222222222"
+	composedStaffPhone = "+5491100000002"
+)
+
+// seedBookingSurface creates the migrated file at path with the profile row (business zone
+// and service_min when timezone is set) and one bookable staff account whose weekly
+// schedule covers every day, so an availability query built from "now" always has
+// something to offer.
+func seedBookingSurface(t *testing.T, path, timezone string) {
+	t.Helper()
+
+	handle, err := db.Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("db.Open(%q) error inesperado: %v", path, err)
+	}
+	defer func() {
+		if err := handle.Close(); err != nil {
+			t.Fatalf("cerrar la base sembrada: %v", err)
+		}
+	}()
+
+	if timezone != "" {
+		if _, err := handle.Exec(
+			`INSERT INTO business_profile (id, name, timezone, service_min) VALUES (1, ?, ?, 30)`,
+			"Taller Kike", timezone); err != nil {
+			t.Fatalf("sembrar el perfil con zona %q: %v", timezone, err)
+		}
+	}
+	for _, account := range []struct{ id, phone, role string }{
+		{composedOwnerID, composedOwnerPhone, "owner"},
+		{composedStaffID, composedStaffPhone, "staff"},
+	} {
+		if _, err := handle.Exec(
+			`INSERT INTO accounts (id, phone, email, role, is_active, display_name, is_bookable)
+			 VALUES (?, ?, ?, ?, 1, ?, 1)`,
+			account.id, account.phone, account.id+"@ejemplo.com", account.role, account.role); err != nil {
+			t.Fatalf("sembrar la cuenta %s: %v", account.role, err)
+		}
+	}
+	for weekday := 0; weekday <= 6; weekday++ {
+		if _, err := handle.Exec(
+			`INSERT INTO schedules (account_id, weekday, start_min, end_min) VALUES (?, ?, 0, 1440)`,
+			composedStaffID, weekday); err != nil {
+			t.Fatalf("sembrar el horario del día %d: %v", weekday, err)
+		}
+	}
+}
+
+// TestComposedBookingToolsRejectWithoutABusinessTimezone pins T4b's half of T4a's
+// contract on the REAL composition: a server with no business zone still starts, and the
+// booking tools answer ONE Spanish semantic error naming the missing configuration —
+// never a panic, never a nil dereference, never the generic internal error.
+//
+// Both shapes of "no usable zone" are pinned: a business that never configured one, and a
+// stored name this binary cannot load.
+func TestComposedBookingToolsRejectWithoutABusinessTimezone(t *testing.T) {
+	cases := []struct {
+		name     string
+		timezone string
+	}{
+		{name: "sin zona configurada"},
+		{name: "zona guardada que el binario no puede cargar", timezone: "Marte/Olympus"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "wiring.db")
+			seedBookingSurface(t, path, tc.timezone)
+			t.Setenv(db.EnvPath, path)
+
+			composed, err := buildMCPHandler(60 * time.Second)
+			if err != nil {
+				t.Fatalf("buildMCPHandler() = %v; la zona horaria del negocio no debe rehusar el arranque", err)
+			}
+
+			response := callComposedTool(t, composed.handler, composedOwnerPhone, "get_availability",
+				`{"kind":"servicio","staff_id":"`+composedStaffID+`"}`)
+			if response.Error == nil {
+				t.Fatalf("get_availability sin zona = nil error; se esperaba el rechazo semántico")
+			}
+			if response.Error.Code != -32002 {
+				t.Fatalf("code = %d, se esperaba -32002 (rechazo semántico)", response.Error.Code)
+			}
+			if code := response.dataCode(t); code != "business_timezone_missing" {
+				t.Fatalf("data.code = %q, se esperaba business_timezone_missing", code)
+			}
+			if !strings.Contains(response.Error.Message, "setup --timezone") {
+				t.Fatalf("mensaje = %q, debe nombrar la configuración que falta y su remedio", response.Error.Message)
+			}
+		})
+	}
+}
+
+// TestComposedBookingToolsServeWithAConfiguredTimezone pins the other half: once the
+// business configured its zone, the same composed server answers availability with real
+// slots. The schedule covers every day of the week, so the window the tool derives from
+// "now" always has something to offer and the test does not depend on the calendar.
+func TestComposedBookingToolsServeWithAConfiguredTimezone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wiring.db")
+	seedBookingSurface(t, path, "America/Argentina/Buenos_Aires")
+	t.Setenv(db.EnvPath, path)
+
+	composed, err := buildMCPHandler(60 * time.Second)
+	if err != nil {
+		t.Fatalf("buildMCPHandler() = %v", err)
+	}
+
+	list := postMCP(t, composed.handler, composedOwnerPhone, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	if list.Error != nil {
+		t.Fatalf("tools/list = %+v", list.Error)
+	}
+	var tools struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(list.Result, &tools); err != nil {
+		t.Fatalf("tools/list ilegible: %v (%s)", err, list.Result)
+	}
+	announced := make(map[string]bool, len(tools.Tools))
+	for _, tool := range tools.Tools {
+		announced[tool.Name] = true
+	}
+	for _, want := range []string{"get_availability", "create_booking", "cancel_booking", "reschedule_booking"} {
+		if !announced[want] {
+			t.Fatalf("tools/list = %v, falta %q", announced, want)
+		}
+	}
+
+	response := callComposedTool(t, composed.handler, composedOwnerPhone, "get_availability",
+		`{"kind":"servicio","staff_id":"`+composedStaffID+`"}`)
+	if response.Error != nil {
+		t.Fatalf("get_availability con zona configurada = %+v, se esperaba una respuesta", response.Error)
+	}
+
+	var result struct {
+		StructuredContent struct {
+			DurationMin int    `json:"duration_min"`
+			From        string `json:"from"`
+			To          string `json:"to"`
+			Staff       []struct {
+				AccountID string   `json:"account_id"`
+				Slots     []string `json:"slots"`
+			} `json:"staff"`
+			NextSlot  string `json:"next_slot"`
+			AccountID string `json:"account_id"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(response.Result, &result); err != nil {
+		t.Fatalf("result ilegible: %v (%s)", err, response.Result)
+	}
+	availability := result.StructuredContent
+	if availability.DurationMin != 30 {
+		t.Fatalf("duration_min = %d, se esperaba 30 (service_min configurado)", availability.DurationMin)
+	}
+	if len(availability.Staff) != 1 || availability.Staff[0].AccountID != composedStaffID {
+		t.Fatalf("staff = %+v, se esperaba el staff sembrado", availability.Staff)
+	}
+	if availability.NextSlot == "" || availability.AccountID != composedStaffID {
+		t.Fatalf("próximo slot = (%q, %q), el horario cubre toda la semana y debía ofrecer horarios",
+			availability.NextSlot, availability.AccountID)
 	}
 }

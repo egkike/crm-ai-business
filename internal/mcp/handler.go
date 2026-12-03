@@ -80,6 +80,12 @@ type Dependencies struct {
 	// delivery). Nil means "this handler has no alert tools"; a nil use case inside a
 	// wired set is a construction error.
 	Alerts *AlertDependencies
+
+	// Bookings carries the four RF10 appointment tools (availability, create, cancel,
+	// reschedule). Nil means "this handler has no booking tools"; a nil use case inside a
+	// wired set is a construction error. It is a whole SET because a surface that could
+	// book but never cancel would be a half-wired product.
+	Bookings *BookingDependencies
 }
 
 // NewHandler builds the /mcp handler with the F1 tool set.
@@ -98,13 +104,13 @@ func NewHandler(deps Dependencies) (http.Handler, error) {
 //
 // The default set is register_client plus, when the matching Dependencies field is
 // wired, the three RF4 catalog tools, the five RF5 ticket tools, the three RF6
-// administration tools, the six RF7 area tools and the two RF11 alert tools; the
-// composition root decides which surfaces exist in this handler, and the registry
-// decides who may see each tool. Tools are validated as a whole: a nil definition, a
-// nil handler, a partially wired catalog, ticket, workflow-administration, area or
-// alert set, or a duplicate name refuses construction, so a wiring mistake cannot
-// silently shadow a tool. The F1 core tool (register_client) is always present and
-// cannot be replaced.
+// administration tools, the six RF7 area tools, the two RF11 alert tools and the four
+// RF10 booking tools; the composition root decides which surfaces exist in this handler,
+// and the registry decides who may see each tool. Tools are validated as a whole: a nil
+// definition, a nil handler, a partially wired catalog, ticket, workflow-administration,
+// area, alert or booking set, or a duplicate name refuses construction, so a wiring
+// mistake cannot silently shadow a tool. The F1 core tool (register_client) is always
+// present and cannot be replaced.
 func NewHandlerWithTools(deps Dependencies, extra ...Tool) (http.Handler, error) {
 	if deps.CallerResolver == nil {
 		return nil, errors.New("transporte MCP: se requiere un CallerResolver")
@@ -133,14 +139,21 @@ func NewHandlerWithTools(deps Dependencies, extra ...Tool) (http.Handler, error)
 	if err != nil {
 		return nil, err
 	}
+	bookingTools, err := newBookingTools(deps.Bookings)
+	if err != nil {
+		return nil, err
+	}
 
-	tools := make([]Tool, 0, len(extra)+1+len(catalogTools)+len(ticketTools)+len(workflowAdminTools)+len(areaAdminTools)+len(alertTools))
+	count := len(extra) + 1 + len(catalogTools) + len(ticketTools) + len(workflowAdminTools) +
+		len(areaAdminTools) + len(alertTools) + len(bookingTools)
+	tools := make([]Tool, 0, count)
 	tools = append(tools, registerClientTool(deps.RegisterClient))
 	tools = append(tools, catalogTools...)
 	tools = append(tools, ticketTools...)
 	tools = append(tools, workflowAdminTools...)
 	tools = append(tools, areaAdminTools...)
 	tools = append(tools, alertTools...)
+	tools = append(tools, bookingTools...)
 
 	for _, tool := range extra {
 		// The anonymous principal exists for ONE reason: the RF3 registration

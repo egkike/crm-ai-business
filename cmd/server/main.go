@@ -333,6 +333,34 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 		return app{}, err
 	}
 
+	// The RF10 booking surface (F3 T4b): creation, cancellation, rescheduling and
+	// availability over the same repository the startup probe already uses. The business
+	// timezone is a WIRING dependency of the use case, so it is resolved here, once, from
+	// the profile row.
+	//
+	// An unconfigured zone does NOT refuse the start (T4a): the use case is built with the
+	// explicit "no zone" state and its four operations answer ONE Spanish semantic error
+	// naming the setup subcommand. That is why the composition can never hand the slot
+	// arithmetic a placeholder UTC — the state, not a default, is what travels.
+	schedules, err := repository.NewSchedulesRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	bookingsUseCase, err := usecase.NewBookings(usecase.BookingDeps{
+		Bookings:  bookings,
+		Reader:    bookings,
+		Schedules: schedules,
+		Profiles:  bookings,
+		Staff:     bookings,
+		Areas:     areas,
+		Clients:   clients,
+		Catalog:   catalogRepo,
+		Zone:      resolveBookingZone(context.Background(), bookings),
+	})
+	if err != nil {
+		return app{}, err
+	}
+
 	handler, err := mcp.NewHandler(mcp.Dependencies{
 		CallerResolver: resolver,
 		RegisterClient: registerClient,
@@ -355,6 +383,12 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 		},
 		AreaAdmin: &mcp.AreaAdminDependencies{Admin: areaAdmin},
 		Alerts:    &mcp.AlertDependencies{Pending: getPendingAlerts, MarkSent: markAlertAsSent},
+		Bookings: &mcp.BookingDependencies{
+			Availability: bookingsUseCase,
+			Create:       bookingsUseCase,
+			Cancel:       bookingsUseCase,
+			Reschedule:   bookingsUseCase,
+		},
 	})
 	if err != nil {
 		return app{}, err
@@ -417,6 +451,29 @@ func resolveBusinessTimezone(ctx context.Context, store domain.BusinessTimezoneS
 		return "", fmt.Errorf("la zona horaria guardada %q no se puede cargar con este binario", timezone)
 	}
 	return timezone, nil
+}
+
+// resolveBookingZone turns the stored business timezone into the state the booking use
+// cases carry (usecase.BusinessZone, T4b).
+//
+// It answers "not configured" for every state that cannot drive the arithmetic: no zone
+// stored, or a stored name this binary cannot load. Both are the SAME answer on purpose —
+// the booking tools have one rejection, not three — and neither is a reason to refuse the
+// start, which is T4a's contract. The startup log (logBusinessTimezone) is what tells the
+// operator which of the two happened.
+func resolveBookingZone(ctx context.Context, store domain.BusinessTimezoneStore) usecase.BusinessZone {
+	timezone, err := resolveBusinessTimezone(ctx, store)
+	if err != nil || timezone == "" {
+		return usecase.BusinessZone{}
+	}
+	location, err := time.LoadLocation(timezone)
+	if err != nil {
+		// resolveBusinessTimezone already loaded the name to classify it; a failure here
+		// would mean the zone database changed under us, so the fail-closed answer is
+		// "no zone" rather than a silent UTC.
+		return usecase.BusinessZone{}
+	}
+	return usecase.BusinessZone{Location: location, Configured: true}
 }
 
 // resolveTickInterval parses MCP_SCHEDULER_TICK: empty means the default cadence, and
