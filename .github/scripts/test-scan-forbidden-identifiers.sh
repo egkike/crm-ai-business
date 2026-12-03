@@ -49,6 +49,13 @@ indented() { printf '  %s\n' "$(assign "$1" "$2")"; } # "  KEY=value"
 commented() { printf '# %s\n' "$1"; }                 # "# KEY=value"
 squoted() { printf "%s='%s'\n" "$1" "$2"; }            # KEY='value' (no expansion)
 
+# Case entry point: every case calls this first. It truncates the capture file and
+# rebuilds $REPO from nothing (guard + harness copied in, fresh git repo, empty
+# blocklist and docs.md), so no case inherits the previous one's fixture.
+# It CONSUMES the suite-level $REPO/$OUT globals and never reassigns them; only
+# meta_begin() moves them, to $SANDBOX/meta and $SANDBOX/meta-out. Nothing restores
+# them, which is why the S9 meta-case calls meta_begin() inside a subshell: that
+# reassignment dies with the subshell and the suite's own sandbox survives.
 begin() {
   # run_guard()'s capture file: created explicitly (reviewer finding R3-001).
   : > "$OUT"
@@ -227,7 +234,9 @@ begin
 fixture '@BotFather mints the token; a bot named demo_assistant_bot is a placeholder.'
 check pass "S3: BotFather stays skipped"
 
-echo "== S11/S13: the quote edges the reviewers flagged are pinned =="
+# S11/S13 banner: four quote edges pinned (S11a, S11b, S11c, S13). The count is
+# spelled out because this suite once miscounted these edges (three vs four).
+echo "== S11/S13: four quote edges pinned (S11a, S11b, S11c, S13) =="
 
 begin
 fixture "$(assign TELEGRAM_BOT_TOKEN '"a # b')"
