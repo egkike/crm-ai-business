@@ -2026,3 +2026,65 @@ func assertPlace(t *testing.T, booking domain.Booking, address string, lat, lng 
 		t.Fatalf("coordenadas = (%v, %v), se esperaba (%v, %v)", *booking.Lat, *booking.Lng, *lat, *lng)
 	}
 }
+
+// TestCreateBookingSeparatesAnEmptyPlaceFromAFailingRead pins advisory R4-002 of the T7
+// review (review-4752ce9307f33209): the two answers a failing-or-empty read can give are
+// DIFFERENT facts about the world and must stay different error classes.
+//
+//   - "the client has no stored place" is a fact about the DATA: the pre-fill adds
+//     nothing, the request keeps what it came with, and the domain's own rejection
+//     (invalid_booking_address) answers the domicilio that arrived without an address;
+//   - a reader failure is an INFRASTRUCTURE failure: it says nothing about whether the
+//     client shared a place, so answering the semantic rejection would state a fact the
+//     repository never reported, and a caller would repeat a conversation that cannot fix
+//     a locked database. It stays an internal error, which the sanitization boundary
+//     collapses to the generic message.
+//
+// The distinction is asserted by class, never by message: both cases run over the same
+// fixture and the same request, and only the reader's answer differs.
+func TestCreateBookingSeparatesAnEmptyPlaceFromAFailingRead(t *testing.T) {
+	emptyPlace := bookDomicilioWithoutAddress(t, false)
+	brokenRead := bookDomicilioWithoutAddress(t, true)
+
+	var emptySemantic *usecase.SemanticError
+	if !errors.As(emptyPlace, &emptySemantic) {
+		t.Fatalf("sin lugar guardado: err = %v (%T), se esperaba el rechazo semántico del dominio", emptyPlace, emptyPlace)
+	}
+	if emptySemantic.Code() != domain.CodeInvalidBookingAddress {
+		t.Fatalf("sin lugar guardado: code = %q, se esperaba %q", emptySemantic.Code(), domain.CodeInvalidBookingAddress)
+	}
+
+	if brokenRead == nil {
+		t.Fatal("lectura rota: se esperaba un error, y no el éxito de un turno sin dirección")
+	}
+	var brokenSemantic *usecase.SemanticError
+	if errors.As(brokenRead, &brokenSemantic) {
+		t.Fatalf("lectura rota: err = %v, un fallo de infraestructura no es un rechazo de negocio", brokenRead)
+	}
+}
+
+// bookDomicilioWithoutAddress books a domicilio with no address over a fresh fixture,
+// with the client-place reader either answering "no stored place" or failing.
+func bookDomicilioWithoutAddress(t *testing.T, failRead bool) error {
+	t.Helper()
+
+	fixture := newBookingFixture(t)
+	if failRead {
+		fixture.addresses.readErr = errors.New("database is locked")
+	}
+
+	_, err := fixture.uc.CreateBooking(context.Background(),
+		bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+			Kind:     domain.KindOnsite,
+			StartsAt: at(9, 0),
+			StaffID:  anaStaff,
+		})
+
+	if len(fixture.addresses.readIDs) != 1 {
+		t.Fatalf("lecturas de dirección = %d, se esperaba 1 (la pre-carga consultó al cliente)", len(fixture.addresses.readIDs))
+	}
+	if len(fixture.bookings.inserted) != 0 {
+		t.Fatalf("escrituras = %d, se esperaba ninguna en ambos casos", len(fixture.bookings.inserted))
+	}
+	return err
+}

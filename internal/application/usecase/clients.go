@@ -123,6 +123,25 @@ type ClientAddressStore interface {
 	ClientAddressByID(ctx context.Context, clientID string) (ClientAddress, bool, error)
 }
 
+// ClientPlaceRegistrar is the atomic admission of the registration seam: a NEW
+// client row and the place it declared, written as ONE unit.
+//
+// It is a capability of the store, REQUIRED at construction: the wrapper refuses to be
+// built over a store that cannot admit the pair, so a wiring mistake fails at startup
+// instead of degrading the registration to two statements per request without saying
+// so. repository.ClientsRepo implements it.
+type ClientPlaceRegistrar interface {
+	// CreateClientWithAddress inserts the client row and stores place on it inside one
+	// transaction: a failure of either statement leaves NEITHER — never a registered
+	// client with no stored place, which the caller could not tell apart from a client
+	// that never shared one.
+	//
+	// A natural identifier another row owns MUST be reported as
+	// *dto.IdentifierTakenError, exactly like ClientStore.CreateClient: the registration
+	// chain renders the Spanish rejection from that type.
+	CreateClientWithAddress(ctx context.Context, client dto.NewClient, place ClientAddress) error
+}
+
 // ClientAddressReader is the read half of ClientAddressStore: the booking
 // pre-fill only ever reads, and a port that could also write would hand the
 // appointment surface a way to change a client's record.
@@ -149,6 +168,7 @@ type ClientAddressReader interface {
 type RegisterClientWithAddress struct {
 	register  *RegisterClient
 	addresses ClientAddressStore
+	registrar ClientPlaceRegistrar
 }
 
 // NewRegisterClientWithAddress wires the wrapper to the registration use case and
@@ -162,7 +182,11 @@ func NewRegisterClientWithAddress(register *RegisterClient, addresses ClientAddr
 	if addresses == nil {
 		return nil, errors.New("registro de clientes: se requiere un ClientAddressStore para la dirección del cliente")
 	}
-	return &RegisterClientWithAddress{register: register, addresses: addresses}, nil
+	registrar, atomic := addresses.(ClientPlaceRegistrar)
+	if !atomic {
+		return nil, errors.New("registro de clientes: el almacén de direcciones debe admitir el cliente y su lugar en una sola transacción")
+	}
+	return &RegisterClientWithAddress{register: register, addresses: addresses, registrar: registrar}, nil
 }
 
 // Execute is the F1 registration seam, unchanged: a caller that declares no place
@@ -181,13 +205,16 @@ func (uc *RegisterClientWithAddress) Execute(ctx context.Context, cmd dto.Regist
 //     a limiter hit, not an audit event;
 //  3. the F1 chain runs untouched (identity, budget, account collision, idempotent
 //     admission, fail-closed identifier collision);
-//  4. the place is stored on the row the chain resolved — created by this call or
+//  4. the place lands on the row the chain resolved — created by this call or
 //     already existing, because the client's latest statement about where it lives
 //     is the one the next appointment should be pre-filled with.
 //
-// A failure at step 4 is an internal one: the address write is a second statement
-// on a row that was just resolved, and the state it leaves (a registered client
-// with no stored address) is exactly the state of a client that never shared one.
+// Step 4 is ONE write on a first admission — the store admits the row and its place
+// together (ClientPlaceRegistrar, required at construction), so a failure can never
+// leave a registered client with no stored place. An idempotent admission creates
+// nothing, so there only the place moves.
+//
+// A failure in either write shape is an internal one, never a business rejection.
 func (uc *RegisterClientWithAddress) ExecuteWithAddress(
 	ctx context.Context,
 	cmd dto.RegisterClientCommand,
@@ -200,13 +227,60 @@ func (uc *RegisterClientWithAddress) ExecuteWithAddress(
 		return dto.RegisterClientResult{}, err
 	}
 
-	result, err := uc.register.Execute(ctx, cmd)
+	result, err := uc.admitWithPlace(ctx, cmd, place, uc.registrar)
 	if err != nil {
 		return dto.RegisterClientResult{}, err
 	}
+	if result.Created {
+		// One write: the row and its place are already stored.
+		return result, nil
+	}
+	return uc.storePlace(ctx, result, place)
+}
 
+// admitWithPlace runs the F1 chain over a store whose single insert owns the place.
+//
+// The chain is NOT reimplemented: it is the same RegisterClient, sharing the same
+// accounts checker, limiter and duplicate hook, with one collaborator swapped. That is
+// why the copy is taken here instead of a second admission path: the identity, the
+// budget, the collision refusals and the idempotent read must stay byte for byte what
+// they were, and the only thing this unit changes is what "create the client" means.
+func (uc *RegisterClientWithAddress) admitWithPlace(
+	ctx context.Context,
+	cmd dto.RegisterClientCommand,
+	place ClientAddress,
+	registrar ClientPlaceRegistrar,
+) (dto.RegisterClientResult, error) {
+	chain := *uc.register
+	chain.clients = placeAdmittingStore{ClientStore: uc.register.clients, place: place, registrar: registrar}
+	return chain.Execute(ctx, cmd)
+}
+
+// storePlace writes the place on a row that already exists: the idempotent admission,
+// where there is no insert to widen.
+func (uc *RegisterClientWithAddress) storePlace(
+	ctx context.Context,
+	result dto.RegisterClientResult,
+	place ClientAddress,
+) (dto.RegisterClientResult, error) {
 	if err := uc.addresses.SaveClientAddress(ctx, result.ClientID, place); err != nil {
 		return dto.RegisterClientResult{}, fmt.Errorf("registro de clientes: guardar la dirección del cliente: %w", err)
 	}
 	return result, nil
+}
+
+// placeAdmittingStore is the ClientStore decorator that turns the chain's insert into
+// the atomic admission of the row and its place. Everything else the chain asks of its
+// store — the idempotent lookup — is delegated untouched.
+type placeAdmittingStore struct {
+	ClientStore
+	place     ClientAddress
+	registrar ClientPlaceRegistrar
+}
+
+// CreateClient implements ClientStore by admitting the row and the place together.
+// The registrar keeps the conflict classification, so the chain's ErrIdentifierTaken
+// branch is reached exactly as before.
+func (s placeAdmittingStore) CreateClient(ctx context.Context, client dto.NewClient) error {
+	return s.registrar.CreateClientWithAddress(ctx, client, s.place)
 }
