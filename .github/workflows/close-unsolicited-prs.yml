@@ -86,13 +86,19 @@ jobs:
           fi
 
           matched="$(printf '%s\n' "$pulls" | awk -v sha="$HEAD_SHA" '$2 == sha { print $1 }')"
-          matched_count="$(printf '%s\n' "$matched" | grep -c . || true)"
+          # Both helpers below exist for the same reason: the fork label is attacker-controlled and
+          # the count used to need a rescue. Control characters (a newline in a branch name above
+          # all) and the '::' that starts a workflow command are neutralized before the label reaches
+          # a ::warning:: line, so a crafted branch name cannot forge an annotation; the count uses
+          # awk, already in this script, instead of a grep whose exit status had to be masked.
+          fork_label="$(printf '%s:%s' "$HEAD_OWNER" "$HEAD_BRANCH" | tr -d '\000-\037\177' | sed 's/::/#/g')"
+          matched_count="$(printf '%s\n' "$matched" | awk 'NF { count++ } END { print count + 0 }')"
           case "$matched_count" in
             1) number="$matched" ;;
             0) exit 0 ;;
             *)
               printf '::warning::%s\n' \
-                "$matched_count open pull requests for $HEAD_OWNER:$HEAD_BRANCH share head commit $HEAD_SHA; refusing to close any of them"
+                "$matched_count open pull requests for $fork_label share head commit $HEAD_SHA; refusing to close any of them"
               exit 0
               ;;
           esac
