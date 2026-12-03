@@ -73,9 +73,9 @@ excepciones en ambas direcciones. PRD 1.14.
 | T1 | S1, S2 | migración v6 + dominio: `bookings`, `schedules`, `hours_exceptions` (bloqueo/extra), minutos por clase en `business_profile`; entidades con `Validate`, ports de repositorio | 4 slices: `a81cf79` (PRD 1.14 + este doc) · `b00f4b1` (migración v6) · `aecf9eb` (entidad `Booking`) · `3d44319` (schedules, excepciones, duración efectiva, ports) |
 | T2 | S1 | cálculo de slots (dominio puro): `semanal ∪ extra − bloqueos`, `buffer_min`, duración efectiva (clase, con override del ítem); tabla de casos de borde | 3 slices: `dcc991d` (changelog 1.14 en orden) · `4766f06` (instante canónico + bound único) · `7cdc15a` (slots) |
 | T3 | S1 | use cases: crear/cancelar/reprogramar con la invariante de no-solapamiento (rechazo semántico, sin escritura), resolución por staff o por área (earliest-slot / round-robin), doble RBAC | 4 slices: `635a543` (adapter de reservas, guard en el write) · `1d60aae` (horarios y excepciones) · `b93a48c` (use cases) · `554a854` (corrección CRITICAL del review) |
-| T4 | S1, S2 | tools MCP de reservas **en tres slices**: **T4a** zona horaria del negocio en `business_profile` (migración v7, port `BusinessTimezoneStore`, adapter con upsert de la fila única, `time/tzdata` embebido, subcomando `setup --timezone=<IANA>` y resolución al arrancar) · **T4b** `get_availability`, `create_booking`, `cancel_booking`, `reschedule_booking` + wiring y `Access` por tool + `R3-cancel-readback-race` · **T4c** `list_agenda` (use case nuevo: cliente → las suyas, staff → su agenda, admin/owner → todas) + tool + RBAC | — |
-| T5 | S1 | tools de administración del staff agendable: horario semanal, ventanas extra y bloqueos (Owner/Admin, validación íntegra) | — |
-| T6 | S1 | docs (`docs/demo.md` §F3) + DoD verificado end-to-end + cierre de la fase | — |
+| T4 | S1, S2 | tools MCP de reservas **en tres slices**: **T4a** zona horaria del negocio en `business_profile` (migración v7, port `BusinessTimezoneStore`, adapter con upsert de la fila única, `time/tzdata` embebido, subcomando `setup --timezone=<IANA>` y resolución al arrancar) · **T4b** `get_availability`, `create_booking`, `cancel_booking`, `reschedule_booking` + wiring y `Access` por tool + `R3-cancel-readback-race` · **T4c** `list_agenda` (use case nuevo: cliente → las suyas, staff → su agenda, admin/owner → todas) + tool + RBAC | 3 slices: `6561d03` (T4a, #110) · `709468b` (T4b, #112) · `4bed359` (T4c, #114) |
+| T5 | S1 | tools de administración del staff agendable **en dos unidades**: **T5a** `usecase.ScheduleAdmin` (semana, excepciones con dirección explícita, orden canónico) + guard de `buffer_min` al guardar + `SaveBufferMin` + rotación por área contando sólo `activa` · **T5b** los cuatro tools MCP (Owner/Admin, doble barrera) + `R3-area-off-grid-false-slot-taken` | 2 units: `a488070` (T5a, #119) · `c48a616` (T5b, #118) |
+| T6 | S1 | docs (`docs/demo.md` §F3) + DoD verificado end-to-end + cierre de la fase | issue #122 (+ los tests de las rutas fusionadas en `32dd238`, #123) |
 
 ## Log
 
@@ -228,3 +228,35 @@ excepciones en ambas direcciones. PRD 1.14.
   - Evidencia: 8/8 paquetes con `-race`, 396 top-level PASS, 0 FAIL; `golangci-lint` 0 issues;
     RED observado en las cinco piezas (build en use case/repo/transport/composición, y 2001
     aceptado antes del fix).
+
+- **L18** — T5 entregado en **dos unidades** (~2.96k líneas en total, partido por presupuesto de
+  lente: un candidato único de ese tamaño arriesgaba `lens_context_budget_exceeded`, que es un
+  stop **terminal**): T5a `a488070` (#119, #120) y T5b `c48a616` (#118, #121). Riders verificados
+  contra el código **antes** de implementarlos (regla 14), con veredictos distintos en cada uno:
+  - **DST fall-back**: real — estaba sin pin­near (deuda L10). Se cerró con un characterization pin;
+    no hizo falta tocar producción.
+  - **`appendFragmentSlots` arranca la grilla en `max(inicio, From)`**: **OBSOLETO**. Contradice la
+    regla 5 documentada de T2 y su test ("el slot entero debe caer en la ventana pedida"); aplicarlo
+    habría ofrecido arranques fuera de grilla y chocado con el rechazo off-grid que agrega T5b. El
+    rider pedía romper el diseño: obedecerlo a ciegas era el defecto.
+  - **`R3-area-off-grid-false-slot-taken`**: real — 10:15 decía "ese horario ya está tomado" y ahora
+    son dos errores distintos (fuera de grilla vs ocupado).
+  - **`R3-rotation-counts-cancelled`**: real — la rotación cuenta sólo reservas `activa`.
+- **L19** — Cierre de F3 con **DoD verificado por un verificador independiente** (no el padre) sobre
+  `c48a616`: **6 PASS / 3 PARTIAL**, cero FAIL. Los tres PARTIAL eran falta de evidencia, no
+  defectos: las mitades estaban pinneadas y los caminos fusionados que RF10 describe no. Se
+  cerraron con cuatro tests (#123 → `32dd238`), cada uno mostrado RED por una mutación temporal de
+  producción que se revirtió, así que F3 queda en **9 PASS**. Brechas que quedan declaradas y no se
+  maquillan:
+  - **Pre-carga desde `clients.default_address`**: NO implementada (columnas diferidas en
+    `internal/db/schema.go:334-336`, nada lee `clients` para completar una reserva). RF10 la marca
+    *opcional*; va como unidad propia en el backlog.
+  - **Panel interno**: F4, no existe — la configuración del negocio (minutos por clase) se siembra
+    por SQL en la demo, igual que las cuentas en F2.
+  - **"Confirma la dirección en texto"**: lo emite Hermes; este repo congela y ecoa la dirección, que
+    es lo verificable acá.
+  - **`round-robin`** es una selección por request, no una configuración persistida del negocio.
+  - `R1-buffer-week-non-atomic` (advisory de T5a): buffer y semana son dos escrituras sin transacción
+    común; el review lo confirmó y quedó como fila de backlog con su disposición.
+- **L20** — Evidencia de los slices de cierre: los tests de las rutas fusionadas son `32dd238`
+  (#123) y este commit de docs es la unidad T6 (#122).

@@ -353,3 +353,507 @@ ni SQL, ni un deploy, ni un reinicio.
   `docs/pairing.md` §3).
 - Este guion no reemplaza la suite: `go test -race ./...` es la barra; la demo es la
   narración de lo que ya está pineado.
+
+---
+
+## Demo F3 — reservas sobre staff agendable
+
+> La fase 3 abre RF10: el staff **agendable** (`is_bookable`) con horario semanal,
+> excepciones en ambas direcciones y `buffer_min`, las tres clases de cita y la
+> invariante de **no overbooking**. Este guion recorre el ciclo completo **por el mismo
+> `/mcp` que usa Hermes** — cada llamada de abajo es la que el agente hace por chat, con
+> la identidad en `X-Caller-Id`. Las secciones de F1 y F2 siguen siendo sus demos.
+>
+> La preparación base es la de §0 de F1 (binario levantado y helper `mcp()`), más el
+> bootstrap de la zona horaria del negocio y dos siembras por SQL con el DDL canónico.
+>
+> **A diferencia de F2 §8, acá no hay captura de tráfico**: F3 no tuvo corrida de chat en
+> vivo. Lo que sigue es un script reproducible; lo que lo prueba es la suite, y el paso 8
+> cita el test de cada criterio.
+
+### 0. Preparación: zona horaria, duraciones por clase y staff agendable
+
+```bash
+# base nueva de la demo (fuera del repo)
+export MCP_DB_PATH="$(mktemp -d)/demo-f3.db"
+export MCP_REGISTRATION_RATE_LIMIT=10
+
+# compilar y arrancar
+go build -o /tmp/crm-ai-business ./cmd/server
+/tmp/crm-ai-business &          # arranca SIN zona: la resuelve al arrancar (paso 1)
+
+curl -s 127.0.0.1:3001/healthz  # {"status":"ok"}
+
+mcp() { # el helper de §0 de F1: <caller-id> <json-rpc>
+  curl -s 127.0.0.1:3001/mcp \
+    -H "Content-Type: application/json" \
+    -H "X-Caller-Id: $1" \
+    -d "$2"
+}
+call() { mcp "$1" "$2" | jq -c '.result.structuredContent'; }  # sólo el payload tipado
+```
+
+La **zona horaria** se configura primero porque es donde vive el perfil: el subcomando
+crea la fila única del `business_profile` cuando no existe, y sin fila no hay dónde
+sembrar las duraciones.
+
+```bash
+/tmp/crm-ai-business setup --timezone=America/Argentina/Buenos_Aires --business-name="Taller Demo"
+# → crm-ai-business setup: zona horaria del negocio guardada: America/Argentina/Buenos_Aires
+```
+
+`--business-name` sólo se usa al crear el perfil; sobre un perfil existente se omite y el
+nombre queda como está. La zona es **dato del negocio** (RF10), no del despliegue: no
+viaja en una variable de entorno.
+
+Lo que todavía **no tiene panel ni tool** se siembra por SQL con el DDL canónico, igual
+que las cuentas de F2 §0. El panel interno es F4 y no existe; las duraciones por clase de
+cita (`service_min`/`onsite_min`/`delivery_min`) todavía no tienen herramienta:
+
+```bash
+sqlite3 "$MCP_DB_PATH" <<'SQL'
+-- duración default de cada clase de cita (RF10): el ítem del catálogo la sobrescribe si tiene duration_min
+UPDATE business_profile SET service_min = 30, onsite_min = 45, delivery_min = 20 WHERE id = 1;
+
+-- el equipo: dueño + Santi, el staff AGENDABLE
+INSERT INTO accounts (id, phone, email, role, display_name, is_bookable) VALUES
+  ('00000000-0000-4000-8000-000000000001', '+5491100000000', 'owner@demo.local', 'owner', 'Dueño Demo', 0),
+  ('00000000-0000-4000-8000-000000000002', '+5491155500002', 'santi@demo.local', 'staff', 'Santi Staff', 1);
+SQL
+```
+
+Si ya corriste §0 de F2 sobre esta misma base, las dos cuentas existen y el `INSERT` choca
+con el índice único del email: alcanza con
+`UPDATE accounts SET is_bookable = 1 WHERE id = '00000000-0000-4000-8000-000000000002';`.
+
+Los clientes entran por el loop público de F1 §2 (no se siembran: el registro por canal es
+el camino real, RF3):
+
+```bash
+call "+5491155500001" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"register_client","arguments":{"display_name":"Ana Demo"}}}'
+call "+5491155500003" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"register_client","arguments":{"display_name":"Bruno Demo"}}}'
+```
+
+Esperado: `created: true` y el UUID interno de cada cliente, que es el valor que las
+secciones siguientes usan donde dice `<uuid de Ana>` / `<uuid de Bruno>`.
+
+### 1. Sin zona horaria los tools de reservas rechazan (fail-closed)
+
+El proceso arrancado en el paso 0 leyó la zona **al arrancar**, y en ese momento la columna
+estaba en NULL. Su línea de arranque lo dijo:
+
+```text
+crm-ai-business: el negocio no tiene zona horaria configurada; los tools de reservas rechazarán hasta que se ejecute `crm-ai-business setup --timezone=<IANA>`
+```
+
+Un cliente pide disponibilidad igual — el servidor **no** se cae por esto (tickets,
+catálogo y alertas no dependen de la zona), pero la superficie de reservas sí rechaza:
+
+```bash
+mcp "+5491155500001" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_availability","arguments":{"kind":"servicio","staff_id":"00000000-0000-4000-8000-000000000002","from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+```
+
+Esperado:
+
+```json
+{"jsonrpc":"2.0","id":3,"error":{"code":-32002,
+  "message":"el negocio no tiene configurada una zona horaria válida: ejecutá `crm-ai-business setup --timezone=<IANA>` para configurarla y volvé a intentar.",
+  "data":{"code":"business_timezone_missing"}}}
+```
+
+El rechazo es el mismo en los cinco tools de reserva (`get_availability`,
+`create_booking`, `cancel_booking`, `reschedule_booking`, `list_agenda`): una sola frase
+para los cinco, y nombra el remedio porque la única otra señal del operador es este error.
+El RBAC se decide **antes**, así que un caller sin rol no aprende nada de la configuración.
+
+El remedio ya se corrió en el paso 0, sobre la base (si no lo corriste, es este el
+momento: `/tmp/crm-ai-business setup --timezone=America/Argentina/Buenos_Aires`). Lo que
+falta es que el proceso lo lea: la zona es dependencia del caso de uso y se resuelve al
+arrancar.
+
+```bash
+kill %1; /tmp/crm-ai-business &
+# → crm-ai-business: zona horaria del negocio: America/Argentina/Buenos_Aires
+```
+
+La misma clienta, ahora con la superficie operativa (su agenda del día, todavía vacía):
+
+```bash
+call "+5491155500001" '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_agenda","arguments":{"from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+# → {"from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z","entries":[]}
+```
+
+Los dos extremos son **medianoches del negocio**, no del UTC: la ventana que se lee son los
+días que el negocio vive (`2026-12-09` en `America/Argentina/Buenos_Aires` = `03:00Z`).
+
+### 2. El staff agendable y su horario semanal (owner)
+
+`set_staff_schedule` recibe la semana **completa**: lo que no está en la lista se borra, y
+el payload entero se valida antes de escribir. Los minutos son desde la medianoche
+(9:00 = 540, 13:00 = 780) y el buffer es el traslado/preparación entre turnos:
+
+```bash
+call "+5491100000000" '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"set_staff_schedule","arguments":{
+  "staff_id":"00000000-0000-4000-8000-000000000002",
+  "buffer_min":30,
+  "windows":[
+    {"weekday":1,"start_min":540,"end_min":780},
+    {"weekday":2,"start_min":540,"end_min":780},
+    {"weekday":3,"start_min":540,"end_min":780},
+    {"weekday":4,"start_min":540,"end_min":780},
+    {"weekday":5,"start_min":540,"end_min":780}]}}}'
+```
+
+Esperado (forma del wire):
+
+```json
+{"staff_id":"00000000-0000-4000-8000-000000000002","buffer_min":30,
+ "windows":[{"weekday":1,"start_min":540,"end_min":780},{"weekday":2,"start_min":540,"end_min":780},
+            {"weekday":3,"start_min":540,"end_min":780},{"weekday":4,"start_min":540,"end_min":780},
+            {"weekday":5,"start_min":540,"end_min":780}],
+ "exceptions":[]}
+```
+
+La lectura devuelve exactamente la semana, el buffer y las excepciones vigentes:
+
+```bash
+call "+5491100000000" '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_staff_schedule","arguments":{"staff_id":"00000000-0000-4000-8000-000000000002"}}}'
+# → la misma forma, con "exceptions":[] hasta el paso 7
+```
+
+Estos cuatro tools de administración son de **owner/admin** y de nadie más: el staff que
+trabaja la agenda no ve `set_staff_schedule` en su `tools/list`, y si la llama igual el
+transporte la rechaza antes de ejecutar el handler:
+
+```bash
+mcp "+5491155500002" '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"set_staff_schedule","arguments":{"staff_id":"00000000-0000-4000-8000-000000000002","windows":[]}}}'
+# → -32000, data.code = "role_not_allowed", "tu rol no permite usar esta herramienta."
+```
+
+El buffer de 30 no toca la grilla de un día vacío (los slots del paso 3 lo confirman): infla
+**cada reserva** 30 minutos de cada lado, lo que da exactamente **un** buffer entre dos
+turnos consecutivos. Su efecto se mide en el paso 3 con una reserva que termina a las
+10:00.
+
+### 3. La disponibilidad: la grilla, el ítem que manda y el buffer
+
+Primero el ítem del catálogo que **sobrescribe** la duración de su clase (RF10: «el ítem
+manda si está cargado; sin él, manda la clase»):
+
+```bash
+call "+5491100000000" '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"create_catalog_item","arguments":{"kind":"servicio","name":"Reparación de heladera","description":"Asistencia en el domicilio del cliente","use_cases":"heladeras y freezers que no enfrían","limitations":"no cubre equipos en garantía del fabricante","price_cents":1500000,"duration_min":45}}}'
+```
+
+Esperado: el ítem con `"duration_min":45` y su `id` — el valor de `<ítem de 45>` abajo.
+
+Día de la demo: **miércoles 2026-12-09**, ventana `03:00Z` → `03:00Z` del día siguiente
+(medianoche local con `America/Argentina/Buenos_Aires`, UTC−3).
+
+```bash
+# sin ítem: la duración es la de la clase (service_min = 30)
+call "+5491155500001" '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_availability","arguments":{"kind":"servicio","staff_id":"00000000-0000-4000-8000-000000000002","from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+```
+
+Esperado (forma del wire): `"duration_min":30` y la grilla cada 30 minutos desde el
+inicio de la ventana semanal, de 9:00 a 12:30 local:
+
+```json
+{"duration_min":30,"from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z",
+ "staff":[{"account_id":"00000000-0000-4000-8000-000000000002",
+           "slots":["2026-12-09T12:00:00.000Z","2026-12-09T12:30:00.000Z","2026-12-09T13:00:00.000Z",
+                    "2026-12-09T13:30:00.000Z","2026-12-09T14:00:00.000Z","2026-12-09T14:30:00.000Z",
+                    "2026-12-09T15:00:00.000Z","2026-12-09T15:30:00.000Z"]}],
+ "next_slot":"2026-12-09T12:00:00.000Z","account_id":"00000000-0000-4000-8000-000000000002"}
+```
+
+```bash
+# con el ítem: 45 minutos, y la grilla arranca cada 45
+call "+5491155500001" '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"get_availability","arguments":{"kind":"servicio","catalog_item_id":"<ítem de 45>","staff_id":"00000000-0000-4000-8000-000000000002","from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+# → "duration_min":45 y slots 9:00, 9:45, 10:30, 11:15, 12:00 locales (12:00Z, 12:45Z, 13:30Z, 14:15Z, 15:00Z):
+#   12:45 no entra, porque terminaría 13:30, después del cierre
+```
+
+Ahora el buffer, con una reserva que **termina a las 10:00**. Bruno toma las 9:00 (la
+llamada es la del paso 4; acá se ejecuta para tener qué medir):
+
+```bash
+call "+5491155500003" '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"create_booking","arguments":{"kind":"servicio","starts_at":"2026-12-09T12:00:00.000Z","staff_id":"00000000-0000-4000-8000-000000000002","notes":"primer turno"}}}'
+call "+5491155500001" '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_availability","arguments":{"kind":"servicio","staff_id":"00000000-0000-4000-8000-000000000002","from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+```
+
+Esperado: `"slots":["2026-12-09T13:30:00.000Z","2026-12-09T14:00:00.000Z","2026-12-09T14:30:00.000Z","2026-12-09T15:00:00.000Z","2026-12-09T15:30:00.000Z"]`
+— **ningún turno antes de las 10:30** (criterio 2; el vector está pineado en
+`internal/domain/slots_test.go:154` con la misma reserva 9:00–10:00 y `buffer_min=30`).
+
+Con el buffer ya medido, el dueño lo baja a 0 para ver la **grilla pura** del criterio 1
+(las mismas cinco ventanas, `buffer_min: 0`), y Ana toma las 10:00:
+
+```bash
+call "+5491100000000" '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"set_staff_schedule","arguments":{
+  "staff_id":"00000000-0000-4000-8000-000000000002","buffer_min":0,
+  "windows":[{"weekday":1,"start_min":540,"end_min":780},{"weekday":2,"start_min":540,"end_min":780},
+             {"weekday":3,"start_min":540,"end_min":780},{"weekday":4,"start_min":540,"end_min":780},
+             {"weekday":5,"start_min":540,"end_min":780}]}}}'
+
+call "+5491155500001" '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"create_booking","arguments":{"kind":"servicio","starts_at":"2026-12-09T13:00:00.000Z","staff_id":"00000000-0000-4000-8000-000000000002","notes":"heladera en el patio"}}}'
+
+call "+5491155500001" '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"get_availability","arguments":{"kind":"servicio","staff_id":"00000000-0000-4000-8000-000000000002","from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+```
+
+Esperado: `"slots":["2026-12-09T13:30:00.000Z","2026-12-09T14:00:00.000Z","2026-12-09T14:30:00.000Z","2026-12-09T15:00:00.000Z","2026-12-09T15:30:00.000Z"]`
+— **10:00 no aparece y 10:30 sí** (criterio 1). La lista coincide con la del buffer por
+casualidad del día: Bruno ocupa 9:00–10:00 y Ana 10:00–10:30, así que el primer hueco es
+10:30 en los dos casos. Los dos hechos son distintos y el paso 8 cita el vector exacto de
+cada uno.
+
+### 4. El alta: la duración la decide el negocio, el fin no se envía
+
+`create_booking` recibe el **inicio** y nada más del horario: el fin se deriva de la
+duración resuelta (ítem si lo tiene, si no la clase). La clase decide además la dirección
+(obligatoria en `domicilio` y `delivery`, prohibida en `servicio`) y el cliente no manda
+`client_id`: su identidad es la reserva.
+
+Las altas del paso 3 tienen esta forma (la de Ana, la de las 10:00):
+
+```json
+{"id":"<reserva de Ana>","client_id":"<uuid de Ana>","account_id":"00000000-0000-4000-8000-000000000002",
+ "kind":"servicio","starts_at":"2026-12-09T13:00:00.000Z","ends_at":"2026-12-09T13:30:00.000Z",
+ "state":"activa","address":"","lat":null,"lng":null,"catalog_item_id":"","notes":"heladera en el patio",
+ "duration_min":30}
+```
+
+`state: "activa"` es lo que ocupa el horario; `address` vacía y `lat`/`lng` en `null` porque
+un `servicio` se atiende en el negocio. `duration_min` es la duración resuelta, la misma con
+la que se calculó el slot.
+
+Y el mismo horario pedido por **otro cliente** — Bruno, que ya tiene su turno de las 9:00 —
+se rechaza sin escribir nada:
+
+```bash
+mcp "+5491155500003" '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"create_booking","arguments":{"kind":"servicio","starts_at":"2026-12-09T13:00:00.000Z","staff_id":"00000000-0000-4000-8000-000000000002"}}}'
+```
+
+Esperado:
+
+```json
+{"jsonrpc":"2.0","id":16,"error":{"code":-32002,
+  "message":"ese horario ya está tomado: elegí otro horario disponible.",
+  "data":{"code":"booking_slot_taken"}}}
+```
+
+Nada quedó escrito: la verificación de solapamiento **es** la sentencia de inserción
+(`INSERT … WHERE NOT EXISTS` sobre las filas `activa` de ese staff, en
+`internal/repository/bookings.go`), así que no hay lectura previa que perder una carrera:
+dos requests concurrentes del mismo slot dejan una fila y un error semántico. La agenda de
+§6 muestra las mismas filas antes y después del rechazo.
+
+### 5. Cancelar libera el slot; reprogramar deja historia
+
+```bash
+# Ana cancela su turno de las 10:00
+mcp "+5491155500001" '{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"cancel_booking","arguments":{"booking_id":"<reserva de Ana>"}}}'
+# → la misma reserva con "state":"cancelada"; cancelar una ya cancelada devuelve la misma fila (reintento seguro)
+
+# el slot vuelve a estar disponible
+call "+5491155500001" '{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"get_availability","arguments":{"kind":"servicio","staff_id":"00000000-0000-4000-8000-000000000002","from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+# → 13:00Z (10:00 local) vuelve a estar en "slots" (criterio 9)
+```
+
+Reprogramar **no edita** la fila: la supersede y crea una nueva activa, con la misma
+identidad (cliente, staff, clase, dirección, ítem) y la misma duración.
+
+```bash
+# Bruno mueve su turno de las 9:00 a las 11:00
+mcp "+5491155500003" '{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"reschedule_booking","arguments":{"booking_id":"<reserva de Bruno>","starts_at":"2026-12-09T14:00:00.000Z"}}}'
+# → fila NUEVA, "state":"activa", 14:00Z–14:30Z, con las notas del turno original
+
+# la agenda del dueño muestra la historia completa del día
+call "+5491100000000" '{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"list_agenda","arguments":{"from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+```
+
+Esperado (compactado): tres filas ordenadas por inicio — cada entrada trae además los
+campos de una reserva (§4); acá se muestran los que distinguen a las tres:
+
+```json
+{"from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z",
+ "entries":[
+  {"starts_at":"2026-12-09T12:00:00.000Z","ends_at":"2026-12-09T13:00:00.000Z","state":"reprogramada","day":"2026-12-09"},
+  {"starts_at":"2026-12-09T13:00:00.000Z","ends_at":"2026-12-09T13:30:00.000Z","state":"cancelada","day":"2026-12-09"},
+  {"starts_at":"2026-12-09T14:00:00.000Z","ends_at":"2026-12-09T14:30:00.000Z","state":"activa","day":"2026-12-09"}]}
+```
+
+La fila vieja de Bruno queda como **historia** (`reprogramada`) y no se puede volver a
+tocar: cancelarla o reprogramarla se rechaza con `booking_not_active`. Solo `activa` ocupa
+el horario y solo `activa` se mueve, así que el slot anterior queda libre de verdad.
+
+### 6. La agenda es por rol, y el wire no la ensancha
+
+```bash
+# la clienta ve sólo lo suyo: su reserva cancelada
+call "+5491155500001" '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"list_agenda","arguments":{"from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+# → entries: 1 (la cancelada de las 10:00)
+
+# Bruno ve también sólo lo suyo: su reprogramada y su activa
+call "+5491155500003" '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"list_agenda","arguments":{"from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+# → entries: 2
+
+# el staff lee su agenda completa (las tres filas de su día)
+call "+5491155500002" '{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"list_agenda","arguments":{"from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+# → entries: 3
+
+# el dueño lee todo el negocio (acá, las mismas tres)
+call "+5491100000000" '{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"list_agenda","arguments":{"from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+# → entries: 3
+```
+
+Pedir una agenda que no es la propia es un **rechazo**, nunca una lista vacía (una lista
+vacía se leería como «no tenés nada» y susurraría cómo es la agenda ajena):
+
+```bash
+# la clienta nombra a otro cliente
+mcp "+5491155500001" '{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"list_agenda","arguments":{"client_id":"<uuid de Bruno>","from":"2026-12-09T03:00:00.000Z","to":"2026-12-10T03:00:00.000Z"}}}'
+# → -32002, data.code = "role_not_allowed", "solo podés consultar tu propia agenda."
+
+# el staff no puede nombrar otro staff ni filtrar por cliente: la misma frase
+mcp "+5491155500002" '{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"list_agenda","arguments":{"client_id":"<uuid de Ana>"}}}'
+# → -32002, data.code = "role_not_allowed"
+
+# el dueño con dos filtros: no elige uno en silencio, rechaza
+mcp "+5491100000000" '{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"list_agenda","arguments":{"staff_id":"00000000-0000-4000-8000-000000000002","client_id":"<uuid de Ana>"}}}'
+# → -32002, data.code = "invalid_booking_reference",
+#   "indicá el staff o el cliente, no los dos: elegí un solo filtro para la agenda."
+```
+
+### 7. Administración del calendario y el borde del área
+
+El horario semanal es de lunes a viernes, así que el **sábado 2026-12-12** no ofrece nada:
+
+```bash
+call "+5491155500001" '{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"get_availability","arguments":{"kind":"servicio","staff_id":"00000000-0000-4000-8000-000000000002","from":"2026-12-12T03:00:00.000Z","to":"2026-12-13T03:00:00.000Z"}}}'
+# → "staff":[{"account_id":"…0002","slots":[]}], "next_slot":"", "account_id":""
+```
+
+Una **ventana extra** abre un rango que el semanal no cubría (un sábado especial):
+
+```bash
+call "+5491100000000" '{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"add_hours_exception","arguments":{"staff_id":"00000000-0000-4000-8000-000000000002","kind":"extra","start_date":"2026-12-12","end_date":"2026-12-12","start_min":600,"end_min":840}}}'
+# → la excepción con su id: {"id":"<id del extra>","kind":"extra","start_date":"2026-12-12","end_date":"2026-12-12","start_min":600,"end_min":840}
+
+call "+5491155500001" '{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"get_availability","arguments":{"kind":"servicio","staff_id":"00000000-0000-4000-8000-000000000002","from":"2026-12-12T03:00:00.000Z","to":"2026-12-13T03:00:00.000Z"}}}'
+# → 10:00 … 13:30 locales (13:00Z … 16:30Z), y nada fuera de 10–14
+```
+
+Un **bloqueo** sobre la misma ventana la cierra: el disponible de un día es
+`semanal ∪ extras − bloqueos`, y ante solapamiento **el bloqueo gana**.
+
+```bash
+call "+5491100000000" '{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"add_hours_exception","arguments":{"staff_id":"00000000-0000-4000-8000-000000000002","kind":"bloqueo","start_date":"2026-12-12","end_date":"2026-12-12","start_min":600,"end_min":840}}}'
+call "+5491155500001" '{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"get_availability","arguments":{"kind":"servicio","staff_id":"00000000-0000-4000-8000-000000000002","from":"2026-12-12T03:00:00.000Z","to":"2026-12-13T03:00:00.000Z"}}}'
+# → "slots":[]
+
+# sacar el bloqueo devuelve la ventana extra (que sigue configurada)
+call "+5491100000000" '{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"remove_hours_exception","arguments":{"staff_id":"00000000-0000-4000-8000-000000000002","exception_id":"<id del bloqueo>"}}}'
+# → {"exception_id":"<id del bloqueo>"}
+
+# el calendario completo del staff, tal como quedó
+call "+5491100000000" '{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"list_staff_schedule","arguments":{"staff_id":"00000000-0000-4000-8000-000000000002"}}}'
+# → buffer_min 0, las cinco ventanas semanales y la excepción extra del sábado
+```
+
+Y el borde del **área**: cuando el cliente no nombra a nadie, un área con staff agendable
+elige por él (earliest-slot, el default).
+
+```bash
+call "+5491100000000" '{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"create_area","arguments":{"name":"Taller"}}}'
+# → {"id":"<uuid del área>","name":"Taller","members":[]}
+call "+5491100000000" '{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"assign_area_staff","arguments":{"area":"Taller","account_id":"00000000-0000-4000-8000-000000000002"}}}'
+# → members: [{"account_id":"00000000-0000-4000-8000-000000000002","name":"Santi Staff"}]
+```
+
+La clienta pide un técnico a su casa sin nombrar a nadie: la reserva se crea con
+`kind=domicilio`, la dirección del cliente y el staff del área, y la ubicación compartida
+queda **congelada** en la fila (la live location no se almacena):
+
+```bash
+call "+5491155500001" '{"jsonrpc":"2.0","id":37,"method":"tools/call","params":{"name":"create_booking","arguments":{"kind":"domicilio","starts_at":"2026-12-09T12:00:00.000Z","area":"Taller","address":"Av. Siempreviva 742","lat":-34.6037,"lng":-58.3816,"notes":"timbre rojo"}}}'
+# → kind "domicilio", account_id el staff agendable del área, address "Av. Siempreviva 742",
+#   lat/lng congeladas, ends_at 12:45Z: la duración es la de la clase (onsite_min = 45), no 30
+```
+
+Ahora las dos respuestas que **no** son la misma, y por eso `data.code` es distinto:
+
+```bash
+# 10:15 no está en la grilla de 30 minutos: no lo ocupa nadie, nunca se ofreció
+mcp "+5491155500001" '{"jsonrpc":"2.0","id":38,"method":"tools/call","params":{"name":"create_booking","arguments":{"kind":"servicio","starts_at":"2026-12-09T13:15:00.000Z","area":"Taller"}}}'
+```
+
+Esperado:
+
+```json
+{"jsonrpc":"2.0","id":38,"error":{"code":-32002,
+  "message":"ese horario no está en la grilla de atención del área \"Taller\": no coincide con ningún horario que el staff ofrezca. Consultá get_availability para ver los horarios disponibles y elegí uno de esa lista.",
+  "data":{"code":"booking_slot_off_grid"}}}
+```
+
+```bash
+# 11:00 sí está en la grilla, pero la ocupa un turno activo: otro hecho, otra respuesta
+mcp "+5491155500001" '{"jsonrpc":"2.0","id":39,"method":"tools/call","params":{"name":"create_booking","arguments":{"kind":"servicio","starts_at":"2026-12-09T14:00:00.000Z","area":"Taller"}}}'
+```
+
+Esperado:
+
+```json
+{"jsonrpc":"2.0","id":39,"error":{"code":-32002,
+  "message":"ese horario ya está tomado: ningún staff del área \"Taller\" está libre a esa hora.",
+  "data":{"code":"booking_slot_taken"}}}
+```
+
+El primer mensaje manda a leer la disponibilidad; el segundo, a elegir otra hora. Y el
+borde de grilla existe en el camino **por área**: cuando el cliente nombra al `staff_id`, la
+elección es suya y el horario se acepta si está libre — el horario gobierna qué se
+**ofrece**, no qué se acepta.
+
+### 8. Lo que esta demo prueba
+
+| # | Criterio de aceptación (RF10) | Veredicto y evidencia | En la demo |
+|---|---|---|---|
+| 1 | 10:00 bloqueado / 10:30 sí | PASS — `internal/domain/slots_test.go:135` (vector exacto), `internal/application/usecase/bookings_test.go:1050` | paso 3 |
+| 2 | buffer 30, reserva hasta 10:00 → nada antes de 10:30 | PASS — `slots_test.go:154`, `bookings_test.go:1080` | paso 3 |
+| 3 | ítem 45 gana; sin duración → 30 | PASS — `bookings_test.go:426`, `:1115`; resolución en `internal/application/usecase/bookings.go:705-729` | paso 3 |
+| 4 | sábado extra 10–14 sólo ahí; extra tapado por bloqueo = nada | PASS — `slots_test.go:217`, `:232` | paso 7 |
+| 5 | mismo slot, otro cliente → rechazo y nada escrito | PASS — `internal/repository/bookings_test.go:239`, `:360` (race 3×), `bookings_test.go:494`, `internal/mcp/bookings_test.go:553` | paso 4 |
+| 6 | área → próximo slot + `domicilio` con dirección | PASS — `internal/mcp/bookings_test.go:1500` (fusión: asigna el miembro que ofreció el slot) | paso 7 |
+| 7 | delivery: `delivery_min` + ítem como contexto | PASS — `internal/mcp/bookings_test.go:1390` | — (sólo suite) |
+| 8 | ubicación congelada + base para confirmar dirección | PASS en el borde de los tools — `internal/mcp/bookings_test.go:1582`, `internal/repository/bookings_test.go:160`; la frase la emite Hermes | paso 7 (la dirección y las coordenadas; la frase no es de este repo) |
+| 9 | cancelar libera el slot | PASS — `slots_test.go:304`, `internal/repository/bookings_test.go:407`, `internal/mcp/bookings_test.go:740` | paso 5 |
+
+Esta tabla **es** la evidencia del DoD de F3: los criterios y su veredicto vienen de la
+verificación independiente sobre `main` (`c48a616`) y de los tests de fusión que cerraron
+los tres PARTIAL (`#124`, `32dd238`). El guion de arriba es la narración; el veredicto lo
+sostiene el test que se cita, no la corrida.
+
+### Notas de honestidad (F3)
+
+- **`clients.default_address` no existe.** Las columnas siguen en la lista de diferidas
+  (`internal/db/schema.go:331`) y el DDL de `clients` no las tiene
+  (`internal/db/schema.go:334`), así que la dirección viaja **siempre** como argumento de
+  `create_booking` (§7). La pre-carga «desde el cliente» que describe RF10 todavía no tiene
+  columna donde vivir, y por eso la demo no la muestra.
+- **El panel interno es F4: nada de esta demo es «desde el panel».** Las duraciones por
+  clase de cita (`service_min`/`onsite_min`/`delivery_min`) no tienen tool ni panel
+  todavía: se siembran por SQL con el DDL canónico, exactamente como las cuentas de F2 §0
+  (§0 de este guion). Cuando llegue F4, el formulario del panel escribe las mismas columnas
+  y la siembra por SQL queda sólo como bootstrap.
+- **«Confirmá la dirección en texto» es comportamiento de Hermes, no de este repo.** Lo que
+  la CRM hace con la ubicación es congelarla en la fila (`bookings.address`, `lat`, `lng`) y
+  devolverla en cada lectura; la frase que confirma con el cliente la emite el agente. La
+  live location de WhatsApp no se almacena.
+- **No hubo corrida de chat en vivo para F3**: no existe el equivalente de la captura de
+  tráfico de F2 §8, y no se inventó una. Este guion es un **script reproducible**: cada
+  respuesta de arriba está rotulada como forma del wire y los números que importan los pinea
+  la suite (paso 8). Donde F2 dice «en esta corrida», F3 no puede decir nada equivalente.
+- **RF10 no se barre completo en esta demo.** El camino `delivery` (criterio 7) queda
+  fuera: lo pinea la suite. Y el rechazo de grilla (`booking_slot_off_grid`) sólo existe en
+  el camino **por área**: el caso de uso documenta que, cuando el caller nombra el
+  `staff_id`, la elección es suya y el horario se acepta si está libre. La demo no reemplaza
+  la suite: `go test -race ./...` es la barra.
