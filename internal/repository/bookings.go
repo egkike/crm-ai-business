@@ -69,15 +69,25 @@ WHERE NOT EXISTS (
 	// authorize an operation (a client may only touch its own booking).
 	selectBookingByID = `SELECT ` + bookingColumns + ` FROM bookings WHERE id = ?`
 
-	// cancelBookingActive moves an ACTIVE booking to 'cancelada' and frees its
-	// window. The `state = 'activa'` predicate is the guard the port demands: a
-	// 'reprogramada' row is history and is NEVER rewritten into a cancellation (a
-	// superseded row cannot be resurrected, not even to be cancelled), and an
-	// already-cancelled row is left as it is.
-	cancelBookingActive = `
+	// cancelBookingCancelled moves an ACTIVE booking to 'cancelada', frees its
+	// window and RETURNS the row the write produced. The `state = 'activa'`
+	// predicate is the guard the port demands: a 'reprogramada' row is history and is
+	// NEVER rewritten into a cancellation (a superseded row cannot be resurrected,
+	// not even to be cancelled), and an already-cancelled row is left as it is.
+	//
+	// RETURNING is what makes the answer atomic (rider R3-cancel-readback-race,
+	// review-69e9947ad3130528): the row the caller is told it cancelled is emitted by
+	// the statement that cancelled it, so no concurrent reschedule can slip between
+	// the write and the read and hand the caller somebody else's row. Reading it back
+	// with a second statement — inside a transaction or not — answers "the row as it is
+	// NOW", which is a different question; a transaction would only shrink the window,
+	// never close it (RescheduleBooking's own transaction can still land right after
+	// the commit).
+	cancelBookingCancelled = `
 UPDATE bookings
 SET state = 'cancelada', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = ? AND state = 'activa'`
+WHERE id = ? AND state = 'activa'
+RETURNING ` + bookingColumns
 
 	// supersedeBooking moves the ACTIVE row to 'reprogramada' keeping its original
 	// window. Guarded for the same reason: history is not rescheduled twice.
@@ -241,19 +251,29 @@ func (r *BookingsRepo) InsertBooking(ctx context.Context, booking domain.Booking
 	return nil
 }
 
-// CancelBooking marks an ACTIVE booking as 'cancelada' and returns the row as it is
-// stored afterwards.
+// CancelBooking marks an ACTIVE booking as 'cancelada' and returns the row its own
+// write produced, in ONE statement (rider R3-cancel-readback-race): the caller never
+// learns about a row a competing reschedule changed after the cancellation.
 //
 // Cancelling an already-cancelled booking is success and changes nothing (a retry
 // over a flaky channel must not read a failure); a 'reprogramada' row is history and
 // is returned untouched, because the guard never rewrites it. found=false means no
 // booking carries that id.
+//
+// When the guarded statement produces no row, nothing was written — the id is unknown
+// or the row is not active — and the read that answers which one is safe precisely
+// because this call wrote nothing. That branch is the only place this method reads
+// after writing, and it decides an answer about a row it did not touch.
 func (r *BookingsRepo) CancelBooking(ctx context.Context, id string) (domain.Booking, bool, error) {
 	if strings.TrimSpace(id) == "" {
 		return domain.Booking{}, false, errors.New("repositorio de reservas: se requiere el id de la reserva a cancelar")
 	}
 
-	if _, err := r.db.ExecContext(ctx, cancelBookingActive, id); err != nil {
+	cancelled, err := scanBooking(r.db.QueryRowContext(ctx, cancelBookingCancelled, id))
+	if err == nil {
+		return cancelled, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
 		return domain.Booking{}, false, fmt.Errorf("repositorio de reservas: cancelar la reserva: %w", err)
 	}
 	return r.BookingByID(ctx, id)

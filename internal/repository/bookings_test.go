@@ -997,3 +997,72 @@ func TestBusinessTimezoneRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+// seedSupersedeTrigger installs the "another writer superseded this row right after
+// you touched it" trigger: whenever a row goes active → cancelada, the row is
+// immediately rewritten as the history row a reschedule leaves behind (state
+// 'reprogramada', the ORIGINAL window replaced by the new one). It is the effect a
+// concurrent RescheduleBooking has on the row, reproduced inside the same
+// connection.
+//
+// It models the interleaving and nothing else: SQLite triggers cannot open a second
+// connection, and a goroutine-based test would only fail when the race happens to
+// land — flaky evidence is not evidence. What this pins is the port's guarantee that
+// the row the caller is told it cancelled is the row the cancel itself wrote.
+func seedSupersedeTrigger(t *testing.T, handle *sql.DB, bookingID string) {
+	t.Helper()
+
+	statement := `
+CREATE TRIGGER bookings_superseded_right_after_cancel
+AFTER UPDATE ON bookings
+FOR EACH ROW
+WHEN NEW.id = '` + bookingID + `' AND NEW.state = 'cancelada' AND OLD.state = 'activa'
+BEGIN
+    UPDATE bookings
+    SET state = 'reprogramada',
+        starts_at = '2026-03-02T15:00:00.000Z',
+        ends_at = '2026-03-02T15:30:00.000Z'
+    WHERE id = NEW.id;
+END`
+	if _, err := handle.Exec(statement); err != nil {
+		t.Fatalf("sembrar el disparador de la carrera: %v", err)
+	}
+}
+
+// TestCancelBookingReadbackIsAtomic pins the backlog rider R3-cancel-readback-race
+// (review-69e9947ad3130528): the guarded UPDATE and the readback that answers the
+// caller must be one unit of work. With two statements, a concurrent reschedule that
+// lands between them changes the row the caller is told it cancelled — the client
+// reads "cancelled" and the payload says 'reprogramada' with somebody else's window.
+func TestCancelBookingReadbackIsAtomic(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(60), name: "Ana", bookable: true})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(901), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(10, 0), endsAt: instant(10, 30),
+	})
+	seedSupersedeTrigger(t, handle, uuid(901))
+
+	cancelled, found, err := repo.CancelBooking(ctx, uuid(901))
+	if err != nil {
+		t.Fatalf("CancelBooking() error inesperado: %v", err)
+	}
+	if !found {
+		t.Fatal("CancelBooking() = found=false, la reserva existe")
+	}
+	if cancelled.ID != uuid(901) {
+		t.Fatalf("id devuelto = %q, se esperaba la reserva cancelada %q", cancelled.ID, uuid(901))
+	}
+	if cancelled.State != domain.BookingStateCancelled {
+		t.Fatalf("estado devuelto = %q, se esperaba 'cancelada': el caller leyó una fila que no es la que su escritura produjo",
+			cancelled.State)
+	}
+	if cancelled.StartsAt != instant(10, 0) || cancelled.EndsAt != instant(10, 30) {
+		t.Fatalf("ventana devuelta = (%q, %q), se esperaba la ventana cancelada (%q, %q)",
+			cancelled.StartsAt, cancelled.EndsAt, instant(10, 0), instant(10, 30))
+	}
+}
