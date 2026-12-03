@@ -615,3 +615,54 @@ type BookingProfileStore interface {
 	// EffectiveDuration before calling.
 	SaveKindMinutes(ctx context.Context, kindMinutes map[BookingKind]int) error
 }
+
+// BusinessTimezoneStore is the driven port of the business timezone: the zone
+// every appointment of RF10 is expressed in, stored as business data.
+//
+// It is NOT deployment configuration. A deployment may serve one business whose
+// staff, clients and reminders live in a zone that has nothing to do with where
+// the binary happens to run, and the value must travel with the data (backup,
+// restore, migration) instead of with the container's TZ. That is why it lives
+// in business_profile and why the bootstrap subcommand (setup --timezone) is the
+// only writer besides the panel of F4.
+//
+// # An empty answer is "not configured"
+//
+// LoadTimezone answers "" when the business never configured its zone, and that
+// is not an error: the profile row itself may not exist yet. The booking tools
+// turn an empty answer into their Spanish rejection ("el negocio todavía no
+// configuró su zona horaria"), which is the fail-closed behavior — a booking in
+// an invented zone is worse than a booking that asks the owner to configure one.
+//
+// UTC is a legal business timezone and must never be confused with "unset": a
+// business that works in UTC is configured, and its appointments are unambiguous.
+// A UTC default, or reading an unset column as UTC, would erase that distinction
+// in the direction that silently moves appointments.
+type BusinessTimezoneStore interface {
+	// LoadTimezone returns the stored IANA name of the business timezone, or ""
+	// when it was never configured. A missing profile row is "not configured",
+	// never a failure.
+	//
+	// The returned value is what the file holds. A reader that acts on it (the
+	// booking tools, the startup log) asks the runtime whether it can load the
+	// name: the write path validates it, but a restored or hand-edited file can
+	// still carry a name this binary's zone database does not know.
+	LoadTimezone(ctx context.Context) (string, error)
+
+	// SaveTimezone stores the IANA name of the business timezone and refuses —
+	// writing nothing — when the name is empty or when the runtime cannot load it
+	// (time.LoadLocation is the arbiter: the vocabulary is the tz database, not a
+	// list this product maintains).
+	//
+	// It creates the single business_profile row when it does not exist yet,
+	// because nothing else in the product creates it: the panel that will own the
+	// profile is F4. Creating it requires a name for the business, which is what
+	// businessName is for; a blank businessName on a missing row is therefore a
+	// refusal (there is nowhere to store the zone, and inventing a business name
+	// is not this port's job). On an existing row, a non-blank businessName
+	// updates the name and a blank one leaves it untouched.
+	//
+	// Every rejection leaves the row exactly as it was: the write is one
+	// transaction, and a refused save is not a partially written one.
+	SaveTimezone(ctx context.Context, iana string, businessName string) error
+}

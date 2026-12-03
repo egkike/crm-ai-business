@@ -34,5 +34,7 @@ web/.astro/
 .codegraph/
 
 # Local Pi agent state (persona/config, machine-local)
-.pi/
-server
+# Compiled binary left in the tree by a manual `go build` (root only: a bare
+# `server` pattern also swallowed the cmd/server/ package and silently ignored
+# every new file in it).
+/server

@@ -15,12 +15,21 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
+
+	// The zone database is embedded in the binary on purpose: the business timezone
+	// (RF10) is loaded with time.LoadLocation, and time.LoadLocation reads the HOST's
+	// zoneinfo when the runtime has no embedded copy. A scratch/distroless container
+	// has none, so every booking would fail there with "unknown time zone" — the
+	// product must not depend on the host's tzdata.
+	_ "time/tzdata"
 
 	"github.com/egkike/crm-ai-business/internal/application/usecase"
 	crmauth "github.com/egkike/crm-ai-business/internal/auth"
 	"github.com/egkike/crm-ai-business/internal/db"
+	"github.com/egkike/crm-ai-business/internal/domain"
 	"github.com/egkike/crm-ai-business/internal/mcp"
 	"github.com/egkike/crm-ai-business/internal/repository"
 	"github.com/egkike/crm-ai-business/internal/scheduler"
@@ -44,6 +53,15 @@ const (
 )
 
 func main() {
+	// The first (and, for now, only) subcommand is the bootstrap of RF10's business
+	// timezone. Everything else keeps the server behavior unchanged: no arguments
+	// means "run the backend", exactly as before this subcommand existed.
+	if len(os.Args) > 1 && os.Args[1] == "setup" {
+		if err := runSetup(os.Args[2:], os.Stdout); err != nil {
+			log.Fatalf("crm-ai-business: %v", err)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		log.Fatalf("crm-ai-business: %v", err)
 	}
@@ -165,6 +183,19 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			_ = handle.Close()
 		}
 	}()
+
+	// RF10 (T4a): the business timezone. The adapter is the same bookings repo the
+	// booking tools use; here it only answers the stored zone, because the startup
+	// decision this slice makes is "do not refuse to start". Tickets, catalog and
+	// alerts have nothing to do with the business zone, and taking them down over a
+	// value nobody configured yet would turn a pending configuration into an outage:
+	// the log line is the operator's hint and the booking tools (T4b) are the surface
+	// that rejects with a Spanish semantic error.
+	bookings, err := repository.NewBookingsRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	logBusinessTimezone(bookings)
 
 	lookup, err := repository.NewCallerLookup(handle)
 	if err != nil {
@@ -337,6 +368,55 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	}
 	committed = true
 	return app{handler: handler, sweeper: sweepAlerts}, nil
+}
+
+// logBusinessTimezone emits the one startup line of RF10's business timezone
+// (T4a) and NEVER refuses the start: a missing value is a warning (the booking
+// tools reject until `setup --timezone` runs) and a stored value this binary cannot
+// load is reported as a defect of the configuration, not as a reason to take
+// tickets, catalog and alerts down with it.
+func logBusinessTimezone(store domain.BusinessTimezoneStore) {
+	timezone, err := resolveBusinessTimezone(context.Background(), store)
+	switch {
+	case err != nil:
+		// A defect: the file carries something this binary cannot use, and the
+		// booking tools will reject on it. It is logged, not raised.
+		log.Printf("crm-ai-business: defecto en la zona horaria del negocio: %v", err)
+	case timezone == "":
+		// Not configured yet. The wording names the remedy, because the operator's
+		// only other signal is a rejected booking.
+		log.Printf("crm-ai-business: el negocio no tiene zona horaria configurada; los tools de reservas rechazarán hasta que se ejecute `crm-ai-business setup --timezone=<IANA>`")
+	default:
+		log.Printf("crm-ai-business: zona horaria del negocio: %s", timezone)
+	}
+}
+
+// resolveBusinessTimezone reads the stored business timezone and classifies it for
+// the startup log: the name when it is configured AND this binary can load it, an
+// empty answer with no error when the business never configured one, and an empty
+// answer with an error when the stored value is unusable (unloadable name, or an
+// unreadable profile).
+//
+// The error is a description of the defect, not a startup verdict: the caller logs
+// it and continues. Both the zone-database lookup and the business's own confusion
+// are handled here so the composition root stays a switch over three log lines.
+func resolveBusinessTimezone(ctx context.Context, store domain.BusinessTimezoneStore) (string, error) {
+	if store == nil {
+		return "", errors.New("no hay repositorio para leer la zona horaria del negocio")
+	}
+	timezone, err := store.LoadTimezone(ctx)
+	if err != nil {
+		return "", fmt.Errorf("leer la zona horaria guardada: %w", err)
+	}
+	if strings.TrimSpace(timezone) == "" {
+		// "Not configured" is an answer, not a failure: the profile row may not even
+		// exist, and RF10 keeps the booking tools as the place that rejects.
+		return "", nil
+	}
+	if _, err := time.LoadLocation(timezone); err != nil {
+		return "", fmt.Errorf("la zona horaria guardada %q no se puede cargar con este binario", timezone)
+	}
+	return timezone, nil
 }
 
 // resolveTickInterval parses MCP_SCHEDULER_TICK: empty means the default cadence, and

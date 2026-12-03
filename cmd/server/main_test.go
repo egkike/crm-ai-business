@@ -1,6 +1,10 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -8,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egkike/crm-ai-business/internal/domain"
 	"github.com/egkike/crm-ai-business/internal/scheduler"
 )
 
@@ -172,6 +177,119 @@ func TestResolveTickInterval(t *testing.T) {
 		t.Run("inválido "+raw+" falla cerrado", func(t *testing.T) {
 			if _, err := resolveTickInterval(raw); err == nil {
 				t.Fatalf("resolveTickInterval(%q) = nil error; se espera fail-closed", raw)
+			}
+		})
+	}
+}
+
+// stubTimezoneStore is a fake of the T4a port: the startup classification is
+// pinned against the contract, not against SQLite (the adapter's own roundtrip is
+// pinned in internal/repository).
+type stubTimezoneStore struct {
+	zone string
+	err  error
+}
+
+func (s stubTimezoneStore) LoadTimezone(context.Context) (string, error) { return s.zone, s.err }
+
+func (s stubTimezoneStore) SaveTimezone(context.Context, string, string) error { return nil }
+
+var _ domain.BusinessTimezoneStore = stubTimezoneStore{}
+
+// TestResolveBusinessTimezone pins the startup classification of the business
+// timezone (T4a, L14 of odd/tasks/bookings.md): a configured zone answers its
+// name, "not configured" answers empty and is NOT an error, and neither an
+// unloadable name nor a read failure refuses the start — tickets, catalog and
+// alerts do not depend on this value, and the booking tools are the ones that
+// reject.
+func TestResolveBusinessTimezone(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("configurada devuelve el nombre", func(t *testing.T) {
+		zone, err := resolveBusinessTimezone(ctx, stubTimezoneStore{zone: "America/Argentina/Buenos_Aires"})
+		if err != nil {
+			t.Fatalf("resolveBusinessTimezone() error inesperado: %v", err)
+		}
+		if zone != "America/Argentina/Buenos_Aires" {
+			t.Fatalf("zona = %q, se esperaba la configurada", zone)
+		}
+	})
+
+	t.Run("sin configurar devuelve vacío y ningún error", func(t *testing.T) {
+		zone, err := resolveBusinessTimezone(ctx, stubTimezoneStore{})
+		if err != nil {
+			t.Fatalf("resolveBusinessTimezone() sin zona configurada = %v, se esperaba nil (no se rechaza el arranque)", err)
+		}
+		if zone != "" {
+			t.Fatalf("zona = %q, se esperaba vacío", zone)
+		}
+	})
+
+	t.Run("un nombre que el runtime no puede cargar es un defecto, no un rechazo del arranque", func(t *testing.T) {
+		zone, err := resolveBusinessTimezone(ctx, stubTimezoneStore{zone: "Marte/Olympus"})
+		if err == nil {
+			t.Fatal("resolveBusinessTimezone() = nil error; un nombre no cargable debe reportarse como defecto")
+		}
+		if zone != "" {
+			t.Fatalf("zona = %q, se esperaba vacío cuando el nombre no se puede cargar", zone)
+		}
+	})
+
+	t.Run("un fallo de lectura tampoco se propaga como rechazo del arranque", func(t *testing.T) {
+		zone, err := resolveBusinessTimezone(ctx, stubTimezoneStore{err: errors.New("base ilegible")})
+		if err == nil {
+			t.Fatal("resolveBusinessTimezone() = nil error; un fallo de lectura debe reportarse")
+		}
+		if zone != "" {
+			t.Fatalf("zona = %q, se esperaba vacío ante un fallo de lectura", zone)
+		}
+	})
+}
+
+// TestLogBusinessTimezone pins the three startup lines of the business timezone
+// (T4a): configured names the zone, unset names the remedy, and an unloadable
+// stored value is reported as a defect. None of them refuses the start — that is
+// the wiring test's job — so this one only fixes what the operator reads.
+//
+// The log is captured by swapping its writer, which is why these subtests must not
+// run in parallel with each other.
+func TestLogBusinessTimezone(t *testing.T) {
+	cases := []struct {
+		name  string
+		store stubTimezoneStore
+		want  []string
+	}{
+		{
+			name:  "configurada nombra la zona",
+			store: stubTimezoneStore{zone: "America/Argentina/Buenos_Aires"},
+			want:  []string{"zona horaria del negocio: America/Argentina/Buenos_Aires"},
+		},
+		{
+			name:  "sin configurar nombra el remedio",
+			store: stubTimezoneStore{},
+			want:  []string{"no tiene zona horaria configurada", "setup --timezone"},
+		},
+		{
+			name:  "un nombre no cargable se reporta como defecto",
+			store: stubTimezoneStore{zone: "Marte/Olympus"},
+			want:  []string{"defecto en la zona horaria del negocio", "Marte/Olympus"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&captured)
+			t.Cleanup(func() { log.SetOutput(previous) })
+
+			logBusinessTimezone(tc.store)
+
+			line := captured.String()
+			for _, want := range tc.want {
+				if !strings.Contains(line, want) {
+					t.Fatalf("la línea de arranque no menciona %q:\n%s", want, line)
+				}
 			}
 		})
 	}

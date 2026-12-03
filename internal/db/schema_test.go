@@ -609,3 +609,53 @@ func TestBookableStaffColumns(t *testing.T) {
 		}
 	})
 }
+
+// TestBusinessTimezoneColumn pins the migration-7 column of the business
+// configuration (RF10, T4a): the timezone is a nullable business datum, so NULL
+// is "the business never configured it" — never UTC and never a zero value — and
+// UTC itself is a legal zone that must remain distinguishable from unset.
+//
+// The bound is 64 characters. Every IANA name is far shorter (the longest in the
+// tz database is 32), so 64 is headroom against typos and junk, not a
+// vocabulary: the real validation is time.LoadLocation in the adapter.
+func TestBusinessTimezoneColumn(t *testing.T) {
+	handle := openTempDB(t)
+	mustExec(t, handle, `INSERT INTO business_profile (id, name) VALUES (?, ?)`, 1, "Taller Kike")
+
+	t.Run("nace NULL, que es 'sin configurar'", func(t *testing.T) {
+		if got := queryValue(t, handle,
+			`SELECT COUNT(*) FROM business_profile WHERE id = 1 AND timezone IS NULL`); got != "1" {
+			t.Fatalf("timezone debe nacer NULL (sin configurar), count=%s", got)
+		}
+	})
+
+	t.Run("acepta un nombre IANA", func(t *testing.T) {
+		mustExec(t, handle, `UPDATE business_profile SET timezone = ? WHERE id = 1`,
+			"America/Argentina/Buenos_Aires")
+		if got := queryValue(t, handle, `SELECT timezone FROM business_profile WHERE id = 1`); got != "America/Argentina/Buenos_Aires" {
+			t.Fatalf("timezone = %q, se esperaba el nombre IANA guardado", got)
+		}
+	})
+
+	t.Run("UTC es legal y distinto de NULL", func(t *testing.T) {
+		mustExec(t, handle, `UPDATE business_profile SET timezone = ? WHERE id = 1`, "UTC")
+		if got := queryValue(t, handle,
+			`SELECT COUNT(*) FROM business_profile WHERE id = 1 AND timezone = 'UTC'`); got != "1" {
+			t.Fatalf("UTC debe ser almacenable y distinguible de NULL, count=%s", got)
+		}
+	})
+
+	t.Run("vacío, en blanco o con espacios alrededor es rechazado", func(t *testing.T) {
+		for _, invalid := range []string{
+			"", " ", "   ", "\t", "\n",
+			" America/Argentina/Buenos_Aires", "America/Argentina/Buenos_Aires ",
+		} {
+			mustFail(t, handle, "CHECK", `UPDATE business_profile SET timezone = ? WHERE id = 1`, invalid)
+		}
+	})
+
+	t.Run("más largo que el límite es rechazado", func(t *testing.T) {
+		mustFail(t, handle, "CHECK", `UPDATE business_profile SET timezone = ? WHERE id = 1`,
+			strings.Repeat("a", 65))
+	})
+}
