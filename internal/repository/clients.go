@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
 )
 
 // This file is the persistence adapter of the anonymous registration seam
@@ -31,6 +32,26 @@ const (
 	// queryClientExists is the ticket creation's client check (RF5): an internal
 	// caller opening a ticket on behalf of a client must name a row that exists.
 	queryClientExists = `SELECT EXISTS (SELECT 1 FROM clients WHERE id = ?)`
+
+	// saveClientAddress stores the place a client shared (RF10, T7), replacing
+	// whatever the row carried. The columns are the three migration 8 added and the
+	// schema's CHECKs are the last word on their shape: a half-stored place never
+	// lands here, whatever the caller did.
+	//
+	// updated_at moves with the write because the row's content changed: the panel
+	// (F4) orders clients by activity, and a client that shared its address today is
+	// not the client that registered a year ago.
+	saveClientAddress = `
+UPDATE clients
+SET default_address = ?, default_lat = ?, default_lng = ?,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ?`
+
+	// queryClientAddress reads the place back for the booking pre-fill. The
+	// coordinates are scanned through nullable floats, so an unset pair stays
+	// unset instead of collapsing to (0,0).
+	queryClientAddress = `
+SELECT default_address, default_lat, default_lng FROM clients WHERE id = ?`
 )
 
 // SQLite result codes the insert classifier needs. modernc.org/sqlite reports
@@ -89,6 +110,101 @@ func (r *ClientsRepo) ClientExistsByID(ctx context.Context, id string) (bool, er
 		return false, fmt.Errorf("repositorio de clientes: verificar el cliente: %w", err)
 	}
 	return exists, nil
+}
+
+// SaveClientAddress implements usecase.ClientAddressStore: it stores the place a
+// client shared over WhatsApp (RF10: "pre-carga opcional desde
+// clients.default_address (+ coordenadas si el Cliente compartió su ubicación por
+// WhatsApp; la live location nunca se almacena)").
+//
+// An empty address is written as SQL NULL, which is what "the client no longer
+// shares a place" means in the file; a coordinate pair travels only with an
+// address, which the caller validates and the CHECKs re-assert.
+//
+// A row that does not exist is an ERROR, not a silent no-op: the only caller
+// stores the place right after resolving the row, so finding nothing means the row
+// vanished under it — a fact the caller must not read as "guardado".
+func (r *ClientsRepo) SaveClientAddress(ctx context.Context, clientID string, place usecase.ClientAddress) error {
+	if clientID == "" {
+		return errors.New("repositorio de clientes: se requiere el id del cliente para guardar su dirección")
+	}
+
+	result, err := r.db.ExecContext(ctx, saveClientAddress,
+		nullableAddress(place.Address), nullableCoordinate(place.Lat), nullableCoordinate(place.Lng), clientID)
+	if err != nil {
+		return fmt.Errorf("repositorio de clientes: guardar la dirección del cliente: %w", err)
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("repositorio de clientes: verificar la dirección guardada: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("repositorio de clientes: no existe el cliente %s", clientID)
+	}
+	return nil
+}
+
+// ClientAddressByID implements usecase.ClientAddressReader: it answers the place a
+// client shared, or found=false when the row carries none.
+//
+// found=false is returned for BOTH "no such client" and "the client never shared a
+// place": the only consumer is the appointment pre-fill, and for it both mean the
+// same thing — there is nothing to pre-fill, so the booking keeps what it was
+// given (and the domain still rejects a domicilio without address).
+func (r *ClientsRepo) ClientAddressByID(ctx context.Context, clientID string) (usecase.ClientAddress, bool, error) {
+	if clientID == "" {
+		return usecase.ClientAddress{}, false, errors.New("repositorio de clientes: se requiere el id del cliente para leer su dirección")
+	}
+
+	var address sql.NullString
+	var lat, lng sql.NullFloat64
+	err := r.db.QueryRowContext(ctx, queryClientAddress, clientID).Scan(&address, &lat, &lng)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return usecase.ClientAddress{}, false, nil
+	case err != nil:
+		return usecase.ClientAddress{}, false, fmt.Errorf("repositorio de clientes: leer la dirección del cliente: %w", err)
+	}
+
+	place := usecase.ClientAddress{
+		Address: address.String,
+		Lat:     floatPointer(lat),
+		Lng:     floatPointer(lng),
+	}
+	if place.Absent() {
+		return usecase.ClientAddress{}, false, nil
+	}
+	return place, true, nil
+}
+
+// nullableAddress maps the carrier's empty address to SQL NULL. A blank address is
+// never stored: the column's CHECKs reject a blank one next to coordinates, and
+// "no address" is a fact the file states as NULL.
+func nullableAddress(address string) any {
+	if strings.TrimSpace(address) == "" {
+		return nil
+	}
+	return address
+}
+
+// nullableCoordinate maps an optional coordinate to the column: absent is NULL,
+// never 0 (0 is a real latitude, the equator).
+func nullableCoordinate(coordinate *float64) any {
+	if coordinate == nil {
+		return nil
+	}
+	return *coordinate
+}
+
+// floatPointer maps a nullable REAL column back to the carrier's optional
+// coordinate.
+func floatPointer(value sql.NullFloat64) *float64 {
+	if !value.Valid {
+		return nil
+	}
+	coordinate := value.Float64
+	return &coordinate
 }
 
 // AccountIdentifierExists implements usecase.AccountIdentifierChecker: it

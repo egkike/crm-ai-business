@@ -292,8 +292,13 @@ func TestMigrationV7AddsBusinessTimezone(t *testing.T) {
 		t.Fatalf("Open() sobre una base en v6 error inesperado: %v", err)
 	}
 
-	if got, want := queryValue(t, upgraded, `SELECT MAX(version) FROM schema_migrations`), "7"; got != want {
-		t.Fatalf("versión aplicada = %s, se esperaba %s", got, want)
+	// The head is compared against the last known step instead of the literal 7:
+	// a newer migration (v8, T7) also applies to a v6 file, and pinning the
+	// literal here would make every later step look like a regression of this
+	// one. What this step itself guarantees is asserted below, on the column it
+	// adds. (Same rationale as TestMigrationV6CreatesBookingSchema.)
+	if got, want := queryValue(t, upgraded, `SELECT MAX(version) FROM schema_migrations`), strconv.Itoa(migrations[len(migrations)-1].version); got != want {
+		t.Fatalf("versión aplicada = %s, se esperaba %s (el head de la secuencia)", got, want)
 	}
 
 	// The column exists and the row that predates the step is untouched, with the
@@ -335,5 +340,102 @@ func TestMigrationV7AddsBusinessTimezone(t *testing.T) {
 	}
 	if got := queryValue(t, again, `SELECT timezone FROM business_profile WHERE id = 1`); got != "America/Argentina/Buenos_Aires" {
 		t.Fatalf("timezone tras reabrir = %q, se esperaba el valor guardado", got)
+	}
+}
+
+// TestMigrationV8AddsClientAddress pins the T7 step on a real v7 file: the three
+// address columns of `clients` land on a database that already holds a client,
+// arrive NULL — "the client never shared one", never a zero coordinate — and the
+// invariants the bookings table already enforces (a coordinate pair, its ranges,
+// and coordinates only with an address) reject at the file level.
+//
+// The end-to-end reason the step exists is the pre-fill of RF10: a client that
+// shared its address once must be bookable at that address without retyping it.
+func TestMigrationV8AddsClientAddress(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crm.db")
+	v7 := openAtVersion(t, path, 7)
+
+	// Data that predates the step: a client the RF3 seam already admitted.
+	mustExec(t, v7, `INSERT INTO clients (id, phone, display_name) VALUES (?, ?, ?)`,
+		uuidLike(800), "+5491100000800", "Cliente previo")
+	if err := v7.Close(); err != nil {
+		t.Fatalf("cerrar la base en v7: %v", err)
+	}
+
+	upgraded, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("Open() sobre una base en v7 error inesperado: %v", err)
+	}
+
+	if got, want := queryValue(t, upgraded, `SELECT MAX(version) FROM schema_migrations`), strconv.Itoa(migrations[len(migrations)-1].version); got != want {
+		t.Fatalf("versión aplicada = %s, se esperaba %s (el head de la secuencia)", got, want)
+	}
+
+	// The row that predates the step survives, with its own data untouched and the
+	// three new columns born NULL.
+	if got := queryValue(t, upgraded, `SELECT display_name FROM clients WHERE id = ?`, uuidLike(800)); got != "Cliente previo" {
+		t.Fatalf("display_name = %q, se esperaba el valor previo a la migración", got)
+	}
+	if got := queryValue(t, upgraded, `
+SELECT COUNT(*) FROM clients
+WHERE default_address IS NULL AND default_lat IS NULL AND default_lng IS NULL`); got != "1" {
+		t.Fatalf("la dirección del cliente no nació NULL (count=%s)", got)
+	}
+
+	// The columns are usable on the upgraded file, with the same invariants the
+	// bookings table enforces.
+	mustExec(t, upgraded, `
+UPDATE clients SET default_address = ?, default_lat = ?, default_lng = ? WHERE id = ?`,
+		"Av. Siempreviva 742", -34.6037, -58.3816, uuidLike(800))
+	if got := queryValue(t, upgraded, `SELECT default_address FROM clients WHERE id = ?`, uuidLike(800)); got != "Av. Siempreviva 742" {
+		t.Fatalf("default_address = %q, se esperaba la dirección guardada", got)
+	}
+
+	t.Run("una coordenada sola es rechazada", func(t *testing.T) {
+		mustFail(t, upgraded, "CHECK",
+			`UPDATE clients SET default_lat = ?, default_lng = NULL WHERE id = ?`, -34.6037, uuidLike(800))
+		mustFail(t, upgraded, "CHECK",
+			`UPDATE clients SET default_lat = NULL, default_lng = ? WHERE id = ?`, -58.3816, uuidLike(800))
+	})
+
+	t.Run("una coordenada fuera de rango es rechazada", func(t *testing.T) {
+		mustFail(t, upgraded, "CHECK",
+			`UPDATE clients SET default_lat = ? WHERE id = ?`, 91.0, uuidLike(800))
+		mustFail(t, upgraded, "CHECK",
+			`UPDATE clients SET default_lng = ? WHERE id = ?`, 181.0, uuidLike(800))
+		mustFail(t, upgraded, "CHECK",
+			`UPDATE clients SET default_lat = ? WHERE id = ?`, -90.5, uuidLike(800))
+		mustFail(t, upgraded, "CHECK",
+			`UPDATE clients SET default_lng = ? WHERE id = ?`, -180.5, uuidLike(800))
+	})
+
+	t.Run("coordenadas sin dirección son rechazadas", func(t *testing.T) {
+		mustFail(t, upgraded, "CHECK",
+			`UPDATE clients SET default_address = NULL WHERE id = ?`, uuidLike(800))
+		mustFail(t, upgraded, "CHECK",
+			`UPDATE clients SET default_address = ? WHERE id = ?`, "   ", uuidLike(800))
+	})
+
+	// Clearing the whole place back to NULL is legal: "the client stopped sharing
+	// one" is storable again.
+	mustExec(t, upgraded, `
+UPDATE clients SET default_address = NULL, default_lat = NULL, default_lng = NULL WHERE id = ?`, uuidLike(800))
+
+	if err := upgraded.Close(); err != nil {
+		t.Fatalf("cerrar la base migrada: %v", err)
+	}
+
+	// Idempotency: reopening the same file applies nothing a second time.
+	again, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("reabrir la base migrada error inesperado: %v", err)
+	}
+	t.Cleanup(func() { _ = again.Close() })
+
+	if got, want := queryValue(t, again, `SELECT COUNT(*) FROM schema_migrations`), strconv.Itoa(len(migrations)); got != want {
+		t.Fatalf("migraciones aplicadas tras reabrir = %s, se esperaban %s", got, want)
+	}
+	if got := queryValue(t, again, `SELECT COUNT(*) FROM clients`); got != "1" {
+		t.Fatalf("clientes tras reabrir = %s, se esperaba 1 (el paso no se reaplica)", got)
 	}
 }

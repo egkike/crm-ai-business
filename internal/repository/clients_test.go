@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
 	"github.com/egkike/crm-ai-business/internal/repository"
 )
 
@@ -416,4 +417,172 @@ func deref(value *string) string {
 		return ""
 	}
 	return *value
+}
+
+// TestClientAddressRoundTrip pins the RF10 address columns of a client (T7):
+// the place the client shared at registration is written to its row and read
+// back byte-exact, and a client that never shared one reads as empty instead of
+// as a place at (0,0).
+//
+// The round trip is the whole contract of the adapter: the pre-fill of the
+// booking use case (internal/application/usecase/bookings.go) reads exactly what
+// this write stored, so a column swap or a lost coordinate would be invisible
+// until a client's domicilio silently moved.
+func TestClientAddressRoundTrip(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("guarda y lee la dirección con coordenadas", func(t *testing.T) {
+		handle := openDB(t)
+		repo, err := repository.NewClientsRepo(handle)
+		if err != nil {
+			t.Fatalf("NewClientsRepo() error inesperado: %v", err)
+		}
+		seedClient(t, handle, client{id: uuid(1000), phone: "+5491100001000", name: "Ana"})
+
+		place := usecase.ClientAddress{Address: "Av. Siempreviva 742", Lat: ptr(-34.6037), Lng: ptr(-58.3816)}
+		if err := repo.SaveClientAddress(ctx, uuid(1000), place); err != nil {
+			t.Fatalf("SaveClientAddress() error inesperado: %v", err)
+		}
+
+		// The row is written where the schema put the columns, not only through the
+		// read the adapter offers.
+		var address string
+		var lat, lng float64
+		if err := handle.QueryRow(
+			`SELECT default_address, default_lat, default_lng FROM clients WHERE id = ?`, uuid(1000),
+		).Scan(&address, &lat, &lng); err != nil {
+			t.Fatalf("leer las columnas de dirección: %v", err)
+		}
+		if address != place.Address || lat != *place.Lat || lng != *place.Lng {
+			t.Fatalf("columnas = (%q, %v, %v), se esperaba (%q, %v, %v)",
+				address, lat, lng, place.Address, *place.Lat, *place.Lng)
+		}
+
+		stored, found, err := repo.ClientAddressByID(ctx, uuid(1000))
+		if err != nil {
+			t.Fatalf("ClientAddressByID() error inesperado: %v", err)
+		}
+		if !found {
+			t.Fatal("ClientAddressByID() = no encontrada, se esperaba la dirección guardada")
+		}
+		if stored.Address != place.Address {
+			t.Fatalf("dirección = %q, se esperaba %q", stored.Address, place.Address)
+		}
+		if stored.Lat == nil || stored.Lng == nil || *stored.Lat != *place.Lat || *stored.Lng != *place.Lng {
+			t.Fatalf("coordenadas = (%v, %v), se esperaban (%v, %v)", stored.Lat, stored.Lng, *place.Lat, *place.Lng)
+		}
+	})
+
+	t.Run("dirección sin coordenadas", func(t *testing.T) {
+		handle := openDB(t)
+		repo, err := repository.NewClientsRepo(handle)
+		if err != nil {
+			t.Fatalf("NewClientsRepo() error inesperado: %v", err)
+		}
+		seedClient(t, handle, client{id: uuid(1001), phone: "+5491100001001", name: "Bruno"})
+
+		if err := repo.SaveClientAddress(ctx, uuid(1001), usecase.ClientAddress{Address: "Calle Falsa 123"}); err != nil {
+			t.Fatalf("SaveClientAddress() error inesperado: %v", err)
+		}
+		stored, found, err := repo.ClientAddressByID(ctx, uuid(1001))
+		if err != nil || !found {
+			t.Fatalf("ClientAddressByID() = (%+v, %t, %v), se esperaba encontrada", stored, found, err)
+		}
+		if stored.Address != "Calle Falsa 123" || stored.Lat != nil || stored.Lng != nil {
+			t.Fatalf("dirección almacenada = %+v, se esperaba sólo la dirección", stored)
+		}
+	})
+
+	t.Run("un cliente sin dirección lee vacío", func(t *testing.T) {
+		handle := openDB(t)
+		repo, err := repository.NewClientsRepo(handle)
+		if err != nil {
+			t.Fatalf("NewClientsRepo() error inesperado: %v", err)
+		}
+		seedClient(t, handle, client{id: uuid(1002), phone: "+5491100001002", name: "Sin dirección"})
+
+		stored, found, err := repo.ClientAddressByID(ctx, uuid(1002))
+		if err != nil {
+			t.Fatalf("ClientAddressByID() error inesperado: %v", err)
+		}
+		if found {
+			t.Fatalf("ClientAddressByID() = (%+v, true), un cliente sin dirección no tiene lugar", stored)
+		}
+		if !stored.Absent() {
+			t.Fatalf("dirección = %+v, se esperaba el valor cero", stored)
+		}
+	})
+
+	t.Run("un cliente inexistente no tiene dirección", func(t *testing.T) {
+		handle := openDB(t)
+		repo, err := repository.NewClientsRepo(handle)
+		if err != nil {
+			t.Fatalf("NewClientsRepo() error inesperado: %v", err)
+		}
+
+		stored, found, err := repo.ClientAddressByID(ctx, uuid(1003))
+		if err != nil {
+			t.Fatalf("ClientAddressByID() error inesperado: %v", err)
+		}
+		if found || !stored.Absent() {
+			t.Fatalf("ClientAddressByID() = (%+v, %t), se esperaba no encontrada", stored, found)
+		}
+	})
+
+	t.Run("una segunda escritura reemplaza el lugar", func(t *testing.T) {
+		handle := openDB(t)
+		repo, err := repository.NewClientsRepo(handle)
+		if err != nil {
+			t.Fatalf("NewClientsRepo() error inesperado: %v", err)
+		}
+		seedClient(t, handle, client{id: uuid(1004), phone: "+5491100001004", name: "Mudanza"})
+
+		first := usecase.ClientAddress{Address: "Av. Siempreviva 742", Lat: ptr(-34.6), Lng: ptr(-58.4)}
+		second := usecase.ClientAddress{Address: "Calle Nueva 456"}
+		for _, place := range []usecase.ClientAddress{first, second} {
+			if err := repo.SaveClientAddress(ctx, uuid(1004), place); err != nil {
+				t.Fatalf("SaveClientAddress(%+v) error inesperado: %v", place, err)
+			}
+		}
+
+		stored, found, err := repo.ClientAddressByID(ctx, uuid(1004))
+		if err != nil || !found {
+			t.Fatalf("ClientAddressByID() = (%+v, %t, %v), se esperaba encontrada", stored, found, err)
+		}
+		if stored.Address != second.Address || stored.Lat != nil || stored.Lng != nil {
+			t.Fatalf("dirección almacenada = %+v, se esperaba el último lugar (%q sin coordenadas)", stored, second.Address)
+		}
+	})
+
+	t.Run("guardar la dirección de un cliente inexistente falla", func(t *testing.T) {
+		handle := openDB(t)
+		repo, err := repository.NewClientsRepo(handle)
+		if err != nil {
+			t.Fatalf("NewClientsRepo() error inesperado: %v", err)
+		}
+
+		err = repo.SaveClientAddress(ctx, uuid(1005), usecase.ClientAddress{Address: "Calle Falsa 123"})
+		if err == nil {
+			t.Fatal("SaveClientAddress() debía fallar: no hay fila que actualizar")
+		}
+	})
+
+	t.Run("un id vacío es un error de programación", func(t *testing.T) {
+		handle := openDB(t)
+		repo, err := repository.NewClientsRepo(handle)
+		if err != nil {
+			t.Fatalf("NewClientsRepo() error inesperado: %v", err)
+		}
+		if err := repo.SaveClientAddress(ctx, "", usecase.ClientAddress{Address: "Calle Falsa 123"}); err == nil {
+			t.Fatal("SaveClientAddress() debía rechazar el id vacío")
+		}
+		if _, _, err := repo.ClientAddressByID(ctx, ""); err == nil {
+			t.Fatal("ClientAddressByID() debía rechazar el id vacío")
+		}
+	})
+}
+
+// ptr returns a pointer to value, for the coordinate fixtures.
+func ptr(value float64) *float64 {
+	return &value
 }

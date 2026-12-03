@@ -268,6 +268,32 @@ var migrations = []migration{
 			ddlBusinessProfileTimezone,
 		},
 	},
+	{
+		// Migration 8: the client's own address (RF10, T7).
+		//
+		// Three additive statements on clients, the columns the F1 comment deferred:
+		// the place a client shared over WhatsApp, which the address pre-fill of
+		// RF10 reads when a domicilio or a delivery is booked without one ("Dirección:
+		// bookings.address con pre-carga opcional desde clients.default_address (+
+		// coordenadas si el Cliente compartió su ubicación por WhatsApp; la live
+		// location nunca se almacena)").
+		//
+		// It is a step of its own rather than an edit of migration 1 because that step
+		// is applied in production files and the sequence is append-only. NULL means
+		// "the client never shared one", which is what almost every row starts as: the
+		// columns arrive without a value, and the pre-fill treats their absence as
+		// "nothing to pre-fill" instead of as a place at (0,0).
+		//
+		// The three invariants of the bookings row travel with them (a coordinate pair,
+		// its ranges, and coordinates only with an address), so a place is never half
+		// stored wherever it is written from.
+		version: 8,
+		statements: []string{
+			ddlClientsDefaultAddress,
+			ddlClientsDefaultLat,
+			ddlClientsDefaultLng,
+		},
+	},
 }
 
 // Timestamps: ISO-8601 UTC with millisecond precision. Lexicographic order
@@ -328,8 +354,10 @@ CREATE UNIQUE INDEX accounts_email_lower_uniq ON accounts (lower(email))`
 // Deferred columns, and why:
 //   - notes — not read by any F1 consumer; arrives with the client profile
 //     work of a later phase.
-//   - default_address, default_lat, default_lng — later slices: they model a
-//     location shared over WhatsApp for bookings/delivery (F3).
+//   - default_address, default_lat, default_lng — arrived with migration 8 (T7):
+//     they model the location a client shared over WhatsApp for bookings/delivery
+//     (RF10) and are added by their own ALTERs in that step, never by editing this
+//     one.
 const ddlClients = `
 CREATE TABLE clients (
     id           TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
@@ -338,6 +366,41 @@ CREATE TABLE clients (
     display_name TEXT NOT NULL DEFAULT '',
     created_at   TEXT NOT NULL DEFAULT (` + timestampDefault + `),
     updated_at   TEXT NOT NULL DEFAULT (` + timestampDefault + `)
+)`
+
+// ddlClientsDefaultAddress is the address a client shared with the business
+// (RF10, T7): the place a domicilio or a delivery is pre-filled with when the
+// request carries none. It is a clients column and not a bookings one because it
+// is the CLIENT's own statement about itself — it survives every appointment made
+// at that address, which is exactly what the pre-fill needs.
+//
+// NULL means "the client never shared one", which is the state of every row this
+// migration finds and of every client that only ever came to the business.
+const ddlClientsDefaultAddress = `
+ALTER TABLE clients ADD COLUMN default_address TEXT`
+
+// ddlClientsDefaultLat is the latitude of that place, optional and frozen from a
+// location the client shared over WhatsApp (RF10: "la live location nunca se
+// almacena"). The range is the same one the bookings row enforces, so a
+// coordinate that could not be stored on an appointment cannot sit on a client
+// row either.
+const ddlClientsDefaultLat = `
+ALTER TABLE clients ADD COLUMN default_lat REAL CHECK (default_lat IS NULL OR (default_lat >= -90 AND default_lat <= 90))`
+
+// ddlClientsDefaultLng is the longitude of that place, plus the two CROSS-COLUMN
+// guards the column cannot express on its own: the coordinates travel as a pair,
+// and they only belong to an address (a lone latitude cannot say where the staff
+// has to go, and a pair without an address is a point nobody can be told about).
+//
+// The guards hang off this third column because SQLite adds one column per ALTER
+// and an expression that names default_lat/default_address can only be written
+// once they exist. They mirror, expression for expression, the CHECKs of
+// ddlBookings — the same rules at both ends of the pre-fill.
+const ddlClientsDefaultLng = `
+ALTER TABLE clients ADD COLUMN default_lng REAL CHECK (
+    (default_lng IS NULL OR (default_lng >= -180 AND default_lng <= 180))
+    AND ((default_lat IS NULL) = (default_lng IS NULL))
+    AND (default_lat IS NULL OR (default_address IS NOT NULL AND length(trim(default_address)) > 0))
 )`
 
 // ddlClientsEmailIndex enforces UNIQUE over lower(email). NULL emails are
