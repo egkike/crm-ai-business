@@ -220,6 +220,15 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+	// RF10 (T7): the same anonymous seam, also able to store the client's OWN place.
+	// clients implements ClientAddressStore, so the address lands on the row the
+	// registration resolved and the appointment pre-fill reads it later. The seam is
+	// unchanged in what it decides — no role, no identifier argument — and the address
+	// is the caller's self-description.
+	registerClientWithAddress, err := usecase.NewRegisterClientWithAddress(registerClient, clients)
+	if err != nil {
+		return app{}, err
+	}
 
 	// Catalog (T7): repo + usecases; the handler refuses partial catalog
 	// wiring, so all three must be present or none.
@@ -354,6 +363,10 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 		Staff:     bookings,
 		Areas:     areas,
 		Clients:   clients,
+		// The address pre-fill of RF10 (T7): the same adapter that stores the place
+		// answers it, so a booking and a registration cannot disagree about where a
+		// client lives.
+		Addresses: clients,
 		Catalog:   catalogRepo,
 		Zone:      resolveBookingZone(context.Background(), bookings),
 	})
@@ -378,7 +391,7 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 
 	handler, err := mcp.NewHandler(mcp.Dependencies{
 		CallerResolver: resolver,
-		RegisterClient: registerClient,
+		RegisterClient: registerClientWithAddress,
 		Catalog: &mcp.CatalogDependencies{
 			Search: searchCatalog,
 			Create: createCatalogItem,

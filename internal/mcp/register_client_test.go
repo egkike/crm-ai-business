@@ -262,11 +262,22 @@ func TestRegisterClientDeclaresNoRoleInput(t *testing.T) {
 		if tool.InputSchema.AdditionalProperties {
 			t.Fatal("inputSchema.additionalProperties debe ser false")
 		}
-		if len(tool.InputSchema.Properties) != 1 {
-			t.Fatalf("inputSchema acepta %d propiedades, se espera solo display_name", len(tool.InputSchema.Properties))
+		// The seam accepts the sender's OWN description — its name and, since T7, the
+		// address it shared (RF10) — and nothing else. The exact key set is pinned so
+		// a future field cannot appear without this contract being rewritten on
+		// purpose: no role, no client_id, no verified flag.
+		want := map[string]bool{"display_name": true, "address": true, "lat": true, "lng": true}
+		if len(tool.InputSchema.Properties) != len(want) {
+			t.Fatalf("inputSchema acepta %d propiedades (%v), se esperan exactamente %d",
+				len(tool.InputSchema.Properties), tool.InputSchema.Properties, len(want))
 		}
-		if _, ok := tool.InputSchema.Properties["display_name"]; !ok {
-			t.Fatalf("inputSchema.properties = %v, se espera display_name", tool.InputSchema.Properties)
+		for property := range want {
+			if _, ok := tool.InputSchema.Properties[property]; !ok {
+				t.Fatalf("inputSchema.properties = %v, falta %q", tool.InputSchema.Properties, property)
+			}
+		}
+		if _, ok := tool.InputSchema.Properties["role"]; ok {
+			t.Fatal("inputSchema no puede declarar un rol: la identidad nunca es un argumento")
 		}
 	}
 	if !found {
@@ -304,5 +315,120 @@ func decodeStructured(t *testing.T, response rpcResponse, target any) {
 	}
 	if err := json.Unmarshal(shaped.StructuredContent, target); err != nil {
 		t.Fatalf("structuredContent ilegible: %v (%s)", err, shaped.StructuredContent)
+	}
+}
+
+// TestRegisterClientStoresTheClientsOwnAddress pins the T7 half of the anonymous
+// seam: the sender may describe where it lives, and the tool stores it on the row
+// the registration resolved — the fact the appointment pre-fill reads later.
+//
+// The identity is still the X-Caller-Id header, never an argument: the address is
+// the caller's own SELF-DESCRIPTION, and it grants nothing.
+func TestRegisterClientStoresTheClientsOwnAddress(t *testing.T) {
+	fixture := newAddressFixture(t)
+	const sender = "+5491100022222"
+
+	response := callTool(t, fixture.handler, sender, "register_client",
+		`{"display_name":"Ana","address":"Av. Siempreviva 742","lat":-34.6037,"lng":-58.3816}`)
+	if response.Error != nil {
+		t.Fatalf("register_client = %+v, se espera éxito", response.Error)
+	}
+	if !createdOf(t, response) {
+		t.Fatal("created = false, se espera true en el primer registro")
+	}
+
+	place, found := fixture.clients.placeOf(sender)
+	if !found {
+		t.Fatal("la dirección no se guardó: el cliente no tiene lugar")
+	}
+	if place.Address != "Av. Siempreviva 742" {
+		t.Fatalf("dirección = %q, se espera la enviada", place.Address)
+	}
+	if place.Lat == nil || place.Lng == nil || *place.Lat != -34.6037 || *place.Lng != -58.3816 {
+		t.Fatalf("coordenadas = (%v, %v), se esperan las enviadas", place.Lat, place.Lng)
+	}
+}
+
+// TestRegisterClientWithoutAddressStoresNoPlace pins the optional contract: the tool
+// is the F1 tool when the sender says nothing about where it lives, and a client that
+// never shared a place keeps none (never a place at 0,0).
+func TestRegisterClientWithoutAddressStoresNoPlace(t *testing.T) {
+	fixture := newAddressFixture(t)
+	const sender = "+5491100023333"
+
+	response := callTool(t, fixture.handler, sender, "register_client", `{"display_name":"Ana"}`)
+	if response.Error != nil {
+		t.Fatalf("register_client = %+v, se espera éxito", response.Error)
+	}
+	if _, found := fixture.clients.placeOf(sender); found {
+		t.Fatal("se guardó una dirección que el cliente no envió")
+	}
+}
+
+// TestRegisterClientRejectsAnInvalidAddressAndCreatesNothing pins the fail-closed
+// half: a malformed or partial coordinate, coordinates without an address, or a
+// blank address rejects the WHOLE registration with the application's Spanish
+// semantic error, and no client row is created.
+func TestRegisterClientRejectsAnInvalidAddressAndCreatesNothing(t *testing.T) {
+	cases := []struct {
+		name      string
+		arguments string
+	}{
+		{name: "coordenada sola", arguments: `{"address":"Av. Siempreviva 742","lat":-34.6037}`},
+		{name: "coordenadas sin dirección", arguments: `{"lat":-34.6037,"lng":-58.3816}`},
+		{name: "latitud fuera de rango", arguments: `{"address":"Av. Siempreviva 742","lat":91,"lng":-58.3816}`},
+		{name: "longitud fuera de rango", arguments: `{"address":"Av. Siempreviva 742","lat":-34.6037,"lng":181}`},
+		{name: "dirección vacía", arguments: `{"address":"   "}`},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			fixture := newAddressFixture(t)
+
+			response := callTool(t, fixture.handler, "+5491100024444", "register_client", testCase.arguments)
+			if response.Error == nil {
+				t.Fatalf("se espera un rechazo, result: %s", response.Result)
+			}
+			if response.Error.Code != -32002 {
+				t.Fatalf("code = %d, se espera -32002 (rechazo de negocio)", response.Error.Code)
+			}
+			if got := response.dataCode(t); got != string(usecase.CodeInvalidClientAddress) {
+				t.Fatalf("data.code = %q, se espera %q", got, usecase.CodeInvalidClientAddress)
+			}
+			if rows := fixture.clients.rows(); len(rows) != 0 {
+				t.Fatalf("se crearon %d clientes pese al rechazo: %+v", len(rows), rows)
+			}
+		})
+	}
+}
+
+// TestRegisterClientRejectsMalformedCoordinateTypes pins the protocol boundary: a
+// coordinate that is not a number never reaches the application layer, where it would
+// be read as "no coordinate at all".
+func TestRegisterClientRejectsMalformedCoordinateTypes(t *testing.T) {
+	cases := map[string]string{
+		"lat textual":        `{"address":"Av. Siempreviva 742","lat":"-34.6037","lng":-58.3816}`,
+		"lng booleana":       `{"address":"Av. Siempreviva 742","lat":-34.6037,"lng":true}`,
+		"address no textual": `{"address":742}`,
+	}
+
+	for name, arguments := range cases {
+		t.Run(name, func(t *testing.T) {
+			fixture := newAddressFixture(t)
+
+			response := callTool(t, fixture.handler, "+5491100025555", "register_client", arguments)
+			if response.Error == nil {
+				t.Fatalf("se espera un error JSON-RPC, result: %s", response.Result)
+			}
+			if response.Error.Code != -32602 {
+				t.Fatalf("code = %d, se espera -32602", response.Error.Code)
+			}
+			if got := response.dataCode(t); got != "invalid_arguments" {
+				t.Fatalf("data.code = %q, se espera invalid_arguments", got)
+			}
+			if rows := fixture.clients.rows(); len(rows) != 0 {
+				t.Fatalf("se crearon %d clientes pese al rechazo: %+v", len(rows), rows)
+			}
+		})
 	}
 }

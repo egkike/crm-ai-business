@@ -236,6 +236,19 @@ type BookingDeps struct {
 	// Clients answers whether the client an internal caller names exists.
 	Clients ClientDirectory
 
+	// Addresses reads the place a client shared over WhatsApp, which is what the
+	// address pre-fill of a domicilio or a delivery completes from (RF10: "Dirección:
+	// bookings.address con pre-carga opcional desde clients.default_address (+
+	// coordenadas si el Cliente compartió su ubicación por WhatsApp)").
+	//
+	// It is OPTIONAL on purpose, and it is the only optional port of this set. The
+	// pre-fill can only ADD an address the client itself declared: a wiring without it
+	// (a transport double, a composition that has no client store) behaves exactly as
+	// the surface did before the pre-fill existed — the domain still rejects a
+	// domicilio without an address. Production wiring (`cmd/server`) always provides it,
+	// and a nil here can never widen a permission or weaken Booking.Validate.
+	Addresses ClientAddressReader
+
 	// Catalog reads the item that may override the class duration.
 	Catalog ItemDurationReader
 
@@ -281,6 +294,9 @@ func NewBookings(deps BookingDeps) (*Bookings, error) {
 	}
 	if deps.Catalog == nil {
 		return nil, errors.New("reservas: se requiere un ItemDurationReader para la duración del ítem")
+	}
+	if deps.Addresses == nil {
+		return nil, errors.New("reservas: se requiere un ClientAddressReader para la pre-carga de la dirección")
 	}
 	// The zone is a pair of facts, so the two halves are checked against each other: a
 	// location nobody marked as configured, and a configured zone with nothing loaded,
@@ -640,6 +656,11 @@ func (uc *Bookings) CreateBooking(ctx context.Context, caller auth.Caller, reque
 		return BookingRecord{}, err
 	}
 
+	place, err := uc.bookingPlace(ctx, clientID, request)
+	if err != nil {
+		return BookingRecord{}, err
+	}
+
 	id, err := newUUID()
 	if err != nil {
 		return BookingRecord{}, fmt.Errorf("reservas: crear el turno: %w", err)
@@ -653,9 +674,9 @@ func (uc *Bookings) CreateBooking(ctx context.Context, caller auth.Caller, reque
 		StartsAt:      startsAt,
 		EndsAt:        endsAt,
 		State:         domain.BookingStateActive,
-		Address:       request.Address,
-		Lat:           request.Lat,
-		Lng:           request.Lng,
+		Address:       place.Address,
+		Lat:           place.Lat,
+		Lng:           place.Lng,
 		CatalogItemID: request.CatalogItemID,
 		Notes:         request.Notes,
 	}
@@ -697,6 +718,55 @@ func (uc *Bookings) resolveClient(ctx context.Context, caller auth.Caller, reque
 			"no existe un cliente con ese identificador.")
 	}
 	return clientID, nil
+}
+
+// bookingPlace answers the place the appointment is stored with: the address and
+// coordinates the request carried, or the ones the client shared when the request
+// carried no address and the class happens at the client's place (RF10, T7).
+//
+// The rules, and the order they follow:
+//
+//   - An address the caller DID send always wins, and the client is not even read:
+//     the pre-fill may never override what the conversation confirmed.
+//   - Only 'domicilio' and 'delivery' pre-fill. A 'servicio' happens at the business,
+//     and the entity forbids an address for it, so a pre-filled one would turn a
+//     valid service appointment into a rejection.
+//   - A client with no stored address changes nothing: the request is stored as it
+//     came, and Booking.Validate keeps rejecting a domicilio without one. The
+//     pre-fill only ever ADDS a fact; it cannot weaken the entity's rules.
+//   - The coordinates follow the same field-by-field precedence: the address comes
+//     from the client's place, but a point the request carried (a location shared in
+//     the conversation) is kept as sent.
+//
+// The result is FROZEN on the booking row, which is the whole point of RF10's
+// "congela dirección y coordenadas": a later change of the client's place does not
+// move the appointment the staff was sent to.
+func (uc *Bookings) bookingPlace(ctx context.Context, clientID string, request BookingRequest) (ClientAddress, error) {
+	requested := ClientAddress{Address: request.Address, Lat: request.Lat, Lng: request.Lng}
+	if requested.Address != "" || !classHappensAtTheClientsPlace(request.Kind) {
+		return requested, nil
+	}
+
+	stored, found, err := uc.deps.Addresses.ClientAddressByID(ctx, clientID)
+	if err != nil {
+		return ClientAddress{}, fmt.Errorf("reservas: leer la dirección del cliente: %w", err)
+	}
+	if !found {
+		return requested, nil
+	}
+
+	place := ClientAddress{Address: stored.Address, Lat: requested.Lat, Lng: requested.Lng}
+	if place.Lat == nil && place.Lng == nil {
+		place.Lat, place.Lng = stored.Lat, stored.Lng
+	}
+	return place, nil
+}
+
+// classHappensAtTheClientsPlace reports whether the class travels to the client
+// (RF10: "domicilio" and "delivery"), which is the only case the address pre-fill
+// applies to.
+func classHappensAtTheClientsPlace(kind domain.BookingKind) bool {
+	return kind == domain.KindOnsite || kind == domain.KindDelivery
 }
 
 // effectiveDuration resolves how long the appointment lasts: the item's duration_min

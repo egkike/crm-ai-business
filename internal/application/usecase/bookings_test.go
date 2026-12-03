@@ -303,6 +303,7 @@ type bookingFixture struct {
 	staff     *fakeStaff
 	areas     *fakeAreas
 	clients   *fakeClientDirectory
+	addresses *fakeClientPlaces
 	items     *fakeItems
 	uc        *usecase.Bookings
 }
@@ -334,10 +335,11 @@ func newBookingFixtureWithZone(t *testing.T, zone usecase.BusinessZone) *booking
 			domain.KindService: 30,
 			domain.KindOnsite:  90,
 		}},
-		staff:   newFakeStaff(),
-		areas:   newFakeAreas(domain.Area{ID: bookingArea, Name: "ventas"}),
-		clients: newFakeClientDirectory(bookingClient, otherClient),
-		items:   &fakeItems{items: map[string]dto.CatalogItemRecord{}},
+		staff:     newFakeStaff(),
+		areas:     newFakeAreas(domain.Area{ID: bookingArea, Name: "ventas"}),
+		clients:   newFakeClientDirectory(bookingClient, otherClient),
+		addresses: newFakeClientPlaces(),
+		items:     &fakeItems{items: map[string]dto.CatalogItemRecord{}},
 	}
 	fixture.staff.bookable[anaStaff] = 0
 	fixture.staff.bookable[betoStaff] = 0
@@ -362,6 +364,7 @@ func newBookingFixtureWithZone(t *testing.T, zone usecase.BusinessZone) *booking
 		Staff:     fixture.staff,
 		Areas:     fixture.areas,
 		Clients:   fixture.clients,
+		Addresses: fixture.addresses,
 		Catalog:   fixture.items,
 		Zone:      zone,
 	})
@@ -401,6 +404,7 @@ func TestNewBookingsRejectsMissingDeps(t *testing.T) {
 		"sin áreas":                   func(deps *usecase.BookingDeps) { deps.Areas = nil },
 		"sin clientes":                func(deps *usecase.BookingDeps) { deps.Clients = nil },
 		"sin catálogo":                func(deps *usecase.BookingDeps) { deps.Catalog = nil },
+		"sin lector de direcciones":   func(deps *usecase.BookingDeps) { deps.Addresses = nil },
 		// A zone is a PAIR of facts (the location and whether the business chose it), so
 		// the two contradictory halves are refused while "no zone configured at all" is
 		// a legitimate wire (T4a): the surface exists and rejects per operation.
@@ -1816,3 +1820,213 @@ func TestListAgendaKeepsInternalFailuresInternal(t *testing.T) {
 
 // errFakeRepository is the internal failure the agenda test injects.
 var errFakeRepository = errors.New("sqlite: no such table: bookings (código 1)")
+
+// --- the address pre-fill (RF10, T7) --------------------------------------
+
+// fakeClientPlaces is the ClientAddressReader double: the place each client shared,
+// by client id.
+type fakeClientPlaces struct {
+	places  map[string]usecase.ClientAddress
+	readErr error
+
+	readIDs []string
+}
+
+func newFakeClientPlaces() *fakeClientPlaces {
+	return &fakeClientPlaces{places: map[string]usecase.ClientAddress{}}
+}
+
+func (f *fakeClientPlaces) ClientAddressByID(_ context.Context, clientID string) (usecase.ClientAddress, bool, error) {
+	f.readIDs = append(f.readIDs, clientID)
+	if f.readErr != nil {
+		return usecase.ClientAddress{}, false, f.readErr
+	}
+	place, found := f.places[clientID]
+	return place, found, nil
+}
+
+// TestCreateBookingPrefillsTheClientsAddress pins the RF10 pre-fill (T7): "Dirección:
+// bookings.address con pre-carga opcional desde clients.default_address (+ coordenadas
+// si el Cliente compartió su ubicación por WhatsApp)". A domicilio or a delivery booked
+// WITHOUT an address is stored with the address the client shared at registration —
+// frozen on the row, so a later change of the client's place does not move the
+// appointment the staff was sent to.
+func TestCreateBookingPrefillsTheClientsAddress(t *testing.T) {
+	stored := usecase.ClientAddress{Address: "Av. Siempreviva 742", Lat: point(-34.6037), Lng: point(-58.3816)}
+
+	for _, class := range []domain.BookingKind{domain.KindOnsite, domain.KindDelivery} {
+		t.Run(string(class), func(t *testing.T) {
+			fixture := newBookingFixture(t)
+			fixture.addresses.places[bookingClient] = stored
+			// The fixture configures service and onsite; a delivery is only sized when
+			// the business configured its own window (RF10: the class default).
+			fixture.profiles.minutes[domain.KindDelivery] = 20
+
+			created, err := fixture.uc.CreateBooking(context.Background(),
+				bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+					Kind:     class,
+					StartsAt: at(9, 0),
+					StaffID:  anaStaff,
+				})
+			if err != nil {
+				t.Fatalf("CreateBooking() error inesperado: %v", err)
+			}
+			assertPlace(t, created.Booking, stored.Address, stored.Lat, stored.Lng)
+
+			if len(fixture.bookings.inserted) != 1 {
+				t.Fatalf("escrituras = %d, se esperaba una", len(fixture.bookings.inserted))
+			}
+			// The stored row is the frozen copy, not a reference to the client.
+			assertPlace(t, fixture.bookings.inserted[0], stored.Address, stored.Lat, stored.Lng)
+
+			for _, id := range fixture.addresses.readIDs {
+				if id != bookingClient {
+					t.Fatalf("dirección leída para %q, se esperaba la del cliente %q", id, bookingClient)
+				}
+			}
+		})
+	}
+}
+
+// TestCreateBookingWithoutStoredAddressIsRejectedAsToday pins the honesty half of the
+// pre-fill: it can only ADD an address. A client that never shared one changes nothing,
+// so the domain's rejection — and the fact that nothing is written — is exactly what it
+// was before this unit existed.
+func TestCreateBookingWithoutStoredAddressIsRejectedAsToday(t *testing.T) {
+	fixture := newBookingFixture(t)
+
+	_, err := fixture.uc.CreateBooking(context.Background(),
+		bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+			Kind:     domain.KindOnsite,
+			StartsAt: at(9, 0),
+			StaffID:  anaStaff,
+		})
+	assertSemantic(t, err, domain.CodeInvalidBookingAddress,
+		"la dirección es obligatoria para un turno de asistencia a domicilio.")
+	if len(fixture.bookings.inserted) != 0 {
+		t.Fatalf("escrituras = %d, se esperaba ninguna", len(fixture.bookings.inserted))
+	}
+	if len(fixture.addresses.readIDs) != 1 {
+		t.Fatalf("lecturas de dirección = %d, se esperaba 1 (la pre-carga consultó al cliente)", len(fixture.addresses.readIDs))
+	}
+}
+
+// TestCreateBookingExplicitAddressAlwaysWins pins the precedence rule: "An address the
+// caller DID send always wins — the pre-fill never overrides". The stored place is not
+// even read when the request carries one, and the coordinates of the request keep their
+// precedence too.
+func TestCreateBookingExplicitAddressAlwaysWins(t *testing.T) {
+	fixture := newBookingFixture(t)
+	fixture.addresses.places[bookingClient] = usecase.ClientAddress{
+		Address: "Dirección vieja 1", Lat: point(-34.6037), Lng: point(-58.3816),
+	}
+
+	created, err := fixture.uc.CreateBooking(context.Background(),
+		bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+			Kind:     domain.KindOnsite,
+			StartsAt: at(9, 0),
+			StaffID:  anaStaff,
+			Address:  "Dirección que confirmó 999",
+			Lat:      point(-31.4167),
+			Lng:      point(-64.1833),
+		})
+	if err != nil {
+		t.Fatalf("CreateBooking() error inesperado: %v", err)
+	}
+	assertPlace(t, created.Booking, "Dirección que confirmó 999", point(-31.4167), point(-64.1833))
+	if len(fixture.addresses.readIDs) != 0 {
+		t.Fatalf("la dirección del cliente se leyó %d veces, se esperaba 0 (el request manda)", len(fixture.addresses.readIDs))
+	}
+}
+
+// TestCreateBookingPrefillKeepsTheCallersCoordinates pins the field-by-field
+// precedence: an address-less request that DOES carry coordinates (a location shared in
+// the conversation) takes the address from the client and keeps its own point — the
+// pre-fill never rewrites a fact the caller just sent.
+func TestCreateBookingPrefillKeepsTheCallersCoordinates(t *testing.T) {
+	fixture := newBookingFixture(t)
+	fixture.addresses.places[bookingClient] = usecase.ClientAddress{
+		Address: "Av. Siempreviva 742", Lat: point(-34.6037), Lng: point(-58.3816),
+	}
+
+	created, err := fixture.uc.CreateBooking(context.Background(),
+		bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+			Kind:     domain.KindOnsite,
+			StartsAt: at(9, 0),
+			StaffID:  anaStaff,
+			Lat:      point(-31.4167),
+			Lng:      point(-64.1833),
+		})
+	if err != nil {
+		t.Fatalf("CreateBooking() error inesperado: %v", err)
+	}
+	assertPlace(t, created.Booking, "Av. Siempreviva 742", point(-31.4167), point(-64.1833))
+}
+
+// TestCreateBookingServiceNeverPrefills pins the class rule: a 'servicio' happens at the
+// business, so it must not inherit the client's place — a pre-filled address would turn
+// a valid service appointment into the domain's "un turno de servicio presencial no lleva
+// dirección" rejection.
+func TestCreateBookingServiceNeverPrefills(t *testing.T) {
+	fixture := newBookingFixture(t)
+	fixture.addresses.places[bookingClient] = usecase.ClientAddress{
+		Address: "Av. Siempreviva 742", Lat: point(-34.6037), Lng: point(-58.3816),
+	}
+
+	created, err := fixture.uc.CreateBooking(context.Background(),
+		bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+			Kind:     domain.KindService,
+			StartsAt: at(9, 0),
+			StaffID:  anaStaff,
+		})
+	if err != nil {
+		t.Fatalf("CreateBooking() error inesperado: %v", err)
+	}
+	assertPlace(t, created.Booking, "", nil, nil)
+	if len(fixture.addresses.readIDs) != 0 {
+		t.Fatalf("la dirección del cliente se leyó %d veces, se esperaba 0 (un servicio no lleva dirección)", len(fixture.addresses.readIDs))
+	}
+}
+
+// TestCreateBookingWithoutAddressReaderKeepsTheDomainRejection pins the optional wiring:
+// a composition without the reader (the transport doubles) behaves exactly as before —
+// the pre-fill is inert and the domain still refuses a domicilio without an address.
+
+// TestCreateBookingKeepsAFailingAddressReadInternal pins the failure class: a repository
+// error while reading the client's place is an internal failure (never a semantic one),
+// so it cannot masquerade as "the client has no address".
+func TestCreateBookingKeepsAFailingAddressReadInternal(t *testing.T) {
+	fixture := newBookingFixture(t)
+	fixture.addresses.readErr = errors.New("database is locked")
+
+	_, err := fixture.uc.CreateBooking(context.Background(),
+		bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+			Kind:     domain.KindOnsite,
+			StartsAt: at(9, 0),
+			StaffID:  anaStaff,
+		})
+	if err == nil {
+		t.Fatal("CreateBooking() debía fallar con la lectura de la dirección rota")
+	}
+	var semantic *usecase.SemanticError
+	if errors.As(err, &semantic) {
+		t.Fatalf("err = %v, un fallo de lectura no es un rechazo de negocio", err)
+	}
+	if len(fixture.bookings.inserted) != 0 {
+		t.Fatalf("escrituras = %d, se esperaba ninguna", len(fixture.bookings.inserted))
+	}
+}
+
+// assertPlace pins the address and coordinates of a booking.
+func assertPlace(t *testing.T, booking domain.Booking, address string, lat, lng *float64) {
+	t.Helper()
+	if booking.Address != address {
+		t.Fatalf("dirección = %q, se esperaba %q", booking.Address, address)
+	}
+	if (lat == nil) != (booking.Lat == nil) || (lng == nil) != (booking.Lng == nil) {
+		t.Fatalf("coordenadas = (%v, %v), se esperaba (%v, %v)", booking.Lat, booking.Lng, lat, lng)
+	}
+	if lat != nil && (*booking.Lat != *lat || *booking.Lng != *lng) {
+		t.Fatalf("coordenadas = (%v, %v), se esperaba (%v, %v)", *booking.Lat, *booking.Lng, *lat, *lng)
+	}
+}

@@ -85,6 +85,9 @@ type fakeBookingStack struct {
 	clients    map[string]bool
 	items      map[string]dto.CatalogItemRecord
 
+	// clientPlaces is the address each client shared at registration (RF10 pre-fill, T7).
+	clientPlaces map[string]usecase.ClientAddress
+
 	// The observations: what reached the layer under the wire.
 	writes       []domain.Booking
 	cancels      []string
@@ -104,15 +107,16 @@ type fakeBookingStack struct {
 
 func newFakeBookingStack() *fakeBookingStack {
 	return &fakeBookingStack{
-		bookings:   map[string]domain.Booking{},
-		schedule:   map[string][]domain.ScheduleEntry{},
-		exceptions: map[string][]domain.HoursException{},
-		minutes:    map[domain.BookingKind]int{},
-		buffers:    map[string]int{},
-		areaStaff:  map[string][]string{},
-		areas:      map[string]domain.Area{},
-		clients:    map[string]bool{},
-		items:      map[string]dto.CatalogItemRecord{},
+		bookings:     map[string]domain.Booking{},
+		schedule:     map[string][]domain.ScheduleEntry{},
+		exceptions:   map[string][]domain.HoursException{},
+		minutes:      map[domain.BookingKind]int{},
+		buffers:      map[string]int{},
+		areaStaff:    map[string][]string{},
+		areas:        map[string]domain.Area{},
+		clients:      map[string]bool{},
+		items:        map[string]dto.CatalogItemRecord{},
+		clientPlaces: map[string]usecase.ClientAddress{},
 	}
 }
 
@@ -240,6 +244,13 @@ func (f *fakeBookingStack) DeleteException(_ context.Context, accountID, id stri
 
 // --- usecase.StaffBufferStore ----------------------------------------------
 
+// ClientAddressByID is the RF10 pre-fill read: the place the client shared at
+// registration, absent for a client that never shared one.
+func (f *fakeBookingStack) ClientAddressByID(_ context.Context, clientID string) (usecase.ClientAddress, bool, error) {
+	place, found := f.clientPlaces[clientID]
+	return place, found, nil
+}
+
 func (f *fakeBookingStack) ReplaceWeekAndBuffer(_ context.Context, accountID string, entries []domain.ScheduleEntry, bufferMin *int) (bool, error) {
 	if _, bookable := f.buffers[accountID]; !bookable {
 		return false, nil
@@ -347,6 +358,7 @@ func newBookingsFixtureWithZone(t *testing.T, zone usecase.BusinessZone) *bookin
 		Areas:     stack,
 		Clients:   stack,
 		Catalog:   stack,
+		Addresses: stack,
 		Zone:      zone,
 	})
 	if err != nil {
@@ -795,7 +807,7 @@ func TestBookingDependenciesAreWiredAsAWhole(t *testing.T) {
 	stack := newFakeBookingStack()
 	uc, err := usecase.NewBookings(usecase.BookingDeps{
 		Bookings: stack, Reader: stack, Schedules: stack, Profiles: stack,
-		Staff: stack, Areas: stack, Clients: stack, Catalog: stack,
+		Staff: stack, Areas: stack, Clients: stack, Catalog: stack, Addresses: stack,
 		Zone: configuredBookingZone(time.UTC),
 	})
 	if err != nil {
@@ -1642,4 +1654,53 @@ func TestCreateBookingEchoesTheAddressAndTheCoordinates(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCreateBookingPreFillsTheAddressTheClientShared pins the RF10 pre-fill (T7) at the
+// transport boundary: a `domicilio` booking that carries no address of its own is created
+// with the place the client shared when it registered, and the answer echoes it — that echo
+// is the verifiable base of the "confirma la dirección en texto" step.
+//
+// The precedence is asserted on the second arm: an address the caller sends always wins, so
+// the pre-fill can never overwrite what the agent just read back from the client.
+func TestCreateBookingPreFillsTheAddressTheClientShared(t *testing.T) {
+	fixture := newBookingsFixture(t)
+	lat, lng := -34.603684, -58.411234
+	fixture.stack.clientPlaces[bookingClientID] = usecase.ClientAddress{
+		Address: "Av. Corrientes 1234, 5º B",
+		Lat:     &lat,
+		Lng:     &lng,
+	}
+
+	t.Run("la reserva hereda la dirección del cliente", func(t *testing.T) {
+		response := callTool(t, fixture.handler, bookingClientCaller, bookingCreateTool,
+			`{"kind":"domicilio","starts_at":"`+bookingInstant(10, 0)+`","staff_id":"`+bookingStaffID+`"}`)
+		var created bookingWire
+		structuredContent(t, response, &created)
+
+		if created.Address != "Av. Corrientes 1234, 5º B" {
+			t.Fatalf("dirección devuelta = %q, se esperaba la que el cliente compartió al registrarse", created.Address)
+		}
+		if created.Lat == nil || *created.Lat != -34.603684 {
+			t.Fatalf("latitud devuelta = %v, se esperaba la congelada del cliente", created.Lat)
+		}
+		if len(fixture.stack.writes) != 1 {
+			t.Fatalf("reservas escritas = %d, se esperaba 1", len(fixture.stack.writes))
+		}
+		stored := fixture.stack.writes[0]
+		if stored.Address != "Av. Corrientes 1234, 5º B" {
+			t.Fatalf("dirección almacenada = %q, se esperaba la del cliente", stored.Address)
+		}
+	})
+
+	t.Run("la dirección del request gana sobre la del cliente", func(t *testing.T) {
+		response := callTool(t, fixture.handler, bookingClientCaller, bookingCreateTool,
+			`{"kind":"domicilio","starts_at":"`+bookingInstant(12, 0)+`","staff_id":"`+bookingStaffID+`",`+
+				`"address":"Otra calle 999"}`)
+		var created bookingWire
+		structuredContent(t, response, &created)
+		if created.Address != "Otra calle 999" {
+			t.Fatalf("dirección devuelta = %q, se esperaba la del request (la pre-carga no pisa lo que el caller manda)", created.Address)
+		}
+	})
 }

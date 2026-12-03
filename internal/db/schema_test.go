@@ -659,3 +659,56 @@ func TestBusinessTimezoneColumn(t *testing.T) {
 			strings.Repeat("a", 65))
 	})
 }
+
+// TestClientAddressColumns pins the migration-8 columns of `clients` (RF10, T7):
+// the place a client shared over WhatsApp, which the booking pre-fill reads.
+// They mirror the invariants the bookings row already enforces — the coordinates
+// travel as a pair, inside their ranges, and only with an address — and NULL is
+// "the client never shared one", never a zero coordinate (0,0 is the Gulf of
+// Guinea, a real place nobody meant).
+func TestClientAddressColumns(t *testing.T) {
+	handle := openTempDB(t)
+	clientID := uuidLike(810)
+	mustExec(t, handle, `INSERT INTO clients (id, phone) VALUES (?, ?)`, clientID, "+5491100000810")
+
+	t.Run("nacen NULL: el cliente no compartió dirección", func(t *testing.T) {
+		if got := queryValue(t, handle, `
+SELECT COUNT(*) FROM clients
+WHERE id = ? AND default_address IS NULL AND default_lat IS NULL AND default_lng IS NULL`, clientID); got != "1" {
+			t.Fatalf("la dirección debe nacer NULL (el cliente no la compartió), count=%s", got)
+		}
+	})
+
+	t.Run("acepta dirección y coordenadas juntas", func(t *testing.T) {
+		mustExec(t, handle, `
+UPDATE clients SET default_address = ?, default_lat = ?, default_lng = ? WHERE id = ?`,
+			"Av. Siempreviva 742", -34.6037, -58.3816, clientID)
+	})
+
+	t.Run("acepta dirección sin coordenadas", func(t *testing.T) {
+		mustExec(t, handle, `
+UPDATE clients SET default_address = ?, default_lat = NULL, default_lng = NULL WHERE id = ?`,
+			"Av. Siempreviva 742", clientID)
+	})
+
+	t.Run("una coordenada sola es rechazada", func(t *testing.T) {
+		mustFail(t, handle, "CHECK", `UPDATE clients SET default_lat = ? WHERE id = ?`, -34.6037, clientID)
+		mustFail(t, handle, "CHECK", `UPDATE clients SET default_lng = ? WHERE id = ?`, -58.3816, clientID)
+	})
+
+	t.Run("coordenadas fuera de rango son rechazadas", func(t *testing.T) {
+		mustFail(t, handle, "CHECK", `
+UPDATE clients SET default_lat = ?, default_lng = ? WHERE id = ?`, 91.0, -58.3816, clientID)
+		mustFail(t, handle, "CHECK", `
+UPDATE clients SET default_lat = ?, default_lng = ? WHERE id = ?`, -34.6037, 181.0, clientID)
+	})
+
+	t.Run("coordenadas sin dirección son rechazadas", func(t *testing.T) {
+		mustExec(t, handle, `UPDATE clients SET default_address = NULL WHERE id = ?`, clientID)
+		mustFail(t, handle, "CHECK", `
+UPDATE clients SET default_lat = ?, default_lng = ? WHERE id = ?`, -34.6037, -58.3816, clientID)
+		mustFail(t, handle, "CHECK", `
+UPDATE clients SET default_address = ?, default_lat = ?, default_lng = ? WHERE id = ?`,
+			"  ", -34.6037, -58.3816, clientID)
+	})
+}

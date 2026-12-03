@@ -111,8 +111,13 @@ layers. Cycles are forbidden.
    at the composition root + in-usecase `auth.RequireRole`.
    - **Sole documented exception — the anonymous registration seam `register_client`:** the
      tool carries no RBAC role entry and accepts no role parameter; its only identity signal
-     is a non-empty `X-Caller-Id` header. Compensating controls are the security boundary:
-     per-channel-identifier registration rate limit, `accounts` collision rejection,
+     is a non-empty `X-Caller-Id` header. It accepts the sender's OWN optional address
+     (`address`, `lat`, `lng`) — a self-description of where the caller lives, never another
+     client's data, validated before anything is written: a malformed or partial coordinate,
+     or coordinates without an address, rejects the whole registration and creates nothing.
+     Compensating controls are the security boundary:
+     per-channel-identifier registration rate limit (which also bounds the address write),
+     `accounts` collision rejection,
      fail-closed e-mail collision handling (no auto-linking of a foreign e-mail), masked
      audit events. A review finding accusing `register_client` of violating the RBAC
      contract reports an accepted design, not a defect — cite this exception.
