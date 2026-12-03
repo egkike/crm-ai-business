@@ -49,13 +49,10 @@ indented() { printf '  %s\n' "$(assign "$1" "$2")"; } # "  KEY=value"
 commented() { printf '# %s\n' "$1"; }                 # "# KEY=value"
 squoted() { printf "%s='%s'\n" "$1" "$2"; }            # KEY='value' (no expansion)
 
-# Case entry point: every case calls this first. It truncates the capture file and
-# rebuilds $REPO from nothing (guard + harness copied in, fresh git repo, empty
-# blocklist and docs.md), so no case inherits the previous one's fixture.
-# It CONSUMES the suite-level $REPO/$OUT globals and never reassigns them; only
-# meta_begin() moves them, to $SANDBOX/meta and $SANDBOX/meta-out. Nothing restores
-# them, which is why the S9 meta-case calls meta_begin() inside a subshell: that
-# reassignment dies with the subshell and the suite's own sandbox survives.
+# Case entry point: truncates the capture file and rebuilds $REPO from nothing, so no
+# case inherits the previous fixture. It CONSUMES the suite-level $REPO/$OUT and never
+# reassigns them — only meta_begin() moves them, and nothing restores them, which is why
+# the S9 meta-case calls it inside a subshell (the move dies with the subshell).
 begin() {
   # run_guard()'s capture file: created explicitly (reviewer finding R3-001).
   : > "$OUT"

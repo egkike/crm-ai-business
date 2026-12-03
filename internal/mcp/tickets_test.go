@@ -85,10 +85,16 @@ var ticketTypeIDs = map[string]string{
 	"venta":                    ventaTicketTypeID,
 }
 
-// ticketTypeID resolves a type name the way the persistence adapter does, with
-// the honest failure of a table lookup the double cannot answer: the empty id.
+// ticketTypeID resolves a type name the way the persistence adapter does. A name the
+// curated table does not know still gets a stable id derived from the name, so a test
+// that invents a type reads back the id its ticket was stored with instead of the empty
+// string that made "no such type" and "unmapped type" indistinguishable (rider
+// R3-sweep-fallback-empty-type-id).
 func ticketTypeID(typeName string) string {
-	return ticketTypeIDs[typeName]
+	if id, known := ticketTypeIDs[typeName]; known {
+		return id
+	}
+	return "type-" + typeName
 }
 
 // isClosed answers "is this ticket's conversation over?" from the configured
