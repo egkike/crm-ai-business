@@ -241,12 +241,12 @@ type BookingDeps struct {
 	// bookings.address con pre-carga opcional desde clients.default_address (+
 	// coordenadas si el Cliente compartió su ubicación por WhatsApp)").
 	//
-	// It is OPTIONAL on purpose, and it is the only optional port of this set. The
-	// pre-fill can only ADD an address the client itself declared: a wiring without it
-	// (a transport double, a composition that has no client store) behaves exactly as
-	// the surface did before the pre-fill existed — the domain still rejects a
-	// domicilio without an address. Production wiring (`cmd/server`) always provides it,
-	// and a nil here can never widen a permission or weaken Booking.Validate.
+	// It is REQUIRED, like every other port of this set, and the reason is the one they
+	// all share: an optional reader would let a wiring mistake disable the pre-fill in
+	// silence — a domicilio would simply stop inheriting the client's address and nobody
+	// would see why. NewBookings refuses a nil. The pre-fill can only ADD a place the
+	// client itself declared, so no wiring of this port can widen a permission or
+	// weaken Booking.Validate.
 	Addresses ClientAddressReader
 
 	// Catalog reads the item that may override the class duration.
