@@ -39,14 +39,6 @@ const (
 	accountExistsByID = `SELECT 1 FROM accounts WHERE id = ?`
 )
 
-// accountQueries and clientQueries are the resolution order inside each table:
-// the WhatsApp-style phone match first, the e-mail match second. Both columns
-// are UNIQUE, so at most one of them can answer for a given caller-id.
-var (
-	accountQueries = []string{queryAccountByPhone, queryAccountByEmail}
-	clientQueries  = []string{queryClientByPhone, queryClientByEmail}
-)
-
 // CallerLookup is the SQLite adapter of auth.CallerLookup: it resolves a
 // verbatim caller-id to the row it belongs to (accounts or clients) and maps
 // it to an auth.Identity.
@@ -88,7 +80,7 @@ func (l *CallerLookup) LookupCaller(ctx context.Context, callerID string) (auth.
 		return auth.Identity{}, auth.ErrCallerNotFound
 	}
 
-	account, found, err := l.lookupAccount(ctx, callerID)
+	account, found, err := matchRow(ctx, l.db, accountLookup, callerID)
 	if err != nil {
 		return auth.Identity{}, err
 	}
@@ -96,7 +88,7 @@ func (l *CallerLookup) LookupCaller(ctx context.Context, callerID string) (auth.
 		return accountIdentity(account)
 	}
 
-	client, found, err := l.lookupClient(ctx, callerID)
+	client, found, err := matchRow(ctx, l.db, clientLookup, callerID)
 	if err != nil {
 		return auth.Identity{}, err
 	}
@@ -106,6 +98,10 @@ func (l *CallerLookup) LookupCaller(ctx context.Context, callerID string) (auth.
 		return auth.Identity{ID: client.id, Name: client.name, Role: auth.RoleClient, Enabled: true}, nil
 	}
 
+	// Ninguna tabla respondió. Esta sentencia es el único lugar donde se produce
+	// el centinela: el camino por consulta reporta "no hay fila" como
+	// found == false, nunca como error, así que un fallo de lectura no puede
+	// volverse "no encontrado".
 	return auth.Identity{}, auth.ErrCallerNotFound
 }
 
@@ -145,102 +141,120 @@ type clientRow struct {
 	name string
 }
 
-// lookupAccount tries each account query in order and reports whether one
-// matched.
-func (l *CallerLookup) lookupAccount(ctx context.Context, callerID string) (accountRow, bool, error) {
-	for _, query := range accountQueries {
-		row, err := l.findAccount(ctx, query, callerID)
-		switch {
-		case err == nil:
-			return row, true, nil
-		case errors.Is(err, auth.ErrCallerNotFound):
-			continue
+// rowDecoder reads the columns a lookup query selects into its row carrier: the
+// column set belongs to the statement, so the decoder is the only place that
+// knows it.
+type rowDecoder[T any] func(*sql.Rows) (T, error)
+
+// decodeAccount scans the four columns of an accounts query.
+func decodeAccount(rows *sql.Rows) (accountRow, error) {
+	var row accountRow
+	if err := rows.Scan(&row.id, &row.name, &row.role, &row.active); err != nil {
+		return accountRow{}, err
+	}
+	return row, nil
+}
+
+// decodeClient scans the two columns of a clients query.
+func decodeClient(rows *sql.Rows) (clientRow, error) {
+	var row clientRow
+	if err := rows.Scan(&row.id, &row.name); err != nil {
+		return clientRow{}, err
+	}
+	return row, nil
+}
+
+// lookupTarget describes one table's resolution as data: the table it reads
+// (diagnostics only, never part of a statement), the statements to try in order
+// and the decoder of their columns.
+//
+// It groups the three facts in one value so a call site cannot swap the table
+// with the caller-id when it invokes matchRow — both are strings, and a swap
+// would compile while corrupting the diagnostics.
+type lookupTarget[T any] struct {
+	table   string
+	queries []string
+	decode  rowDecoder[T]
+}
+
+// accountLookup and clientLookup are the resolution order inside each table: the
+// WhatsApp-style phone match first, the e-mail match second. Both columns are
+// UNIQUE, so at most one of them can answer for a given caller-id.
+var (
+	accountLookup = lookupTarget[accountRow]{
+		table:   "accounts",
+		queries: []string{queryAccountByPhone, queryAccountByEmail},
+		decode:  decodeAccount,
+	}
+	clientLookup = lookupTarget[clientRow]{
+		table:   "clients",
+		queries: []string{queryClientByPhone, queryClientByEmail},
+		decode:  decodeClient,
+	}
+)
+
+// matchRow is the single query path of identity resolution: it runs one table's
+// statements in order against the verbatim caller-id and returns the row of the
+// first statement that answers.
+//
+// The two outcomes a reader must never confuse are explicit in the return tuple
+// instead of being reconstructed from the order in which the statements happen
+// to be asked: err == nil with found == false is "ninguna fila coincide con este
+// caller-id" — the semantic outcome the resolver turns into the registration
+// loop — while a non-nil error means the statement could not run, or answered
+// with more than one row, and is always internal. auth.ErrCallerNotFound is
+// deliberately not a control signal on this path: the sentinel is produced
+// exactly once, at the boundary in LookupCaller, so a failed read can never be
+// read back as "no encontrado" (backlog R2-001/R3-002, review 31ae9e99067acc33).
+//
+// Two rows are impossible under the UNIQUE indexes; detecting them anyway keeps a
+// corrupted or hand-edited file from being resolved to whichever row SQLite
+// happened to return first (PRD §3.7: "0 o 1, nunca ambiguo").
+func matchRow[T any](ctx context.Context, db *sql.DB, target lookupTarget[T], callerID string) (T, bool, error) {
+	var zero T
+
+	// scan runs one statement to completion and returns every row it answered
+	// with. The rows are closed per statement, so a statement that failed does not
+	// stay open while the next one runs.
+	scan := func(query string) ([]T, error) {
+		rows, err := db.QueryContext(ctx, query, callerID)
+		if err != nil {
+			return nil, fmt.Errorf("repositorio de identidad: consultar %s: %w", target.table, err)
+		}
+		defer func() { _ = rows.Close() }()
+
+		var matched []T
+		for rows.Next() {
+			row, err := target.decode(rows)
+			if err != nil {
+				return nil, fmt.Errorf("repositorio de identidad: leer %s: %w", target.table, err)
+			}
+			matched = append(matched, row)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("repositorio de identidad: leer %s: %w", target.table, err)
+		}
+		return matched, nil
+	}
+
+	for _, query := range target.queries {
+		matched, err := scan(query)
+		if err != nil {
+			return zero, false, err
+		}
+		switch len(matched) {
+		case 0:
+			// Esta consulta corrió y no respondió nada: la siguiente puede
+			// responder. "No hay fila" es esta rama — el bucle continúa y nada se
+			// reporta como fallo.
+		case 1:
+			return matched[0], true, nil
 		default:
-			return accountRow{}, false, err
+			return zero, false, fmt.Errorf("identidad ambigua: %d filas de %s para un identificador natural (se espera 0 o 1)", len(matched), target.table)
 		}
 	}
-	return accountRow{}, false, nil
-}
 
-// lookupClient tries each client query in order and reports whether one
-// matched.
-func (l *CallerLookup) lookupClient(ctx context.Context, callerID string) (clientRow, bool, error) {
-	for _, query := range clientQueries {
-		row, err := l.findClient(ctx, query, callerID)
-		switch {
-		case err == nil:
-			return row, true, nil
-		case errors.Is(err, auth.ErrCallerNotFound):
-			continue
-		default:
-			return clientRow{}, false, err
-		}
-	}
-	return clientRow{}, false, nil
-}
-
-// findAccount runs one account query and returns the single matching row, or
-// auth.ErrCallerNotFound. Two rows are impossible under the UNIQUE indexes;
-// detecting them anyway keeps a corrupted or hand-edited file from being
-// resolved to whichever row SQLite happened to return first (PRD §3.7: "0 o 1,
-// nunca ambiguo").
-func (l *CallerLookup) findAccount(ctx context.Context, query, callerID string) (accountRow, error) {
-	rows, err := l.db.QueryContext(ctx, query, callerID)
-	if err != nil {
-		return accountRow{}, fmt.Errorf("repositorio de identidad: consultar accounts: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var found []accountRow
-	for rows.Next() {
-		var row accountRow
-		if err := rows.Scan(&row.id, &row.name, &row.role, &row.active); err != nil {
-			return accountRow{}, fmt.Errorf("repositorio de identidad: leer accounts: %w", err)
-		}
-		found = append(found, row)
-	}
-	if err := rows.Err(); err != nil {
-		return accountRow{}, fmt.Errorf("repositorio de identidad: leer accounts: %w", err)
-	}
-
-	switch len(found) {
-	case 0:
-		return accountRow{}, auth.ErrCallerNotFound
-	case 1:
-		return found[0], nil
-	default:
-		return accountRow{}, fmt.Errorf("identidad ambigua: %d filas de accounts para un identificador natural (se espera 0 o 1)", len(found))
-	}
-}
-
-// findClient is findAccount for the clients table.
-func (l *CallerLookup) findClient(ctx context.Context, query, callerID string) (clientRow, error) {
-	rows, err := l.db.QueryContext(ctx, query, callerID)
-	if err != nil {
-		return clientRow{}, fmt.Errorf("repositorio de identidad: consultar clients: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var found []clientRow
-	for rows.Next() {
-		var row clientRow
-		if err := rows.Scan(&row.id, &row.name); err != nil {
-			return clientRow{}, fmt.Errorf("repositorio de identidad: leer clients: %w", err)
-		}
-		found = append(found, row)
-	}
-	if err := rows.Err(); err != nil {
-		return clientRow{}, fmt.Errorf("repositorio de identidad: leer clients: %w", err)
-	}
-
-	switch len(found) {
-	case 0:
-		return clientRow{}, auth.ErrCallerNotFound
-	case 1:
-		return found[0], nil
-	default:
-		return clientRow{}, fmt.Errorf("identidad ambigua: %d filas de clients para un identificador natural (se espera 0 o 1)", len(found))
-	}
+	return zero, false, nil
 }
 
 // accountIdentity maps an accounts row to an auth.Identity.

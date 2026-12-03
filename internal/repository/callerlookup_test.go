@@ -357,6 +357,104 @@ func TestLookupPropagatesDatabaseFailure(t *testing.T) {
 	}
 }
 
+// TestLookupSeparatesNoRowFromQueryFailure pinnea, en el límite del adaptador,
+// la distinción sobre la que se apoya la cadena fail-closed del resolver:
+// "ninguna fila coincide" es auth.ErrCallerNotFound — el desenlace semántico que
+// abre el bucle de registro —, mientras que "la consulta no pudo correr" es un
+// error interno que jamás puede renderizarse como "no te reconozco".
+//
+// Todos los casos comparten fixture y caller-id a propósito: lo único que cambia
+// es si las sentencias pudieron correr, así que el desenlace es toda la evidencia
+// de qué caso observó el adaptador. El caso de la tabla ausente siembra además la
+// fila de cliente que un fallback encontraría — si "no pude leer accounts" se
+// leyera como "no hay cuenta", ese operador quedaría degradado a cliente en
+// silencio, que es exactamente el error que el orden de las consultas no debe
+// poder producir (backlog R2-001/R3-002, review 31ae9e99067acc33).
+func TestLookupSeparatesNoRowFromQueryFailure(t *testing.T) {
+	const unknown = "+5491100000099"
+
+	cases := []struct {
+		name     string
+		prepare  func(t *testing.T, handle *sql.DB)
+		notFound bool
+	}{
+		{
+			name:     "ninguna fila coincide",
+			prepare:  nil, // esquema sano: las consultas corren y ninguna responde
+			notFound: true,
+		},
+		{
+			name: "la tabla accounts no se puede leer",
+			prepare: func(t *testing.T, handle *sql.DB) {
+				t.Helper()
+				seedClient(t, handle, client{id: uuid(96), phone: unknown, name: "Señuelo"})
+				if _, err := handle.Exec(`DROP TABLE accounts`); err != nil {
+					t.Fatalf("romper la tabla accounts: %v", err)
+				}
+			},
+		},
+		{
+			name: "el handle está cerrado",
+			prepare: func(t *testing.T, handle *sql.DB) {
+				t.Helper()
+				if err := handle.Close(); err != nil {
+					t.Fatalf("cerrar la base: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handle := openDB(t)
+			seedAccount(t, handle, account{id: uuid(95), phone: "+5491100000095", email: "alguien@example.com", role: "staff", active: true, name: "Alguien"})
+			seedClient(t, handle, client{id: uuid(94), phone: "+5491100000094", name: "Cliente"})
+			if tc.prepare != nil {
+				tc.prepare(t, handle)
+			}
+			lookup := newLookupOf(t, handle)
+			resolver, resolverErr := auth.NewCallerResolver(lookup)
+			if resolverErr != nil {
+				t.Fatalf("NewCallerResolver() error inesperado: %v", resolverErr)
+			}
+
+			identity, err := lookup.LookupCaller(context.Background(), unknown)
+			if identity != (auth.Identity{}) {
+				t.Fatalf("identidad = %+v, se esperaba la identidad cero en ambos casos", identity)
+			}
+
+			caller, resolveErr := resolver.Resolve(context.Background(), unknown)
+			if caller != (auth.Caller{}) {
+				t.Fatalf("caller = %+v, se esperaba el Caller cero en ambos casos", caller)
+			}
+
+			if tc.notFound {
+				if !errors.Is(err, auth.ErrCallerNotFound) {
+					t.Fatalf("LookupCaller(%q) err = %v, se esperaba ErrCallerNotFound (ninguna fila coincide)", unknown, err)
+				}
+				if !errors.Is(resolveErr, auth.ErrUnknownCaller) {
+					t.Fatalf("Resolve(%q) err = %v, se esperaba ErrUnknownCaller", unknown, resolveErr)
+				}
+				return
+			}
+
+			if err == nil {
+				t.Fatalf("LookupCaller(%q) err = nil, se esperaba un error interno (la consulta no pudo correr)", unknown)
+			}
+			if errors.Is(err, auth.ErrCallerNotFound) {
+				t.Fatalf("LookupCaller(%q) err = %v, un fallo de la consulta no es 'no encontrado'", unknown, err)
+			}
+			if resolveErr == nil {
+				t.Fatalf("Resolve(%q) err = nil, se esperaba un error interno", unknown)
+			}
+			var semantic *auth.CallerError
+			if errors.As(resolveErr, &semantic) {
+				t.Fatalf("Resolve(%q) err = %v (%q), un fallo de la consulta no es un rechazo semántico: debe colapsar como error interno", unknown, resolveErr, semantic.Code())
+			}
+		})
+	}
+}
+
 // insertCorruptRole writes an accounts row whose role violates the CHECK, on a
 // dedicated connection (the pragma is per-connection).
 func insertCorruptRole(t *testing.T, handle *sql.DB, id, phone, role string) {
