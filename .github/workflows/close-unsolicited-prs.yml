@@ -16,14 +16,21 @@
 #
 # Two consequences of the new trigger, handled here:
 #   - `workflow_run.pull_requests` is EMPTY for fork pull requests, so the PR is
-#     resolved through the API from `head_repository` + `head_branch`.
+#     resolved through the API: the script lists the open PRs and keeps only those
+#     whose head SHA equals the completed run's `HEAD_SHA` — the pull request that
+#     run actually saw. If more than one survives, the association is ambiguous: the
+#     script warns and closes nothing rather than picking one.
 #   - The job only ever acts on FORKS (`head_repository != this repository`), so a
 #     same-repository branch can never be closed by this policy.
 #
 # Threat model. Every value arrives through `env:` as a typed event field or as a
 # freshly read API value; no `${{ }}` expression is interpolated into a `run:`
-# script, which is the standard script-injection vector on these triggers. The PR
-# head is never checked out and contributor code is never executed.
+# script, which is the standard script-injection vector on these triggers, and no
+# event field is placed into a URL either: the list read is a fixed
+# `pulls?state=open` path, so a hostile ref has nothing to widen. What authorizes
+# a close is the head-SHA equality against the run's own head commit, so the list
+# can only ever surface pull requests that sit at the commit this run already saw.
+# The PR head is never checked out and contributor code is never executed.
 name: close-unsolicited-prs
 
 on:
@@ -36,7 +43,12 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: close-unsolicited-prs-${{ github.event.workflow_run.head_branch }}
+  # Keyed on the run's head repository + head SHA, NOT on `head_branch` alone: two
+  # different forks routinely push the same branch name (`main`, `fix/typo`), and a
+  # branch-keyed group made their runs wait on each other for no reason. The group is
+  # resolved before any API call, so the PR number is not available here; the head
+  # repository + commit is, and it identifies the exact pull request this run saw.
+  group: close-unsolicited-prs-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
 jobs:
@@ -52,20 +64,56 @@ jobs:
           GH_REPO: ${{ github.repository }}
           HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -eu
 
-          # workflow_run.pull_requests is empty for forks: resolve it from the ref.
-          number="$(gh api "repos/$GH_REPO/pulls?state=open&head=$HEAD_OWNER:$HEAD_BRANCH" \
-            -q '.[0].number // empty' 2>/dev/null || true)"
-          [ -n "$number" ] || exit 0
+          # workflow_run.pull_requests is empty for forks: resolve it from the API. Every
+          # open pull request is listed on purpose — no `head=` filter, so no branch text
+          # reaches a URL and a hostile ref cannot widen the result set at all. What
+          # authorizes the close is the head-SHA equality below: only the pull request
+          # this run saw can match, and two of them matching is handled by refusing.
+          # --paginate walks every page, so the list is the whole set of open pull
+          # requests (per_page=100 is only the page size): a fork PR cannot fall off the
+          # end and be skipped without a line saying so.
+          rc=0
+          pulls="$(gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" \
+            -q '.[] | "\(.number) \(.head.sha)"' 2>/dev/null)" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            printf '::warning::%s\n' \
+              "could not list the open pull requests (gh api exit $rc); leaving them open"
+            exit 0
+          fi
+
+          matched="$(printf '%s\n' "$pulls" | awk -v sha="$HEAD_SHA" '$2 == sha { print $1 }')"
+          matched_count="$(printf '%s\n' "$matched" | grep -c . || true)"
+          case "$matched_count" in
+            1) number="$matched" ;;
+            0) exit 0 ;;
+            *)
+              printf '::warning::%s\n' \
+                "$matched_count open pull requests for $HEAD_OWNER:$HEAD_BRANCH share head commit $HEAD_SHA; refusing to close any of them"
+              exit 0
+              ;;
+          esac
 
           # Fail-closed trust boundary, unchanged from the pull_request_target era:
-          # the trusted associations are enumerated and everything unknown is closed
-          # (an enumerated deny-list would fail open on an association GitHub adds
-          # later). CONTRIBUTOR stays trusted: a merged contribution earns the
-          # benefit of the doubt, and the maintainer must never have a PR closed here.
-          association="$(gh api "repos/$GH_REPO/pulls/$number" -q '.author_association' 2>/dev/null || echo unknown)"
+          # the trusted associations are enumerated and every association the API does
+          # report is closed if it is not one of them (an enumerated deny-list would
+          # fail open on an association GitHub adds later). CONTRIBUTOR stays trusted: a
+          # merged contribution earns the benefit of the doubt, and the maintainer must
+          # never have a PR closed here.
+          # What never closes a PR is a FAILED read. Before this trigger the association
+          # came from the event payload and could not fail; an unreadable answer is not a
+          # denial, so it is logged and left for a human — closing a contributor's PR by
+          # accident is not recoverable, a stranger's PR staying open is.
+          rc=0
+          association="$(gh api "repos/$GH_REPO/pulls/$number" -q '.author_association' 2>/dev/null)" || rc=$?
+          if [ "$rc" -ne 0 ] || [ -z "$association" ]; then
+            printf '::warning::%s\n' \
+              "could not read the author association of pull request #$number (gh api exit $rc); leaving it open"
+            exit 0
+          fi
           case "$association" in
             OWNER|MEMBER|COLLABORATOR|CONTRIBUTOR) exit 0 ;;
           esac
