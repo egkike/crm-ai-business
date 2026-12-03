@@ -813,6 +813,42 @@ borde de grilla existe en el camino **por área**: cuando el cliente nombra al `
 elección es suya y el horario se acepta si está libre — el horario gobierna qué se
 **ofrece**, no qué se acepta.
 
+La dirección también puede venir de la **pre-carga del cliente** (RF10: «`bookings.address`
+con pre-carga opcional desde `clients.default_address` (+ coordenadas si el Cliente
+compartió su ubicación por WhatsApp)»). Un cliente que compartió su dirección al registrarse
+agenda la visita sin repetirla, y la reserva se **congela** con esa dirección y esas
+coordenadas:
+
+```bash
+# Bruno registra su dirección (el mismo loop público de RF3, ahora con su lugar)
+call "+5491155500003" '{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"register_client","arguments":{"display_name":"Bruno Demo","address":"Av. Corrientes 1234","lat":-34.6037,"lng":-58.3816}}}'
+# → created: false (Bruno ya estaba registrado) y la dirección queda guardada en su fila
+
+# pide un técnico SIN repetir la dirección: la reserva la toma del cliente
+call "+5491155500003" '{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"create_booking","arguments":{"kind":"domicilio","starts_at":"2026-12-10T12:00:00.000Z","staff_id":"00000000-0000-4000-8000-000000000002"}}}'
+# → address "Av. Corrientes 1234" y lat/lng congeladas, sin haberlas enviado en el request
+
+# una dirección enviada en el request SIEMPRE gana sobre la guardada
+call "+5491155500003" '{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"create_booking","arguments":{"kind":"domicilio","starts_at":"2026-12-10T13:00:00.000Z","staff_id":"00000000-0000-4000-8000-000000000002","address":"Av. Corrientes 9999"}}}'
+# → address "Av. Corrientes 9999"
+
+# un cliente sin dirección guardada no cambia nada: el rechazo es el de siempre
+mcp "+5491155500001" '{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"create_booking","arguments":{"kind":"domicilio","starts_at":"2026-12-10T14:00:00.000Z","staff_id":"00000000-0000-4000-8000-000000000002"}}}'
+```
+
+Esperado del último (nada se escribe):
+
+```json
+{"jsonrpc":"2.0","id":43,"error":{"code":-32002,
+  "message":"la dirección es obligatoria para un turno de asistencia a domicilio.",
+  "data":{"code":"invalid_booking_address"}}}
+```
+
+La pre-carga **sólo agrega** un dato que el propio cliente declaró: un `servicio` nunca la
+usa (se atiende en el negocio) y una dirección enviada por el agente nunca se pisa. El
+registro valida el lugar antes de escribir, así que una coordenada sola o fuera de rango
+rechaza el registro entero con `invalid_client_address` y no crea ningún cliente.
+
 ### 8. Lo que esta demo prueba
 
 | # | Criterio de aceptación (RF10) | Veredicto y evidencia | En la demo |
@@ -834,11 +870,11 @@ sostiene el test que se cita, no la corrida.
 
 ### Notas de honestidad (F3)
 
-- **`clients.default_address` no existe.** Las columnas siguen en la lista de diferidas
-  (`internal/db/schema.go:331`) y el DDL de `clients` no las tiene
-  (`internal/db/schema.go:334`), así que la dirección viaja **siempre** como argumento de
-  `create_booking` (§7). La pre-carga «desde el cliente» que describe RF10 todavía no tiene
-  columna donde vivir, y por eso la demo no la muestra.
+- **La pre-carga «desde el cliente» ya existe** (T7): `clients.default_address`/`default_lat`/
+  `default_lng` llegaron con la migración 8, `register_client` acepta el lugar del propio
+  cliente y `create_booking` completa `address` y coordenadas en `domicilio`/`delivery`
+  cuando el request no las trae (§7). Antes de T7 la brecha estaba declarada como tal: la
+  dirección viajaba **siempre** como argumento.
 - **El panel interno es F4: nada de esta demo es «desde el panel».** Las duraciones por
   clase de cita (`service_min`/`onsite_min`/`delivery_min`) no tienen tool ni panel
   todavía: se siembran por SQL con el DDL canónico, exactamente como las cuentas de F2 §0
