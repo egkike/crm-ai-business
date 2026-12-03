@@ -245,6 +245,29 @@ var migrations = []migration{
 			ddlBusinessProfileDefaultDeliveryMin,
 		},
 	},
+	{
+		// Migration 7: the business timezone (RF10, T4a).
+		//
+		// One additive statement: a nullable column on the single-row profile. It is
+		// a step of its own rather than an edit of migration 6 because migration 6 is
+		// already applied in production files, and the sequence is append-only (a
+		// later phase adds a new numbered step, never edits one that ran).
+		//
+		// Why the business, not the deployment: the appointments of RF10 are wall
+		// times in the business's zone, and the installation describes one business.
+		// The zone therefore travels with the data (backup, restore, migration)
+		// instead of with the container's TZ, which is why the value is a column and
+		// not an environment variable. NULL keeps "not configured" distinct from
+		// UTC — see ddlBusinessProfileTimezone.
+		//
+		// Nothing reads it yet in production: T4a ships the storage, its port, the
+		// bootstrap subcommand and the startup resolution. The booking tools that
+		// reject on an unset zone arrive with T4b.
+		version: 7,
+		statements: []string{
+			ddlBusinessProfileTimezone,
+		},
+	},
 }
 
 // Timestamps: ISO-8601 UTC with millisecond precision. Lexicographic order
@@ -1200,3 +1223,27 @@ ALTER TABLE business_profile ADD COLUMN delivery_min INTEGER CHECK (delivery_min
 // delivery_min.
 const ddlBusinessProfileDefaultDeliveryMin = `
 ALTER TABLE business_profile ADD COLUMN default_delivery_min INTEGER CHECK (default_delivery_min IS NULL OR (default_delivery_min BETWEEN 1 AND 1440))`
+
+// ddlBusinessProfileTimezone is the business timezone of RF10 (T4a): the zone
+// every appointment of the business is expressed in. It is business DATA, not
+// deployment configuration — the installation describes one business, and its
+// zone travels with that business (backup, restore, migration), not with the
+// container it runs in.
+//
+// NULL means "the business never configured it", never UTC and never a zero
+// value. The distinction is the whole point: UTC is a legal business timezone
+// (a distributed team may well work in it), so a UTC default would silently
+// answer for a business that never chose a zone — and the booking tools could
+// not tell "configured as UTC" from "nobody configured anything". Those tools
+// turn an empty answer into their Spanish rejection; the column being NULL is
+// what keeps that answer honest.
+//
+// The CHECK is the storage half of the validation. The name is a plausible IANA
+// identifier, bounded to 64 characters: every name in the tz database is far
+// shorter (the longest is 32), so 64 is headroom against typos and junk, not a
+// vocabulary — time.LoadLocation in the adapter is what decides whether a name
+// is real. Whitespace is rejected at both ends and as the whole value: no IANA
+// name contains a space, so " America/..." or "   " is never a value worth
+// storing, and trim() with the four whitespace characters catches all of them.
+const ddlBusinessProfileTimezone = `
+ALTER TABLE business_profile ADD COLUMN timezone TEXT CHECK (timezone IS NULL OR (length(timezone) BETWEEN 1 AND 64 AND timezone = trim(timezone, char(32) || char(9) || char(10) || char(13))))`

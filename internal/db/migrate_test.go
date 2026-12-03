@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -199,8 +200,12 @@ func TestMigrationV6CreatesBookingSchema(t *testing.T) {
 		t.Fatalf("Open() sobre una base en v5 error inesperado: %v", err)
 	}
 
-	if got := queryValue(t, upgraded, `SELECT MAX(version) FROM schema_migrations`); got != "6" {
-		t.Fatalf("versión aplicada = %s, se esperaba 6", got)
+	// The head is compared against the last known step instead of the literal 6: a
+	// newer migration (v7, T4a) also applies to a v5 file, and pinning the literal
+	// here would make every later step look like a regression of this one. What the
+	// step itself guarantees is asserted below, on the tables and columns it adds.
+	if got, want := queryValue(t, upgraded, `SELECT MAX(version) FROM schema_migrations`), strconv.Itoa(migrations[len(migrations)-1].version); got != want {
+		t.Fatalf("versión aplicada = %s, se esperaba %s (el head de la secuencia)", got, want)
 	}
 
 	for _, table := range []string{"schedules", "hours_exceptions", "bookings"} {
@@ -258,10 +263,77 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`, uuidLike(702), uuidLike(700), uuidLike(701), "del
 	}
 	t.Cleanup(func() { _ = again.Close() })
 
-	if got := queryValue(t, again, `SELECT COUNT(*) FROM schema_migrations`); got != "6" {
-		t.Fatalf("migraciones aplicadas tras reabrir = %s, se esperaban 6", got)
+	if got, want := queryValue(t, again, `SELECT COUNT(*) FROM schema_migrations`), strconv.Itoa(len(migrations)); got != want {
+		t.Fatalf("migraciones aplicadas tras reabrir = %s, se esperaban %s", got, want)
 	}
 	if got := queryValue(t, again, `SELECT COUNT(*) FROM bookings`); got != "1" {
 		t.Fatalf("reservas tras reabrir = %s, se esperaba 1 (el paso no se reaplica)", got)
+	}
+}
+
+// TestMigrationV7AddsBusinessTimezone pins the T4a step on a real v6 file: the
+// business timezone column lands on a database that already holds a configured
+// business profile, arrives NULL — which means "not configured", never UTC and
+// never a zero value — and reopening the file applies nothing twice.
+func TestMigrationV7AddsBusinessTimezone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crm.db")
+	v6 := openAtVersion(t, path, 6)
+
+	// Data that predates the step: a single-row business profile that is already
+	// configured, so the new column must arrive beside a real row.
+	mustExec(t, v6, `INSERT INTO business_profile (id, name) VALUES (?, ?)`, 1, "Taller Kike")
+	mustExec(t, v6, `UPDATE business_profile SET service_min = ? WHERE id = 1`, 30)
+	if err := v6.Close(); err != nil {
+		t.Fatalf("cerrar la base en v6: %v", err)
+	}
+
+	upgraded, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("Open() sobre una base en v6 error inesperado: %v", err)
+	}
+
+	if got, want := queryValue(t, upgraded, `SELECT MAX(version) FROM schema_migrations`), "7"; got != want {
+		t.Fatalf("versión aplicada = %s, se esperaba %s", got, want)
+	}
+
+	// The column exists and the row that predates the step is untouched, with the
+	// timezone NULL: "not configured", which the booking tools turn into their
+	// Spanish rejection. A zero/UTC default would silently invent a business zone.
+	if got := queryValue(t, upgraded, `SELECT name FROM business_profile WHERE id = 1`); got != "Taller Kike" {
+		t.Fatalf("nombre del perfil = %q, se esperaba el valor previo a la migración", got)
+	}
+	if got := queryValue(t, upgraded, `SELECT service_min FROM business_profile WHERE id = 1`); got != "30" {
+		t.Fatalf("service_min = %q, se esperaba 30 (el paso no toca la configuración previa)", got)
+	}
+	if got := queryValue(t, upgraded,
+		`SELECT COUNT(*) FROM business_profile WHERE id = 1 AND timezone IS NULL`); got != "1" {
+		t.Fatalf("la zona horaria no nació NULL (count=%s)", got)
+	}
+
+	// The column is usable on the upgraded file, and its constraint is the one the
+	// step declares (a blank name can never be stored).
+	mustExec(t, upgraded, `UPDATE business_profile SET timezone = ? WHERE id = 1`, "America/Argentina/Buenos_Aires")
+	if got := queryValue(t, upgraded, `SELECT timezone FROM business_profile WHERE id = 1`); got != "America/Argentina/Buenos_Aires" {
+		t.Fatalf("timezone = %q, se esperaba el nombre IANA guardado", got)
+	}
+	mustFail(t, upgraded, "CHECK", `UPDATE business_profile SET timezone = ? WHERE id = 1`, "   ")
+
+	if err := upgraded.Close(); err != nil {
+		t.Fatalf("cerrar la base migrada: %v", err)
+	}
+
+	// Idempotency: reopening the same file applies nothing a second time and keeps
+	// the value the step made storable.
+	again, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("reabrir la base migrada error inesperado: %v", err)
+	}
+	t.Cleanup(func() { _ = again.Close() })
+
+	if got, want := queryValue(t, again, `SELECT COUNT(*) FROM schema_migrations`), strconv.Itoa(len(migrations)); got != want {
+		t.Fatalf("migraciones aplicadas tras reabrir = %s, se esperaban %s", got, want)
+	}
+	if got := queryValue(t, again, `SELECT timezone FROM business_profile WHERE id = 1`); got != "America/Argentina/Buenos_Aires" {
+		t.Fatalf("timezone tras reabrir = %q, se esperaba el valor guardado", got)
 	}
 }

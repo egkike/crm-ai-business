@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egkike/crm-ai-business/internal/domain"
 )
@@ -145,7 +146,39 @@ FROM business_profile WHERE id = 1`
 	// without the profile row every update would silently touch nothing, and the
 	// Owner would read a success that configured nothing.
 	selectProfileExists = `SELECT EXISTS (SELECT 1 FROM business_profile WHERE id = 1)`
+
+	// selectTimezone reads the business timezone of RF10 (T4a). A NULL column and a
+	// missing row are both "not configured": the profile row itself may not exist,
+	// and the reader reports "" instead of inventing UTC.
+	selectTimezone = `SELECT timezone FROM business_profile WHERE id = 1`
+
+	// saveTimezone upserts the single profile row: T4a is the only writer that can
+	// create it, because nothing else in the product does (the panel that will own
+	// the profile is F4). The bound parameters are the business name and the IANA
+	// name; the column names are literals of this statement.
+	//
+	// Creating the row and configuring an existing one are the same statement on
+	// purpose: the alternative (an INSERT guarded by "if missing" from the caller)
+	// is a read-then-write race, and the row it would create is the same either way.
+	//
+	// A blank excluded.name on an EXISTING row leaves the stored name untouched (the
+	// CASE reads the row being updated): "configure only the zone" must not erase the
+	// business name. On a missing row the adapter never gets here with a blank name —
+	// it refuses first, see SaveTimezone.
+	saveTimezone = `
+INSERT INTO business_profile (id, name, timezone, updated_at)
+VALUES (1, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+ON CONFLICT(id) DO UPDATE SET
+    timezone = excluded.timezone,
+    name = CASE WHEN excluded.name = '' THEN business_profile.name ELSE excluded.name END,
+    updated_at = excluded.updated_at`
 )
+
+// maxTimezoneLength is the bound of the stored IANA name, mirrored from the CHECK
+// of ddlBusinessProfileTimezone (migration 7). Every name in the tz database is far
+// shorter (the longest is 32), so 64 rejects typos and junk before they reach the
+// file, where the CHECK would reject them anyway as a raw driver error.
+const maxTimezoneLength = 64
 
 // The duration columns of business_profile, as an ALLOWLIST. The column name is
 // never derived from a value that reached the adapter: it is chosen from this table
@@ -157,7 +190,8 @@ var kindMinutesColumn = map[domain.BookingKind]string{
 }
 
 // BookingsRepo is the SQLite adapter of the bookings and their supporting reads
-// (satisfied by domain.BookingStore and domain.BookingProfileStore).
+// (satisfied by domain.BookingStore, domain.BookingProfileStore and
+// domain.BusinessTimezoneStore).
 type BookingsRepo struct {
 	db *sql.DB
 }
@@ -522,6 +556,98 @@ func (r *BookingsRepo) SaveKindMinutes(ctx context.Context, kindMinutes map[doma
 		return fmt.Errorf("repositorio de reservas: confirmar las duraciones: %w", err)
 	}
 	return nil
+}
+
+// LoadTimezone returns the stored business timezone, or "" when the business never
+// configured it (a NULL column, or no profile row at all — both are "not
+// configured", never a failure).
+//
+// The value is returned as stored: the adapter does not translate it, and UTC is
+// returned as "UTC" so the caller can distinguish it from unset.
+func (r *BookingsRepo) LoadTimezone(ctx context.Context) (string, error) {
+	var timezone sql.NullString
+	err := r.db.QueryRowContext(ctx, selectTimezone).Scan(&timezone)
+	if errors.Is(err, sql.ErrNoRows) {
+		// No profile row yet: nothing is configured, which is not a failure.
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("repositorio de reservas: leer la zona horaria del negocio: %w", err)
+	}
+	return timezone.String, nil
+}
+
+// SaveTimezone stores the business timezone, creating the single profile row when
+// it does not exist yet, in one transaction: a refused save leaves the row exactly
+// as it was.
+//
+// The refusals, in the order they are decided:
+//
+//   - the name is empty (or whitespace only): there is no zone to store, and
+//     storing an empty one would read back as "not configured" after a save the
+//     operator saw succeed;
+//   - the name is longer than the column's bound, or the runtime cannot load it
+//     with time.LoadLocation: the vocabulary is the tz database, not a list this
+//     product maintains, and a name nobody can load would break every booking of
+//     the business later;
+//   - the profile row is missing AND businessName is blank: the row is what the
+//     zone is stored in, and creating it needs the business name. Nothing else in
+//     the product creates that row yet (the panel is F4), so this is the seam the
+//     bootstrap subcommand uses.
+//
+// A non-blank businessName updates the name of an existing row; a blank one leaves
+// it untouched, so "configure the zone only" never renames the business.
+func (r *BookingsRepo) SaveTimezone(ctx context.Context, iana string, businessName string) error {
+	timezone, err := r.canonicalTimezone(iana)
+	if err != nil {
+		return err
+	}
+	name := strings.TrimSpace(businessName)
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("repositorio de reservas: abrir la configuración de la zona horaria: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists bool
+	if err := tx.QueryRowContext(ctx, selectProfileExists).Scan(&exists); err != nil {
+		return fmt.Errorf("repositorio de reservas: verificar el perfil del negocio: %w", err)
+	}
+	if !exists && name == "" {
+		return errors.New("repositorio de reservas: el perfil del negocio no existe y crear la zona horaria requiere el nombre del negocio")
+	}
+
+	if _, err := tx.ExecContext(ctx, saveTimezone, name, timezone); err != nil {
+		return fmt.Errorf("repositorio de reservas: guardar la zona horaria del negocio: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("repositorio de reservas: confirmar la zona horaria: %w", err)
+	}
+	return nil
+}
+
+// canonicalTimezone normalizes and validates the IANA name a write carries: an
+// empty answer and an unloadable name are refused before anything is written, so a
+// rejection never depends on the file's CHECK (which would surface as a raw driver
+// error) and never leaves a half-valid value behind.
+//
+// time.LoadLocation is the arbiter. It answers from the embedded/installed zone
+// database, which is exactly what the booking arithmetic will use, so a name that
+// loads here is a name that loads when an appointment is computed.
+func (r *BookingsRepo) canonicalTimezone(iana string) (string, error) {
+	timezone := strings.TrimSpace(iana)
+	if timezone == "" {
+		return "", errors.New("repositorio de reservas: la zona horaria del negocio no puede estar vacía")
+	}
+	if len(timezone) > maxTimezoneLength {
+		return "", fmt.Errorf("repositorio de reservas: la zona horaria del negocio supera los %d caracteres", maxTimezoneLength)
+	}
+	if _, err := time.LoadLocation(timezone); err != nil {
+		return "", fmt.Errorf("repositorio de reservas: %q no es un nombre de zona horaria IANA que este binario pueda cargar", timezone)
+	}
+	return timezone, nil
 }
 
 // optionalFloat maps an optional coordinate to its column: nil is NULL, never 0

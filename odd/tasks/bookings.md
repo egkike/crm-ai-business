@@ -73,7 +73,7 @@ excepciones en ambas direcciones. PRD 1.14.
 | T1 | S1, S2 | migración v6 + dominio: `bookings`, `schedules`, `hours_exceptions` (bloqueo/extra), minutos por clase en `business_profile`; entidades con `Validate`, ports de repositorio | 4 slices: `a81cf79` (PRD 1.14 + este doc) · `b00f4b1` (migración v6) · `aecf9eb` (entidad `Booking`) · `3d44319` (schedules, excepciones, duración efectiva, ports) |
 | T2 | S1 | cálculo de slots (dominio puro): `semanal ∪ extra − bloqueos`, `buffer_min`, duración efectiva (clase, con override del ítem); tabla de casos de borde | 3 slices: `dcc991d` (changelog 1.14 en orden) · `4766f06` (instante canónico + bound único) · `7cdc15a` (slots) |
 | T3 | S1 | use cases: crear/cancelar/reprogramar con la invariante de no-solapamiento (rechazo semántico, sin escritura), resolución por staff o por área (earliest-slot / round-robin), doble RBAC | 4 slices: `635a543` (adapter de reservas, guard en el write) · `1d60aae` (horarios y excepciones) · `b93a48c` (use cases) · `554a854` (corrección CRITICAL del review) |
-| T4 | S1 | tools MCP de reservas: `get_availability`, `create_booking`, `cancel_booking`, `reschedule_booking`, `list_agenda` + wiring y mapa RBAC | — |
+| T4 | S1, S2 | tools MCP de reservas **en tres slices**: **T4a** zona horaria del negocio en `business_profile` (migración v7, port `BusinessTimezoneStore`, adapter con upsert de la fila única, `time/tzdata` embebido, subcomando `setup --timezone=<IANA>` y resolución al arrancar) · **T4b** `get_availability`, `create_booking`, `cancel_booking`, `reschedule_booking` + wiring y `Access` por tool + `R3-cancel-readback-race` · **T4c** `list_agenda` (use case nuevo: cliente → las suyas, staff → su agenda, admin/owner → todas) + tool + RBAC | — |
 | T5 | S1 | tools de administración del staff agendable: horario semanal, ventanas extra y bloqueos (Owner/Admin, validación íntegra) | — |
 | T6 | S1 | docs (`docs/demo.md` §F3) + DoD verificado end-to-end + cierre de la fase | — |
 
@@ -156,3 +156,32 @@ excepciones en ambas direcciones. PRD 1.14.
   mismo commit pasó. Se resolvió empujando un commit nuevo (un `startup_failure` no se
   re-ejecuta; un push/edición genera un run nuevo). Si reaparece en un SHA ya congelado, la
   ruta del canon es revisar el run antes de tocar el ruleset.
+
+- **L14** — T4 se parte en tres slices (2026-12-03, issue **#110** para el primero) porque el
+  unit original mezclaba tres superficies que se revisan distinto: `T4a` (datos + bootstrap de
+  la zona horaria), `T4b` (cuatro tools de reservas) y `T4c` (`list_agenda`, que necesita un use
+  case que todavía no existe). Decisiones del owner que fijan el alcance de `T4a`:
+  - **La zona horaria es dato del negocio, no del despliegue**: vive en `business_profile` y se
+    configura desde el panel interno. Pero el panel es la fase 4 y no existe todavía
+    (`internal/web` y `web/` no están en el árbol), así que el canon de bootstrap
+    —*"bootstrap is a minimal CLI (`setup --create-owner`); everything else is configured from
+    the internal panel"*— se cumple creando el subcomando `setup --timezone=<IANA>`: cuando
+    llegue F4, el form del panel escribe la misma columna y el subcomando queda como bootstrap.
+  - Un servidor **no** se niega a arrancar por este campo: tickets, catálogo y alerts no tienen
+    nada que ver. Arranca con un warning y son los tools de reservas los que rechazan con error
+    semántico hasta que alguien corra `setup --timezone`.
+  - El fail-closed es de la escritura: un nombre que `time.LoadLocation` no puede cargar se
+    rechaza sin escribir, y la fila única se crea con nombre de negocio (sin perfil no hay dónde
+    guardar, y nada en el producto crea ese perfil todavía).
+  - Rotación por área (para T5): una reserva **cancelada no cuenta** como "recibir una reserva".
+
+- **L15** — T4a entregado en **dos slices** (~500 líneas cada uno) porque el unit completo daba
+  ~1.145 líneas contra la guía de ~400: slice 1 = doc + migración v7 + port + adapter, slice 2 =
+  `cmd/server` (tzdata, subcomando, resolución al arrancar). Defecto de repo que apareció acá y
+  que conviene tener presente: `.gitignore:38` tenía un `server` pelado que matcheaba el
+  **directorio** `cmd/server/`, así que los dos archivos nuevos del slice quedaban ignorados —
+  `git status` se veía limpio y `git add` los rechazaba en silencio. Corregido a `/server`
+  (binario suelto en la raíz). Corolario operativo: con archivos nuevos, `git status` limpio no
+  prueba que el cambio esté entero; se verifica con `git status --ignored` o `git add -n`.
+  Evidencia de T4a: 8/8 paquetes con `-race`, `golangci-lint` 0 issues, `gofmt`/`vet`/`build`
+  limpios; la fila T4 estrena SHAs cuando T4b toque este doc.

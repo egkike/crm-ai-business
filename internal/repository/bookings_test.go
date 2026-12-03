@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	_ "time/tzdata" // the zone database the adapter validates against, embedded so the tests never depend on the host's zoneinfo
 
 	"github.com/egkike/crm-ai-business/internal/application/usecase"
 	"github.com/egkike/crm-ai-business/internal/db"
@@ -28,6 +29,7 @@ import (
 var (
 	_ domain.BookingStore            = (*repository.BookingsRepo)(nil)
 	_ domain.BookingProfileStore     = (*repository.BookingsRepo)(nil)
+	_ domain.BusinessTimezoneStore   = (*repository.BookingsRepo)(nil)
 	_ usecase.BookingReader          = (*repository.BookingsRepo)(nil)
 	_ usecase.BookableStaffDirectory = (*repository.BookingsRepo)(nil)
 )
@@ -824,6 +826,174 @@ func TestKindMinutesRoundTrip(t *testing.T) {
 		}
 		if got := countRows(t, handle, `SELECT COUNT(*) FROM business_profile WHERE delivery_min = 50 AND default_delivery_min = 60`); got != 1 {
 			t.Fatal("SaveKindMinutes() debía escribir delivery_min y dejar el alias intacto")
+		}
+	})
+}
+
+// TestBusinessTimezoneRoundTrip pins the T4a port contract of the business
+// timezone: an empty answer means "not configured" (never an error for a missing
+// row), the missing single profile row is created by the save because nothing else
+// in the product creates it yet, and every refusal — an unloadable IANA name, an
+// empty name — leaves the row exactly as it was.
+//
+// The zone database is embedded by the test binary (time/tzdata) so the assertions
+// never depend on the host's zoneinfo: the production binary embeds it in
+// cmd/server for the same reason.
+func TestBusinessTimezoneRoundTrip(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("sin fila de perfil responde vacío y sin error", func(t *testing.T) {
+		handle := openDB(t)
+		repo := newBookingsOf(t, handle)
+
+		zone, err := repo.LoadTimezone(ctx)
+		if err != nil {
+			t.Fatalf("LoadTimezone() sobre una base sin perfil error inesperado: %v", err)
+		}
+		if zone != "" {
+			t.Fatalf("zona = %q, se esperaba vacío (sin configurar)", zone)
+		}
+	})
+
+	t.Run("crear la fila cuando falta guarda nombre y zona", func(t *testing.T) {
+		handle := openDB(t)
+		repo := newBookingsOf(t, handle)
+
+		if err := repo.SaveTimezone(ctx, "America/Argentina/Buenos_Aires", "Taller Kike"); err != nil {
+			t.Fatalf("SaveTimezone() error inesperado: %v", err)
+		}
+		if got := countRows(t, handle,
+			`SELECT COUNT(*) FROM business_profile WHERE id = 1 AND name = ? AND timezone = ?`,
+			"Taller Kike", "America/Argentina/Buenos_Aires"); got != 1 {
+			t.Fatalf("la fila creada no guardó nombre y zona (count=%d)", got)
+		}
+		zone, err := repo.LoadTimezone(ctx)
+		if err != nil {
+			t.Fatalf("LoadTimezone() error inesperado: %v", err)
+		}
+		if zone != "America/Argentina/Buenos_Aires" {
+			t.Fatalf("zona = %q, se esperaba la guardada", zone)
+		}
+	})
+
+	t.Run("nombre en blanco sin fila se rechaza y no escribe nada", func(t *testing.T) {
+		handle := openDB(t)
+		repo := newBookingsOf(t, handle)
+
+		for _, blank := range []string{"", "   ", "\t"} {
+			if err := repo.SaveTimezone(ctx, "UTC", blank); err == nil {
+				t.Fatalf("SaveTimezone(UTC, %q) sin perfil = nil error; crear la fila exige un nombre", blank)
+			}
+		}
+		if got := countRows(t, handle, `SELECT COUNT(*) FROM business_profile`); got != 0 {
+			t.Fatalf("filas de business_profile = %d, se esperaba 0 (un rechazo no escribe)", got)
+		}
+	})
+
+	t.Run("nombre en blanco sobre fila existente deja el nombre intacto", func(t *testing.T) {
+		handle := openDB(t)
+		repo := newBookingsOf(t, handle)
+		if _, err := handle.Exec(`INSERT INTO business_profile (id, name) VALUES (1, ?)`, "Taller Kike"); err != nil {
+			t.Fatalf("sembrar el perfil: %v", err)
+		}
+
+		if err := repo.SaveTimezone(ctx, "UTC", "   "); err != nil {
+			t.Fatalf("SaveTimezone() error inesperado: %v", err)
+		}
+		if got := countRows(t, handle,
+			`SELECT COUNT(*) FROM business_profile WHERE id = 1 AND name = 'Taller Kike' AND timezone = 'UTC'`); got != 1 {
+			t.Fatalf("el nombre previo debía quedar intacto con la zona nueva (count=%d)", got)
+		}
+	})
+
+	t.Run("un nombre nuevo sobre fila existente actualiza el nombre", func(t *testing.T) {
+		handle := openDB(t)
+		repo := newBookingsOf(t, handle)
+		if _, err := handle.Exec(`INSERT INTO business_profile (id, name) VALUES (1, ?)`, "Taller"); err != nil {
+			t.Fatalf("sembrar el perfil: %v", err)
+		}
+
+		if err := repo.SaveTimezone(ctx, "UTC", "Taller Kike"); err != nil {
+			t.Fatalf("SaveTimezone() error inesperado: %v", err)
+		}
+		if got := countRows(t, handle,
+			`SELECT COUNT(*) FROM business_profile WHERE id = 1 AND name = 'Taller Kike'`); got != 1 {
+			t.Fatalf("el nombre no se actualizó (count=%d)", got)
+		}
+	})
+
+	t.Run("una zona que el runtime no puede cargar se rechaza sin escribir", func(t *testing.T) {
+		handle := openDB(t)
+		repo := newBookingsOf(t, handle)
+		if _, err := handle.Exec(
+			`INSERT INTO business_profile (id, name, timezone) VALUES (1, ?, ?)`, "Taller Kike", "UTC"); err != nil {
+			t.Fatalf("sembrar el perfil: %v", err)
+		}
+
+		for _, invalid := range []string{"Marte/Olympus", "UTC+3", "America/Argentina/NoExiste"} {
+			if err := repo.SaveTimezone(ctx, invalid, "Otro Nombre"); err == nil {
+				t.Fatalf("SaveTimezone(%q) = nil error; una zona no cargable debe rechazarse", invalid)
+			}
+		}
+
+		// Nothing was written by any of the rejections: the stored value is still the
+		// previous one and the name was not touched either.
+		zone, err := repo.LoadTimezone(ctx)
+		if err != nil {
+			t.Fatalf("LoadTimezone() error inesperado: %v", err)
+		}
+		if zone != "UTC" {
+			t.Fatalf("zona = %q, se esperaba UTC (el rechazo no escribe)", zone)
+		}
+		if got := countRows(t, handle, `SELECT COUNT(*) FROM business_profile WHERE id = 1 AND name = 'Taller Kike'`); got != 1 {
+			t.Fatalf("el nombre se escribió pese al rechazo (count=%d)", got)
+		}
+	})
+
+	t.Run("una zona vacía se rechaza sin escribir", func(t *testing.T) {
+		handle := openDB(t)
+		repo := newBookingsOf(t, handle)
+		if _, err := handle.Exec(`INSERT INTO business_profile (id, name) VALUES (1, ?)`, "Taller Kike"); err != nil {
+			t.Fatalf("sembrar el perfil: %v", err)
+		}
+
+		for _, empty := range []string{"", "   ", "\t"} {
+			if err := repo.SaveTimezone(ctx, empty, "Taller Kike"); err == nil {
+				t.Fatalf("SaveTimezone(%q) = nil error; una zona vacía no es un nombre IANA", empty)
+			}
+		}
+		if got := countRows(t, handle, `SELECT COUNT(*) FROM business_profile WHERE id = 1 AND timezone IS NULL`); got != 1 {
+			t.Fatalf("la fila quedó con una zona escrita pese al rechazo (count=%d)", got)
+		}
+	})
+
+	t.Run("UTC es legal y distinguible de 'sin configurar'", func(t *testing.T) {
+		handle := openDB(t)
+		repo := newBookingsOf(t, handle)
+		if _, err := handle.Exec(`INSERT INTO business_profile (id, name) VALUES (1, ?)`, "Taller Kike"); err != nil {
+			t.Fatalf("sembrar el perfil: %v", err)
+		}
+
+		unset, err := repo.LoadTimezone(ctx)
+		if err != nil {
+			t.Fatalf("LoadTimezone() error inesperado: %v", err)
+		}
+		if unset != "" {
+			t.Fatalf("zona sin configurar = %q, se esperaba vacío", unset)
+		}
+
+		if err := repo.SaveTimezone(ctx, "UTC", ""); err != nil {
+			t.Fatalf("SaveTimezone(UTC) error inesperado: %v", err)
+		}
+		configured, err := repo.LoadTimezone(ctx)
+		if err != nil {
+			t.Fatalf("LoadTimezone() error inesperado: %v", err)
+		}
+		if configured != "UTC" {
+			t.Fatalf("zona = %q, se esperaba UTC (una zona legal, no 'sin configurar')", configured)
+		}
+		if configured == unset {
+			t.Fatal("UTC no debe confundirse con 'sin configurar'")
 		}
 	})
 }
