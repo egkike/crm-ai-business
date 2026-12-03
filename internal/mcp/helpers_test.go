@@ -407,6 +407,21 @@ func (r *fakeClientRegistry) CreateClient(_ context.Context, client dto.NewClien
 	return nil
 }
 
+// CreateClientWithAddress is the atomic admission the wrapper requires at
+// construction: the in-memory equivalent writes both maps under one lock, and a
+// failure leaves neither (the fake's createErr is checked before anything is stored).
+func (r *fakeClientRegistry) CreateClientWithAddress(_ context.Context, client dto.NewClient, place usecase.ClientAddress) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.createErr != nil {
+		return r.createErr
+	}
+	r.byID[client.ID] = client
+	r.places[client.ID] = place
+	return nil
+}
+
 // AccountIdentifierExists answers "no internal account owns this identifier".
 func (r *fakeClientRegistry) AccountIdentifierExists(context.Context, dto.Channel, string) (bool, error) {
 	return false, nil
