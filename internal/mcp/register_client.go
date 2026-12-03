@@ -11,6 +11,7 @@ import (
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
 	"github.com/egkike/crm-ai-business/internal/auth"
 )
 
@@ -20,13 +21,28 @@ const (
 	// resolve.
 	registerClientToolName = "register_client"
 
-	// displayNameArg is the only argument the tool accepts.
+	// displayNameArg is the name the sender wants to be known by.
 	displayNameArg = "display_name"
+
+	// The three arguments of the client's OWN place (RF10, T7): the address it can
+	// be reached at and, when the channel delivered them, the coordinates of the
+	// location it shared. They describe the sender and grant nothing: the identity
+	// is still the X-Caller-Id header, and a call that carried an identifier or a
+	// role is still refused by the schema.
+	addressArg = "address"
+	latArg     = "lat"
+	lngArg     = "lng"
 
 	// maxDisplayNameLen bounds the display name before persistence (AGENTS.md:
 	// validate every tool arg by type, length and format). 120 runes is far more
 	// than a person's name and far less than a place to hide a payload.
 	maxDisplayNameLen = 120
+
+	// maxAddressLen bounds the address before persistence, on the same rule. 500
+	// runes is far more than any address a person dictates and far less than a place
+	// to hide a payload; the column itself is unbounded because a real address has no
+	// fixed width.
+	maxAddressLen = 500
 )
 
 // The tool's wire schema. additionalProperties is false because an unknown key
@@ -41,6 +57,23 @@ var (
       "type": "string",
       "maxLength": 120,
       "description": "Nombre con el que la persona quiere ser reconocida. Opcional; si no se envía, se usa el nombre por defecto enmascarado."
+    },
+    "address": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Dirección donde el cliente quiere que lo visiten o le entreguen. Opcional; si no la envía, se usa la que ya tenga registrada."
+    },
+    "lat": {
+      "type": "number",
+      "minimum": -90,
+      "maximum": 90,
+      "description": "Latitud de la ubicación que el cliente compartió. Opcional, y sólo junto con lng y con una dirección."
+    },
+    "lng": {
+      "type": "number",
+      "minimum": -180,
+      "maximum": 180,
+      "description": "Longitud de la ubicación que el cliente compartió. Opcional, y sólo junto con lat y con una dirección."
     }
   },
   "additionalProperties": false
@@ -66,6 +99,18 @@ type registerClientOutput struct {
 	DisplayName string `json:"display_name"`
 	// Created distinguishes a first admission from an idempotent one.
 	Created bool `json:"created"`
+}
+
+// registerClientAddressExecutor is the OPTIONAL widening of RegisterClient: the same
+// anonymous seam, also able to store the sender's own address (RF10, T7).
+//
+// It is discovered by type assertion instead of being part of the RegisterClient
+// interface because the address is an ADDITION to a shipped contract: a wiring that
+// predates it (a test double, an older composition) keeps working untouched, and the
+// tool only asks for the widening when the call actually carries a place. The
+// production composition always provides it (usecase.RegisterClientWithAddress).
+type registerClientAddressExecutor interface {
+	ExecuteWithAddress(ctx context.Context, cmd dto.RegisterClientCommand, place usecase.ClientAddress) (dto.RegisterClientResult, error)
 }
 
 // registerClientTool declares the RF3 registration seam as a tool.
@@ -105,15 +150,32 @@ func registerClientTool(register RegisterClient) Tool {
 			if req != nil && req.Params != nil {
 				arguments = req.Params.Arguments
 			}
-			displayName, err := decodeRegisterClientArgs(arguments)
+			args, err := decodeRegisterClientArgs(arguments)
 			if err != nil {
 				return nil, err
 			}
 
-			result, err := register.Execute(ctx, dto.RegisterClientCommand{
+			command := dto.RegisterClientCommand{
 				CallerID:    callerID,
-				DisplayName: displayName,
-			})
+				DisplayName: args.DisplayName,
+			}
+
+			// A call that declares no place is the F1 call, byte for byte; one that
+			// does goes through the widened seam, which validates the place BEFORE
+			// registering (so a malformed coordinate creates nothing).
+			var result dto.RegisterClientResult
+			if args.Address.Absent() {
+				result, err = register.Execute(ctx, command)
+			} else {
+				executor, ok := register.(registerClientAddressExecutor)
+				if !ok {
+					// A caller that sent a place to a wiring that cannot store it must
+					// never be told it was accepted. This is a composition bug, so it
+					// collapses to the generic internal error.
+					return nil, errors.New("transporte MCP: register_client recibió una dirección y el caso de uso configurado no la acepta")
+				}
+				result, err = executor.ExecuteWithAddress(ctx, command, args.Address)
+			}
 			if err != nil {
 				// Semantic and identity failures keep their class (the
 				// sanitizer maps them); an internal one collapses to the
@@ -139,43 +201,80 @@ func registerClientTool(register RegisterClient) Tool {
 	}
 }
 
+// registerClientArguments is the decoded payload of the tool: the name the sender
+// chose and the place it declared, if any.
+type registerClientArguments struct {
+	// DisplayName is the requested name, empty for the product default.
+	DisplayName string
+
+	// Address is the place the sender shared. Its zero value (Absent) means "the
+	// caller said nothing about where it lives", which is NOT the same as a malformed
+	// place — the application layer validates the latter.
+	Address usecase.ClientAddress
+}
+
 // decodeRegisterClientArgs validates the arguments against the tool's schema.
 //
 // The SDK's raw tool path performs no validation (we use AddTool rather than the
 // inferred AddTool[In, Out] so the schema stays a hand-written contract with
 // additionalProperties:false), so the check is explicit here:
 //
-//   - no arguments, or JSON null → the default display name
+//   - no arguments, or JSON null → the default display name and no place
 //   - an unknown key → refused (never ignored: ignoring it would let a caller
 //     believe a role or identifier was accepted)
 //   - display_name must be a JSON string of at most maxDisplayNameLen runes
+//   - address must be a JSON string of at most maxAddressLen runes
+//   - lat / lng must be JSON numbers (a string that looks like a coordinate is
+//     refused: reading it would turn a caller's typo into a silent "no coordinate")
 //
-// Every rejection is a protocol-level -32602 with a Spanish message and no echo
-// of the offending value: attacker-controlled text has no business travelling
-// back into the agent's context.
-func decodeRegisterClientArgs(raw json.RawMessage) (string, error) {
+// The TYPES are the protocol's business and the RANGES are not: whether the
+// coordinates are a valid pair, inside -90..90 / -180..180 and accompanied by an
+// address is the business rule usecase.ClientAddress.Validate phrases in Spanish,
+// and the transport must not answer it twice with a second wording.
+//
+// Every rejection is a protocol-level -32602 with a Spanish message and no echo of
+// the offending value: attacker-controlled text has no business travelling back into
+// the agent's context.
+func decodeRegisterClientArgs(raw json.RawMessage) (registerClientArguments, error) {
 	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		return "", nil
+		return registerClientArguments{}, nil
 	}
 
 	var arguments map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &arguments); err != nil {
-		return "", invalidArguments("los argumentos de register_client no son un objeto JSON válido.")
+		return registerClientArguments{}, invalidArguments("los argumentos de register_client no son un objeto JSON válido.")
 	}
 
-	displayName := ""
+	var decoded registerClientArguments
 	for key, value := range arguments {
-		if key != displayNameArg {
-			return "", invalidArguments("register_client no acepta parámetros adicionales.")
-		}
-		if err := json.Unmarshal(value, &displayName); err != nil {
-			return "", invalidArguments("display_name debe ser un texto.")
+		switch key {
+		case displayNameArg:
+			if err := json.Unmarshal(value, &decoded.DisplayName); err != nil {
+				return registerClientArguments{}, invalidArguments("display_name debe ser un texto.")
+			}
+		case addressArg:
+			if err := json.Unmarshal(value, &decoded.Address.Address); err != nil {
+				return registerClientArguments{}, invalidArguments("address debe ser un texto.")
+			}
+		case latArg:
+			if err := json.Unmarshal(value, &decoded.Address.Lat); err != nil {
+				return registerClientArguments{}, invalidArguments("lat debe ser un número.")
+			}
+		case lngArg:
+			if err := json.Unmarshal(value, &decoded.Address.Lng); err != nil {
+				return registerClientArguments{}, invalidArguments("lng debe ser un número.")
+			}
+		default:
+			return registerClientArguments{}, invalidArguments("register_client no acepta parámetros adicionales.")
 		}
 	}
 
-	if utf8.RuneCountInString(displayName) > maxDisplayNameLen {
-		return "", invalidArguments("display_name es demasiado largo (máximo 120 caracteres).")
+	if utf8.RuneCountInString(decoded.DisplayName) > maxDisplayNameLen {
+		return registerClientArguments{}, invalidArguments("display_name es demasiado largo (máximo 120 caracteres).")
+	}
+	if utf8.RuneCountInString(decoded.Address.Address) > maxAddressLen {
+		return registerClientArguments{}, invalidArguments("address es demasiado larga (máximo 500 caracteres).")
 	}
 
-	return displayName, nil
+	return decoded, nil
 }

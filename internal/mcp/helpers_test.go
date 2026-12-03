@@ -13,6 +13,7 @@ import (
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
 	"github.com/egkike/crm-ai-business/internal/auth"
 	"github.com/egkike/crm-ai-business/internal/mcp"
 )
@@ -352,3 +353,142 @@ func contains(names []string, want string) bool {
 // kind of detail that must never reach the wire, so the sanitization assertions
 // look for exactly this string.
 var errFakeDriver = errors.New("sqlite: no such table: clients (código 1); /var/lib/crm/db.sqlite")
+
+// fakeClientRegistry is the persistence double of the REAL registration seam: the
+// clients, their identifiers and the place each one shared, in memory.
+//
+// The address rules live in the application layer (usecase.ClientAddress.Validate),
+// so a tool double could not phrase them: the tests that pin "the address is stored"
+// and "a malformed place creates nothing" wire *usecase.RegisterClientWithAddress
+// over this store instead of over a fake tool handler.
+type fakeClientRegistry struct {
+	mu        sync.Mutex
+	byID      map[string]dto.NewClient
+	places    map[string]usecase.ClientAddress
+	createErr error
+}
+
+func newFakeClientRegistry() *fakeClientRegistry {
+	return &fakeClientRegistry{byID: map[string]dto.NewClient{}, places: map[string]usecase.ClientAddress{}}
+}
+
+// ClientByIdentifier answers the idempotent lookup by the identifier that admitted
+// each row (phone byte-exact, e-mail folded — the schema's own predicates).
+func (r *fakeClientRegistry) ClientByIdentifier(_ context.Context, channel dto.Channel, identifier string) (dto.ClientRecord, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for id, row := range r.byID {
+		if row.Channel != channel {
+			continue
+		}
+		if channel == dto.ChannelEmail {
+			if strings.EqualFold(row.Identifier, identifier) {
+				return dto.ClientRecord{ID: id, DisplayName: row.DisplayName}, true, nil
+			}
+			continue
+		}
+		if row.Identifier == identifier {
+			return dto.ClientRecord{ID: id, DisplayName: row.DisplayName}, true, nil
+		}
+	}
+	return dto.ClientRecord{}, false, nil
+}
+
+// CreateClient stores one row.
+func (r *fakeClientRegistry) CreateClient(_ context.Context, client dto.NewClient) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.createErr != nil {
+		return r.createErr
+	}
+	r.byID[client.ID] = client
+	return nil
+}
+
+// AccountIdentifierExists answers "no internal account owns this identifier".
+func (r *fakeClientRegistry) AccountIdentifierExists(context.Context, dto.Channel, string) (bool, error) {
+	return false, nil
+}
+
+// SaveClientAddress stores the place on an existing row, like the adapter.
+func (r *fakeClientRegistry) SaveClientAddress(_ context.Context, clientID string, place usecase.ClientAddress) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if _, ok := r.byID[clientID]; !ok {
+		return errors.New("no existe el cliente")
+	}
+	r.places[clientID] = place
+	return nil
+}
+
+// ClientAddressByID answers the stored place.
+func (r *fakeClientRegistry) ClientAddressByID(_ context.Context, clientID string) (usecase.ClientAddress, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	place, found := r.places[clientID]
+	return place, found, nil
+}
+
+// rows returns the registered clients, keyed by identifier.
+func (r *fakeClientRegistry) rows() map[string]dto.NewClient {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	copied := make(map[string]dto.NewClient, len(r.byID))
+	for id, row := range r.byID {
+		copied[id] = row
+	}
+	return copied
+}
+
+// placeOf returns the place stored for an identifier, or false.
+func (r *fakeClientRegistry) placeOf(identifier string) (usecase.ClientAddress, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for id, row := range r.byID {
+		if row.Identifier == identifier {
+			place, found := r.places[id]
+			return place, found
+		}
+	}
+	return usecase.ClientAddress{}, false
+}
+
+// addressFixture is a handler whose register_client runs the REAL application seam
+// over the in-memory store, so the tool's wire contract and the address validation
+// are asserted together.
+type addressFixture struct {
+	*ports
+	clients *fakeClientRegistry
+	handler http.Handler
+}
+
+// newAddressFixture wires the transport over the real registration use case.
+func newAddressFixture(t *testing.T) *addressFixture {
+	t.Helper()
+
+	ports := newPorts()
+	clients := newFakeClientRegistry()
+	register, err := usecase.NewRegisterClient(clients, clients, usecase.NewMemoryRegistrationLimiter(10), nil)
+	if err != nil {
+		t.Fatalf("NewRegisterClient() error inesperado: %v", err)
+	}
+	withAddress, err := usecase.NewRegisterClientWithAddress(register, clients)
+	if err != nil {
+		t.Fatalf("NewRegisterClientWithAddress() error inesperado: %v", err)
+	}
+
+	handler, err := mcp.NewHandler(mcp.Dependencies{
+		CallerResolver: ports.resolver,
+		RegisterClient: withAddress,
+	})
+	if err != nil {
+		t.Fatalf("NewHandler() = %v, se espera un handler", err)
+	}
+	return &addressFixture{ports: ports, clients: clients, handler: handler}
+}
