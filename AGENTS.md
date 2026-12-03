@@ -337,9 +337,11 @@ self-edit surface in the third column is accepted, and the control that carries 
 reading `pr-gate.yml` in the diff of any PR that touches it. Revisit only if GitHub exposes the
 policy for personal repositories, or if the repository moves to an organization or plan that
 does; then move `pr-gate.yml` back to `pull_request_target` (the job's `if:` already accepts
-both names). `close-unsolicited-prs.yml` stays on `pull_request_target` and is inert for the
-same reason: closing a fork PR needs a write token, which `pull_request` does not grant for
-forks.
+both names). `close-unsolicited-prs.yml` migrated to **`workflow_run`** (issue #102) for the same reason
+inverted: it is not a required check, so it does not need the ruleset to accept a check — it
+needs a write token for fork PRs, which `workflow_run` grants from the default branch. It
+resolves the PR by `head_repository` + `head_branch` (`workflow_run.pull_requests` is empty for
+forks) and only ever acts on forks, so a same-repository branch can never be closed by it.
 
 ### The main-ci-gate ruleset
 
