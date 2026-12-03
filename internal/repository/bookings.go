@@ -116,6 +116,17 @@ WHERE client_id = ?
   AND (? = '' OR starts_at < ?)
 ORDER BY starts_at, id`
 
+	// selectBookingsInWindow is the business-wide agenda read: every appointment that
+	// intersects the window, whichever staff works it. It is the same bounded
+	// intersection as the two reads above with no owner predicate, because the owner of
+	// the question ("¿qué hay agendado?") is the business itself.
+	selectBookingsInWindow = `
+SELECT ` + bookingColumns + `
+FROM bookings
+WHERE (? = '' OR ends_at > ?)
+  AND (? = '' OR starts_at < ?)
+ORDER BY starts_at, id`
+
 	// selectBookableStaff answers "is this account bookable, and how much buffer
 	// does it declare?". A deactivated account is not offered: RF10's availability
 	// is what the business currently works with, and an inactive staff member has no
@@ -410,6 +421,24 @@ func (r *BookingsRepo) BookingsByClient(ctx context.Context, clientID string, wi
 	rows, err := r.db.QueryContext(ctx, selectBookingsByClient, clientID, from, from, to, to)
 	if err != nil {
 		return nil, fmt.Errorf("repositorio de reservas: listar las reservas del cliente: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	return scanBookings(rows)
+}
+
+// BookingsOfBusiness returns every booking of the business that intersects the window,
+// ordered by starts_at, in every state — the agenda an owner or an admin reads when it
+// names no staff and no client.
+func (r *BookingsRepo) BookingsOfBusiness(ctx context.Context, window domain.BookingRange) ([]domain.Booking, error) {
+	from, to, err := canonicalRange(window)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := r.db.QueryContext(ctx, selectBookingsInWindow, from, from, to, to)
+	if err != nil {
+		return nil, fmt.Errorf("repositorio de reservas: listar la agenda del negocio: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 

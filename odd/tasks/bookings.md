@@ -207,3 +207,24 @@ excepciones en ambas direcciones. PRD 1.14.
     `golangci-lint` 0 issues, `gofmt`/`vet`/`build` limpios. RED observado en las cuatro piezas
     (cancel con trigger, `BusinessZone` por build, transport por build, composición por
     comportamiento).
+
+- **L17** — T4c entregado (issue **#114**) en **tres slices** (~1.287 líneas): use case de agenda
+  (`ListAgenda` + narrowing por rol), lectura de ventana ancho-negocio en el adapter, y el tool
+  `list_agenda` + wiring + el cierre del advisory de `notes`. Decisiones que quedan fijadas:
+  - **Narrowing por rol, antes de la zona**: cliente → sólo las suyas (pedir la de otro es
+    rechazo semántico, no lista vacía); staff → la suya y no puede nombrar otro staff ni filtrar
+    por cliente; owner/admin → todas, con **un** filtro opcional: `staff_id` y `client_id` juntos
+    se rechazan en vez de elegir uno en silencio.
+  - **Ventana en la zona del negocio**: el rango se ajusta a medianoches locales
+    (`time.Date(..., day+1, 0,0,0,0, loc)`, que es la forma DST-safe de avanzar un día) y cada
+    entrada lleva su día local, así una reserva cerca de medianoche cae en el día que el negocio
+    vive, no en el UTC.
+  - `R1-notes-schema-length` cerrado en la misma unidad (regla 11): `maxLength: 2000` se aplica
+    contando runas y 2001 rechaza con `invalid_arguments` sin escribir. `R1-coordinates-unbounded`
+    queda **no action (verified)**: la guarda existe en `domain.Booking.Validate`, fuera del diff
+    que el lente miró.
+  - `BookingReader` gana `BookingsOfBusiness` (lo exige la lectura owner/admin); los dobles de
+    test lo implementan y la aserción `_ usecase.BookingReader` del adapter lo pinnea.
+  - Evidencia: 8/8 paquetes con `-race`, 396 top-level PASS, 0 FAIL; `golangci-lint` 0 issues;
+    RED observado en las cinco piezas (build en use case/repo/transport/composición, y 2001
+    aceptado antes del fix).

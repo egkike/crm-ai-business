@@ -352,7 +352,7 @@ func TestComposedBookingToolsServeWithAConfiguredTimezone(t *testing.T) {
 	for _, tool := range tools.Tools {
 		announced[tool.Name] = true
 	}
-	for _, want := range []string{"get_availability", "create_booking", "cancel_booking", "reschedule_booking"} {
+	for _, want := range []string{"get_availability", "create_booking", "cancel_booking", "reschedule_booking", "list_agenda"} {
 		if !announced[want] {
 			t.Fatalf("tools/list = %v, falta %q", announced, want)
 		}
@@ -390,5 +390,33 @@ func TestComposedBookingToolsServeWithAConfiguredTimezone(t *testing.T) {
 	if availability.NextSlot == "" || availability.AccountID != composedStaffID {
 		t.Fatalf("próximo slot = (%q, %q), el horario cubre toda la semana y debía ofrecer horarios",
 			availability.NextSlot, availability.AccountID)
+	}
+
+	// list_agenda is wired with the rest of the set: the composed server serves it for an
+	// allowed role, over the real repository (no bookings seeded, so the agenda is empty but
+	// the read ran), and answers the window it applied — the local midnights of
+	// America/Argentina/Buenos_Aires, the zone this business configured.
+	agenda := callComposedTool(t, composed.handler, composedOwnerPhone, "list_agenda",
+		`{"from":"2026-03-02T00:00:00.000Z","to":"2026-03-03T00:00:00.000Z"}`)
+	if agenda.Error != nil {
+		t.Fatalf("list_agenda con zona configurada = %+v, se esperaba una respuesta", agenda.Error)
+	}
+	var agendaResult struct {
+		StructuredContent struct {
+			From    string            `json:"from"`
+			To      string            `json:"to"`
+			Entries []json.RawMessage `json:"entries"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(agenda.Result, &agendaResult); err != nil {
+		t.Fatalf("result ilegible: %v (%s)", err, agenda.Result)
+	}
+	if agendaResult.StructuredContent.From != "2026-03-01T03:00:00.000Z" ||
+		agendaResult.StructuredContent.To != "2026-03-03T03:00:00.000Z" {
+		t.Fatalf("ventana de la agenda = (%q, %q), se esperaban las medianoches del negocio (UTC-3)",
+			agendaResult.StructuredContent.From, agendaResult.StructuredContent.To)
+	}
+	if len(agendaResult.StructuredContent.Entries) != 0 {
+		t.Fatalf("agenda = %d entradas, se esperaba ninguna (no hay reservas sembradas)", len(agendaResult.StructuredContent.Entries))
 	}
 }

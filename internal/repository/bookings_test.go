@@ -595,6 +595,61 @@ func TestBookingsByAccountFiltersByWindow(t *testing.T) {
 	}
 }
 
+// TestBookingsOfBusinessFiltersByWindow pins the business-wide agenda read: EVERY
+// appointment of the business that intersects the window, whatever staff works it and in
+// every state, ordered by start. It is what an owner or an admin reads when the agenda it
+// asks for names no staff and no client — the read `list_agenda` needs so "todas" is one
+// statement instead of one query per bookable account.
+func TestBookingsOfBusinessFiltersByWindow(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(60), name: "Ana", bookable: true})
+	seedBookableStaff(t, handle, staffFixture{id: uuid(61), name: "Beto", bookable: true})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(901), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(9, 0), endsAt: instant(9, 30),
+	})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(902), clientID: uuid(1), accountID: uuid(61),
+		kind: domain.KindService, startsAt: instant(10, 0), endsAt: instant(10, 30),
+		state: domain.BookingStateCancelled,
+	})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(903), clientID: uuid(1), accountID: uuid(60),
+		kind: domain.KindService, startsAt: instant(13, 0), endsAt: instant(13, 30),
+	})
+
+	window := domain.BookingRange{From: instant(9, 45), To: instant(11, 15)}
+	windowed, err := repo.BookingsOfBusiness(ctx, window)
+	if err != nil {
+		t.Fatalf("BookingsOfBusiness() error inesperado: %v", err)
+	}
+	got := make([]string, 0, len(windowed))
+	for _, booking := range windowed {
+		got = append(got, booking.ID)
+	}
+	// 9:00–9:30 termina antes del inicio de la ventana; 13:00 arranca después de su fin.
+	// 10:00 entra aunque esté cancelada: el estado es filtro del llamador.
+	if want := []string{uuid(902)}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("reservas de la ventana = %v, se esperaba %v", got, want)
+	}
+
+	all, err := repo.BookingsOfBusiness(ctx, domain.BookingRange{})
+	if err != nil {
+		t.Fatalf("BookingsOfBusiness(sin ventana) error inesperado: %v", err)
+	}
+	got = make([]string, 0, len(all))
+	for _, booking := range all {
+		got = append(got, booking.ID)
+	}
+	if want := []string{uuid(901), uuid(902), uuid(903)}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("reservas sin ventana = %v, se esperaba %v (todas, ordenadas por inicio)", got, want)
+	}
+}
+
 // TestBookingsByClientFiltersByWindow pins the client history read.
 func TestBookingsByClientFiltersByWindow(t *testing.T) {
 	handle := openDB(t)
