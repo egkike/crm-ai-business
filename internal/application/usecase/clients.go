@@ -242,22 +242,32 @@ func (uc *RegisterClientWithAddress) ExecuteWithAddress(
 //
 // The chain is NOT reimplemented: it is the same RegisterClient, sharing the same
 // accounts checker, limiter and duplicate hook, with one collaborator swapped. That is
-// why the copy is taken here instead of a second admission path: the identity, the
-// budget, the collision refusals and the idempotent read must stay byte for byte what
-// they were, and the only thing this unit changes is what "create the client" means.
+// why the substitution happens inside the same chain instead of a second admission path:
+// the identity, the budget, the collision refusals and the idempotent read must stay byte
+// for byte what they were, and the only thing this unit changes is what "create the
+// client" means. Nothing is copied: the store travels as a parameter, so a future field of
+// the chain cannot be silently snapshotted (rider R1-store-copy-of-register-chain).
 func (uc *RegisterClientWithAddress) admitWithPlace(
 	ctx context.Context,
 	cmd dto.RegisterClientCommand,
 	place ClientAddress,
 	registrar ClientPlaceRegistrar,
 ) (dto.RegisterClientResult, error) {
-	chain := *uc.register
-	chain.clients = placeAdmittingStore{ClientStore: uc.register.clients, place: place, registrar: registrar}
-	return chain.Execute(ctx, cmd)
+	return uc.register.executeWith(ctx, cmd, placeAdmittingStore{
+		ClientStore: uc.register.clients,
+		place:       place,
+		registrar:   registrar,
+	})
 }
 
 // storePlace writes the place on a row that already exists: the idempotent admission,
 // where there is no insert to widen.
+// The idempotent path's failure class is deliberate: a failing place write on an EXISTING
+// client is an internal error, and the row keeps the place it had. It is not reported as
+// success because the caller asked for something that did not happen, and it cannot be
+// atomic because there is no insert to widen — the only row involved already exists
+// (rider R3-003/R4-001). The retry converges: the client is resolved again and the place is
+// written then.
 func (uc *RegisterClientWithAddress) storePlace(
 	ctx context.Context,
 	result dto.RegisterClientResult,

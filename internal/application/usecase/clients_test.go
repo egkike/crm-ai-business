@@ -423,3 +423,35 @@ func TestRegisterClientWithAddressKeepsAnAtomicFailureInternal(t *testing.T) {
 		t.Fatalf("rate limit consultado %d veces, se esperaba 1 (la cadena corre una vez; el fallo no se reintenta)", limiter.calls)
 	}
 }
+
+// TestRegisterClientWithAddressKeepsAnIdempotentPlaceFailureInternal pins the failure class of
+// the one path that cannot be atomic: an EXISTING client whose place write fails. There is no
+// insert to widen, so the row keeps the place it had and the caller reads an INTERNAL error —
+// never a semantic rejection and never a success that hides a write which did not happen
+// (rider R3-003/R4-001 of review-3bedea9422c35a63).
+func TestRegisterClientWithAddressKeepsAnIdempotentPlaceFailureInternal(t *testing.T) {
+	const existingID = "55555555-5555-4555-8555-555555555555"
+	previous := usecase.ClientAddress{Address: "Calle Vieja 123"}
+	clients := &fakeClients{existing: dto.ClientRecord{ID: existingID, DisplayName: "Ana"}, found: true}
+	addresses := newAtomicClientAddresses()
+	addresses.stored, addresses.found = previous, true
+	addresses.saveErr = errors.New("database is locked")
+	uc := newAtomicAddressUseCase(t, clients, nil, addresses)
+
+	_, err := uc.ExecuteWithAddress(context.Background(),
+		dto.RegisterClientCommand{CallerID: "+5491100000012"},
+		usecase.ClientAddress{Address: "Calle Nueva 456"})
+	if err == nil {
+		t.Fatal("ExecuteWithAddress() debía fallar con el almacenamiento roto")
+	}
+	var semantic *usecase.SemanticError
+	if errors.As(err, &semantic) {
+		t.Fatalf("err = %v, un fallo de almacenamiento no es un rechazo de negocio", err)
+	}
+	if addresses.stored.Address != previous.Address {
+		t.Fatalf("lugar tras el fallo = %q, se esperaba el previo %q", addresses.stored.Address, previous.Address)
+	}
+	if len(addresses.admittedIDs) != 0 {
+		t.Fatalf("admisiones atómicas = %d, se esperaba 0 (el cliente ya existía)", len(addresses.admittedIDs))
+	}
+}
