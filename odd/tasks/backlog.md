@@ -16,27 +16,16 @@
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (15)
+## Abiertos (4)
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
 | R2-001 (review-31ae9e99067acc33) | lookupAccount/lookupClient/findAccount/findClient structural duplicates (4 places) | **Post-F1 refactor sweep** — unify helpers in a type:refactor work-unit |
 | R3-002 (review-31ae9e99067acc33) | ErrCallerNotFound sentinel reused across 4 queries — 'no match' vs 'table absent' needs query order to distinguish | **Post-F1 refactor sweep** — same pass as R2-001 |
-| R2-001 (review-8fc68db721abce52) | transition-cap subtest builds 2256 unique pairs with labeled-loop bookkeeping; a ring of 201 valid transitions over 50 states tests the same rule simpler | **Next domain test touch** — simplify when T3/T4 touch the file |
 | R3-tickets-rotation-renamed (review-3541f9c38c60e2af) | nextDeadline uses time.Now() at the use case boundary, so deadline_at and updated_at of the same statement can disagree by fractions of a second | **Fold into T6's clock-port decision** — the scheduler is the consumer that cares; a clock port (or transactional timestamp) belongs there |
 | R3-visibilityf-staff-test-authority (review-66ae34a0119d47f4) | the usecase fake mirrors the repository SQL semantics of `page()`; a change in the real visibility predicate could pass the usecase suite silently | **Advisory 2026-11-29** — mitigated by the real-SQL repository coverage (the RF8 listing tests run against migrated SQLite). Keep the double and the adapter predicate in sync, or move an assertion down to the repository test |
-| ci.yml-header-run-reference-rot (review-t6ci-recovery-1) | the `ci.yml` header cites a workflow run id that lives outside the repository, so the reference rots and a reader cannot verify it | **Advisory 2026-11-29** — cite the check names / ruleset instead of a run id; fold into the next `.github/workflows/` touch |
-| R3-sweep-bound-message-coupling (review-0713f4c9bdb1bf45) | the astronomical-deadline subtest asserts a verbatim fragment of the Spanish message ('máximo de 8760 horas'), coupling the test to wording instead of the semantic class; the 8760 cap itself is not in that candidate's patch view | **Advisory 2026-11-29** — when the next domain test touch happens, prefer asserting the semantic code + a lowercase-agnostic grep on the number, not the full phrase |
-| R3-sweep-fallback-empty-type-id (review-0713f4c9bdb1bf45) | fakeTicketStore.CreateTicket resolves TicketTypeID via a name→id map that yields "" for any type name a test invents; a test creating an unmapped type and reading back the id gets "" | **Advisory 2026-11-29** — extend ticketTypeIDs in the same breath as any test that invents a type name; the map returning empty is honest, not a defect |
-| loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | the alert-loss log lines use the stdlib log.Printf; a structured logger would survive log aggregation better | **Disposition 2026-11-29 (checked)** — the service has no structured logger (no slog/zap; log.Printf is the current convention); the advisory's condition ("if the service uses one") is false. Revisit only when a logging facade lands |
-| R3-001 / R3-002 (review-22959929c1595924) | the close fires only on a completed CI, and duplicate PRs from one fork branch resolve ambiguously | **Tracked above** — same rows as the successor review; no separate action |
-| R3-005 (review-5c246ac9f0c2562b) | `appendFragmentSlots` starts each fragment's grid at the fragment start even when the whole head is before `query.From`, skipping those starts afterwards | **Next `slots.go` touch** — cosmetic (few slots, same result); start the grid at `max(fragment start, From)` when that file is next edited |
-| R3-004 (review-13c4be7caf94a3e0) | the new four-line block comment on begin() is dense prose documenting a harness contract; it is accurate but reads as an essay where two lines would carry the same invariant | **Next harness touch** — compress it to the invariant without losing the subshell rule |
-| R1-nil-buffer-no-guard (review-9acbf3ac9bdc06e4) | when bufferMin is nil, ReplaceWeekAndBuffer performs no bookable-account guard inside the transaction: the delete+insert write the week for any account id, including one that is deactivated or not bookable, because the only re-proof of bookability is the guarded buffer UPDATE, which is skipped in the nil-buffer path | **Next `schedules.go` touch** — run the guard on every path (a `UPDATE accounts SET buffer_min = COALESCE(?, buffer_min) WHERE id = ? AND is_bookable = 1 AND is_active = 1` whose rowsAffected answers for both cases) or state in the method's comment that the re-proof only happens with a buffer; the first option is what closes the contract |
-| R1-store-copy-of-register-chain / R3-002 (review-3bedea9422c35a63) | `admitWithPlace` copies the `RegisterClient` use case by value (`chain := *uc.register`) to swap one collaborator: if it ever gains a mutable or non-copyable field (a mutex, a counter, a non-pointer collaborator) the copy silently snapshots or races it. Today every shared field is a pointer, so behaviour matches | **Next `clients.go` touch** — pass the store to `Execute` as a parameter, or document the copy as a contract of `RegisterClient` |
-| R3-003 / R4-001 (review-3bedea9422c35a63) | the idempotent (existing-client) path still writes the place in a second statement after the chain resolved and the rate-limit budget was spent; if that write fails the caller reads an internal error and the existing client keeps its previous place | **Next `clients.go` touch** — either accept it explicitly in the comment (no row is created, so there is no pair to un-mix) or return the previous place as unchanged success instead of an error |
 
-## Aceptados (27)
+## Aceptados (28)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
@@ -67,10 +56,11 @@
 | R4-002 (review-4752ce9307f33209) | `CreateBooking` now reads the client's place before the insert on every domicilio/delivery without an address, so a failing read (a locked database) turns what was a semantic `invalid_booking_address` into an internal error | **Fixed** — T7 advisories unit: the class is decided and documented at the branch. A failing read stays an INTERNAL error and is never read as "the client has no stored place", because that would state a fact about the data nothing measured; an empty place keeps the domain's `invalid_booking_address` (`bookingPlace`, `internal/application/usecase/bookings.go`). `TestCreateBookingSeparatesAnEmptyPlaceFromAFailingRead` pins both outcomes by error class over the same fixture and request |
 | R1-coordinate-rejection-message-change (review-3bedea9422c35a63) | an out-of-range lat/lng now answers `-32602 invalid_arguments` where the baseline answered `-32002 invalid_client_address`: an observable error-code change for the same input | **Deliberate (accepted)** — it is the advisory that unit closed, announced in the issue; the schema now states the bounds the decoder enforces |
 | R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
+| loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | **Aceptado (verificado 2026-11-29)** — el servicio no tiene logger estructurado (no hay slog/zap; `log.Printf` es la convención); la condición del advisory («si el servicio usa uno») es falsa. Se revisita cuando exista una fachada de logging |
 
-## Cerrados (110)
+## Cerrados (120)
 
-### Fixed (99)
+### Fixed (108)
 
 | ID | Evidencia |
 |---|---|
@@ -173,8 +163,17 @@
 | R3-003 (review-4d52c4c09a16a422) | la fila duplicada `prefill-address-write-after-insert` quedó una sola vez: eliminada en #134 y el formato del archivo la previene |
 | prefill-address-write-after-insert (own finding, T7) | the client's address is written in a second statement after the client insert, so a failure between them leaves a registered client with no stored address — the same state as a client that never shared one, and the caller reads an internal error | **Fixed** — T7 advisories unit: `ClientsRepo.CreateClientWithAddress` writes the row and its place in ONE transaction (`internal/repository/clients.go`), and `RegisterClientWithAddress` uses it for a first admission while the idempotent path stays a place-only update (`internal/application/usecase/clients.go`). `TestCreateClientWithAddressIsOneTransaction` injects the failure with the `default_lng` CHECK and asserts no client row survives it; `TestCreateClientWithAddressStoresTheRowAndItsPlace` and `TestRegisterClientWithAddressAdmitsTheRowAndItsPlaceInOneWrite` pin the pair, and `TestRegisterClientWithAddressKeepsTheIdempotentPathAPlaceOnlyUpdate` pins the retry shape |
 | R3-004 (review-4752ce9307f33209) | the wire schema declares `minimum`/`maximum` for lat/lng, but the raw tool path performs no schema validation and `decodeRegisterClientArgs` only checks types, so an out-of-range coordinate is answered as `-32002 invalid_client_address` instead of the `-32602` the advertised JSON Schema implies | **Fixed** — T7 advisories unit: bounded in the decoder, because the schema promises it. `decodeRegisterClientArgs` refuses a lat/lng outside the published range with its own -32602 `invalid_arguments` message and the input schema is built from the same four constants (`internal/mcp/register_client.go`), so a published bound cannot exist unenforced; `usecase.ClientAddress.Validate` keeps the pair/address rules and can still refuse semantically. `TestRegisterClientRejectsOutOfRangeCoordinatesAsProtocolErrors`, `TestRegisterClientAcceptsTheCoordinateBoundaries` and `TestRegisterClientSchemaDeclaresTheBoundsTheDecoderEnforces` pin the three halves |
+| R2-001 (review-8fc68db721abce52) | el subtest del tope construye un anillo por offset: 201 pares **distintos** sobre los 48 estados extra, así rechaza el tope y no un duplicado del propio builder |
+| ci.yml-header-run-reference-rot (review-t6ci-recovery-1) | el header cita el check requerido `ci` y el ruleset `main-ci-gate` —verificables en el repo— en vez de un run id externo; el workflow parsea |
+| R3-sweep-bound-message-coupling (review-0713f4c9bdb1bf45) | el subtest afirma `CodeInvalidWorkflowState` y el número (`MaxDeadlineHours`), no la frase en español; cambiar el tono del mensaje ya no lo rompe, cambiar el 8760 sí |
+| R3-sweep-fallback-empty-type-id (review-0713f4c9bdb1bf45) | `ticketTypeID` deriva un id estable para un nombre que la tabla no conoce, así «tipo inventado» deja de leerse como el id vacío |
+| R3-005 (review-5c246ac9f0c2562b) | `appendFragmentSlots` salta el head en un paso (`for start.Before(query.From)`) sin mover el ancla: el ancla del fragmento es la regla 5 (`slots.go:152`) y su test (`slots_test.go:358-369`). La disposición original de esta fila («arrancar en max(fragmento, From)») era **incorrecta**: habría contradicho ese test y hecho que dos ventanas solapadas vieran slots distintos |
+| R3-004 (review-13c4be7caf94a3e0) | comentario de `begin()` comprimido a cuatro líneas conservando los dos hechos (consume `$REPO`/`$OUT` y no los reasigna; sólo `meta_begin` los mueve, por eso S9 lo llama en subshell); self-test del harness 32/32 |
+| R1-nil-buffer-no-guard (review-9acbf3ac9bdc06e4) | el guard (`selectBookableStaff`) corre también cuando no hay buffer, dentro de la transacción; test con cuenta desactivada (#140) |
+| R1-store-copy-of-register-chain / R3-002 (review-3bedea9422c35a63) | `executeWith(ctx, cmd, clients)` recibe el store por parámetro: ya no se copia el use case de registro (#140) |
+| R3-003 / R4-001 (review-3bedea9422c35a63) | clase del fallo del camino idempotente decidida y documentada (interno, el lugar previo intacto) y pinneada con test (#140) |
 
-### Obsolete (10)
+### Obsolete (11)
 
 | ID | Por qué ya no aplica |
 |---|---|
@@ -191,3 +190,4 @@
 | R3-001 / R3-002 (review-4d52c4c09a16a422) | falsos positivos verificados: el check de nil vive en `bookings.go:298` y la fila del test en `bookings_test.go:407`, ambos del commit de T7, que ese candidato no tocaba |
 
 > Filas fusionadas por ser el mismo hallazgo en otra lineage: `R1-displayname-unbounded (review-923a035dd8dd3224)`, `R3-dbhandle-leak-composition (review-f90b8b8884381ad5)`, `R1-transition-state-decode (review-9e50b7843687095a)`.
+| R3-001 / R3-002 (review-22959929c1595924) | fila de tránsito: el mismo hallazgo que su review sucesor, ya cerrado arriba (`close-unsolicited-prs.yml:88-120`). Se retira para no contar dos veces lo mismo |

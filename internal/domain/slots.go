@@ -425,9 +425,21 @@ func appendFragmentSlots(
 	duration time.Duration,
 	busy []slotInterval,
 ) []string {
-	for start := free.start; !start.Add(duration).After(free.end); start = start.Add(duration) {
+	// The head the window cannot offer is skipped in ONE step instead of walked
+	// slot by slot. It only moves where the walk begins: the anchor stays the
+	// fragment (rule 5 of AvailableSlots), so the grid of a fragment is the same
+	// for every caller asking for it, and no grid point is invented before From
+	// either — the first candidate is the first fragment-anchored slot at or
+	// after From.
+	start := free.start
+	for start.Before(query.From) {
+		start = start.Add(duration)
+	}
+	for ; !start.Add(duration).After(free.end); start = start.Add(duration) {
 		end := start.Add(duration)
-		// The appointment must sit inside the requested window, as a whole.
+		// The appointment must sit inside the requested window, as a whole. The
+		// start bound holds by the skip above and is kept as the fail-closed guard
+		// of the window rule, next to the end bound that skip cannot decide.
 		if start.Before(query.From) || end.After(query.To) {
 			continue
 		}

@@ -132,8 +132,12 @@ func TestWorkflowDeadlineBoundaries(t *testing.T) {
 		if !errors.As(err, &semantic) {
 			t.Fatalf("esperaba *SemanticError, obtuve %T", err)
 		}
-		if !strings.Contains(semantic.Message(), "máximo de 8760 horas") {
-			t.Fatalf("el mensaje no nombra el máximo de horas en un año: %q", semantic.Message())
+		if !strings.Contains(semantic.Message(), fmt.Sprintf("%d", MaxDeadlineHours)) {
+			t.Fatalf("el mensaje no nombra el máximo de horas en un año (%d): %q", MaxDeadlineHours, semantic.Message())
+		}
+		if semantic.Code() != CodeInvalidWorkflowState {
+			t.Fatalf("código = %q, se esperaba %q para un deadline fuera de rango",
+				semantic.Code(), CodeInvalidWorkflowState)
 		}
 	})
 }
@@ -332,21 +336,15 @@ func TestWorkflowValidateRejectsTransitions(t *testing.T) {
 		for i := 0; i < n; i++ {
 			cfg.States = append(cfg.States, StateConfig{Name: fmt.Sprintf("extra-%02d", i)})
 		}
-		outer := 0
-	loop:
-		for i := 0; i < n; i++ {
-			for j := 0; j < n; j++ {
-				if i == j {
-					continue
-				}
+		// A shifted ring per offset: every pair is (i, i+d) mod n, so the pairs are
+		// DISTINCT and the cap is what rejects the config — not a duplicate the
+		// builder invented (R2-001 of review-8fc68db721abce52).
+		for d := 1; len(cfg.Transitions) <= MaxWorkflowTransitions; d++ {
+			for i := 0; i < n && len(cfg.Transitions) <= MaxWorkflowTransitions; i++ {
 				cfg.Transitions = append(cfg.Transitions, TransitionConfig{
-					From: fmt.Sprintf("extra-%02d", i), To: fmt.Sprintf("extra-%02d", j),
+					From: fmt.Sprintf("extra-%02d", i), To: fmt.Sprintf("extra-%02d", (i+d)%n),
 					MinRole: TransitionRoleStaff,
 				})
-				outer++
-				if outer > MaxWorkflowTransitions {
-					break loop
-				}
 			}
 		}
 		rejectCode(t, cfg.Validate(), CodeInvalidWorkflowTransition)
