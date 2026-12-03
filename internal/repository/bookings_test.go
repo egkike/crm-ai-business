@@ -32,6 +32,7 @@ var (
 	_ domain.BusinessTimezoneStore   = (*repository.BookingsRepo)(nil)
 	_ usecase.BookingReader          = (*repository.BookingsRepo)(nil)
 	_ usecase.BookableStaffDirectory = (*repository.BookingsRepo)(nil)
+	_ usecase.StaffBufferStore       = (*repository.BookingsRepo)(nil)
 )
 
 // newBookingsOf wires the adapter over handle.
@@ -794,6 +795,34 @@ func TestBookableStaffRotation(t *testing.T) {
 		}
 	})
 
+	// R3-rotation-counts-cancelled (T5, review-13c4be7caf94a3e0): only an 'activa' booking
+	// counts as "having received an appointment". A cancelled appointment left the staff
+	// free, so a member whose whole agenda was cancelled rotates to the FRONT — with the
+	// count-every-state rotation it would be pushed to the back holding no load at all.
+	seedBooking(t, handle, activeBooking{
+		id: uuid(902), clientID: uuid(1), accountID: uuid(61),
+		kind: domain.KindService, startsAt: instant(11, 0), endsAt: instant(11, 30),
+		createdAt: instant(7, 0),
+	})
+	seedBooking(t, handle, activeBooking{
+		id: uuid(903), clientID: uuid(1), accountID: uuid(63),
+		kind: domain.KindService, startsAt: instant(12, 0), endsAt: instant(12, 30),
+		state: domain.BookingStateCancelled, createdAt: instant(12, 0),
+	})
+
+	t.Run("una reserva cancelada no cuenta como recibida", func(t *testing.T) {
+		staff, err := repo.BookableStaffOfArea(ctx, db.AreaVentasID)
+		if err != nil {
+			t.Fatalf("BookableStaffOfArea() error inesperado: %v", err)
+		}
+		// Dani solo tiene una reserva CANCELADA (la más nueva de todas): vuelve al frente
+		// de la rotación. Después Beto (07:00) y Ana (08:00), del más antiguo al más nuevo.
+		want := []string{uuid(63), uuid(61), uuid(60)}
+		if !reflect.DeepEqual(staff, want) {
+			t.Fatalf("staff del área = %v, se esperaba %v (una reserva cancelada no es carga)", staff, want)
+		}
+	})
+
 	t.Run("un área sin membresías o inexistente responde vacío", func(t *testing.T) {
 		staff, err := repo.BookableStaffOfArea(ctx, uuid(999))
 		if err != nil {
@@ -1120,4 +1149,63 @@ func TestCancelBookingReadbackIsAtomic(t *testing.T) {
 		t.Fatalf("ventana devuelta = (%q, %q), se esperaba la ventana cancelada (%q, %q)",
 			cancelled.StartsAt, cancelled.EndsAt, instant(10, 0), instant(10, 30))
 	}
+}
+
+// TestSaveBufferMinWritesOnlyABookableAccount pins the write half of the staff's buffer
+// (T5): the guard is in the statement, so an account that is not bookable — or not active,
+// or not there — receives nothing and the caller learns it through found=false. The value
+// is read back from the file, not from the call.
+func TestSaveBufferMinWritesOnlyABookableAccount(t *testing.T) {
+	handle := openDB(t)
+	repo := newBookingsOf(t, handle)
+	ctx := context.Background()
+
+	seedBookableStaff(t, handle, staffFixture{id: uuid(70), name: "Ana", bookable: true})
+	notBookable := 5
+	seedBookableStaff(t, handle, staffFixture{id: uuid(71), name: "Caro", bookable: false, bufferMin: &notBookable})
+
+	t.Run("guarda el buffer de una cuenta agendable", func(t *testing.T) {
+		found, err := repo.SaveBufferMin(ctx, uuid(70), 30)
+		if err != nil {
+			t.Fatalf("SaveBufferMin() error inesperado: %v", err)
+		}
+		if !found {
+			t.Fatal("SaveBufferMin() = found false para una cuenta agendable")
+		}
+		bufferMin, found, err := repo.BookableStaff(ctx, uuid(70))
+		if err != nil || !found {
+			t.Fatalf("BookableStaff() = (%v, %v), se esperaba encontrado", found, err)
+		}
+		if bufferMin != 30 {
+			t.Fatalf("buffer guardado = %d, se esperaba 30", bufferMin)
+		}
+	})
+
+	t.Run("una cuenta no agendable no recibe buffer", func(t *testing.T) {
+		found, err := repo.SaveBufferMin(ctx, uuid(71), 30)
+		if err != nil {
+			t.Fatalf("SaveBufferMin() error inesperado: %v", err)
+		}
+		if found {
+			t.Fatal("SaveBufferMin() = found true para una cuenta no agendable")
+		}
+		// The previous value survives: the guard rejected the write instead of narrowing it.
+		var stored sql.NullInt64
+		if err := handle.QueryRow(`SELECT buffer_min FROM accounts WHERE id = ?`, uuid(71)).Scan(&stored); err != nil {
+			t.Fatalf("leer el buffer guardado: %v", err)
+		}
+		if !stored.Valid || stored.Int64 != int64(notBookable) {
+			t.Fatalf("buffer de la cuenta no agendable = %v, se esperaba %d", stored, notBookable)
+		}
+	})
+
+	t.Run("una cuenta inexistente no se crea", func(t *testing.T) {
+		found, err := repo.SaveBufferMin(ctx, uuid(72), 30)
+		if err != nil {
+			t.Fatalf("SaveBufferMin() error inesperado: %v", err)
+		}
+		if found {
+			t.Fatal("SaveBufferMin() = found true para una cuenta inexistente")
+		}
+	})
 }
