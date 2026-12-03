@@ -16,7 +16,7 @@
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (15)
+## Abiertos (17)
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
@@ -35,8 +35,10 @@
 | R1-nil-buffer-no-guard (review-9acbf3ac9bdc06e4) | when bufferMin is nil, ReplaceWeekAndBuffer performs no bookable-account guard inside the transaction: the delete+insert write the week for any account id, including one that is deactivated or not bookable, because the only re-proof of bookability is the guarded buffer UPDATE, which is skipped in the nil-buffer path | **Next `schedules.go` touch** — run the guard on every path (a `UPDATE accounts SET buffer_min = COALESCE(?, buffer_min) WHERE id = ? AND is_bookable = 1 AND is_active = 1` whose rowsAffected answers for both cases) or state in the method's comment that the re-proof only happens with a buffer; the first option is what closes the contract |
 | prefill-address-write-after-insert (own finding, T7) | the client's address is written in a second statement after the client insert, so a failure between them leaves a registered client with no stored address — the same state as a client that never shared one, and the caller reads an internal error | **Fixed** — T7 advisories unit: `ClientsRepo.CreateClientWithAddress` writes the row and its place in ONE transaction (`internal/repository/clients.go`), and `RegisterClientWithAddress` uses it for a first admission while the idempotent path stays a place-only update (`internal/application/usecase/clients.go`). `TestCreateClientWithAddressIsOneTransaction` injects the failure with the `default_lng` CHECK and asserts no client row survives it; `TestCreateClientWithAddressStoresTheRowAndItsPlace` and `TestRegisterClientWithAddressAdmitsTheRowAndItsPlaceInOneWrite` pin the pair, and `TestRegisterClientWithAddressKeepsTheIdempotentPathAPlaceOnlyUpdate` pins the retry shape |
 | R3-004 (review-4752ce9307f33209) | the wire schema declares `minimum`/`maximum` for lat/lng, but the raw tool path performs no schema validation and `decodeRegisterClientArgs` only checks types, so an out-of-range coordinate is answered as `-32002 invalid_client_address` instead of the `-32602` the advertised JSON Schema implies | **Fixed** — T7 advisories unit: bounded in the decoder, because the schema promises it. `decodeRegisterClientArgs` refuses a lat/lng outside the published range with its own -32602 `invalid_arguments` message and the input schema is built from the same four constants (`internal/mcp/register_client.go`), so a published bound cannot exist unenforced; `usecase.ClientAddress.Validate` keeps the pair/address rules and can still refuse semantically. `TestRegisterClientRejectsOutOfRangeCoordinatesAsProtocolErrors`, `TestRegisterClientAcceptsTheCoordinateBoundaries` and `TestRegisterClientSchemaDeclaresTheBoundsTheDecoderEnforces` pin the three halves |
+| R1-store-copy-of-register-chain / R3-002 (review-3bedea9422c35a63) | `admitWithPlace` copies the `RegisterClient` use case by value (`chain := *uc.register`) to swap one collaborator: if it ever gains a mutable or non-copyable field (a mutex, a counter, a non-pointer collaborator) the copy silently snapshots or races it. Today every shared field is a pointer, so behaviour matches | **Next `clients.go` touch** — pass the store to `Execute` as a parameter, or document the copy as a contract of `RegisterClient` |
+| R3-003 / R4-001 (review-3bedea9422c35a63) | the idempotent (existing-client) path still writes the place in a second statement after the chain resolved and the rate-limit budget was spent; if that write fails the caller reads an internal error and the existing client keeps its previous place | **Next `clients.go` touch** — either accept it explicitly in the comment (no row is created, so there is no pair to un-mix) or return the previous place as unchanged success instead of an error |
 
-## Aceptados (25)
+## Aceptados (27)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
@@ -65,10 +67,12 @@
 | R1-gate-self-editable (review-0724f59de3f15570) | moving the required gate to `pull_request` makes it self-neuterable: the workflow file evaluated is the PR's merge commit, so a same-repo PR could weaken the linkage/approval/label validation and still satisfy the required check | **Accepted (owner decision, issues #98/#100)** — `pull_request` is the only trigger whose job produces a check the ruleset accepts, and the event policy that would restore `pull_request_target` does not exist in this repository. Control: the owner reads `pr-gate.yml` in the diff of any PR touching it |
 | R3-001 (review-e59b2a3d8572dff8) | the redirect now fires only as a downstream effect of a completed `ci` run, so a fork PR whose `ci` never completes is never closed | **No action (documented)** — the workflow is policy, not a security control: it runs on the first completed CI of the fork PR, and a skipped/failed CI leaves the PR open for a human, which is the safe direction |
 | R4-002 (review-4752ce9307f33209) | `CreateBooking` now reads the client's place before the insert on every domicilio/delivery without an address, so a failing read (a locked database) turns what was a semantic `invalid_booking_address` into an internal error | **Fixed** — T7 advisories unit: the class is decided and documented at the branch. A failing read stays an INTERNAL error and is never read as "the client has no stored place", because that would state a fact about the data nothing measured; an empty place keeps the domain's `invalid_booking_address` (`bookingPlace`, `internal/application/usecase/bookings.go`). `TestCreateBookingSeparatesAnEmptyPlaceFromAFailingRead` pins both outcomes by error class over the same fixture and request |
+| R1-coordinate-rejection-message-change (review-3bedea9422c35a63) | an out-of-range lat/lng now answers `-32602 invalid_arguments` where the baseline answered `-32002 invalid_client_address`: an observable error-code change for the same input | **Deliberate (accepted)** — it is the advisory that unit closed, announced in the issue; the schema now states the bounds the decoder enforces |
+| R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
 
-## Cerrados (105)
+## Cerrados (108)
 
-### Fixed (96)
+### Fixed (97)
 
 | ID | Evidencia |
 |---|---|
@@ -168,8 +172,9 @@
 | R3-003 (review-13c4be7caf94a3e0) | close-unsolicited-prs.yml:100 conteo awk |
 | R1-buffer-week-non-atomic (review-70e4bdf3dfdd4d1b) | repository/schedules.go:172-196 una tx; test :256 |
 | RF10-prefill-default-address (F3 DoD gap) | schema.go:380,388 + usecase/bookings.go:744-763 |
+| R3-003 (review-4d52c4c09a16a422) | la fila duplicada `prefill-address-write-after-insert` quedó una sola vez: eliminada en #134 y el formato del archivo la previene |
 
-### Obsolete (9)
+### Obsolete (10)
 
 | ID | Por qué ya no aplica |
 |---|---|
@@ -182,5 +187,7 @@
 | R3-001 (review-96663aa3b93a533f) | verificado benigno: el redirect de run_guard lo crea, harness :89 |
 | R3-004 (review-5c246ac9f0c2562b) | premisa refutada: bookings nace en la migración 6, schema.go:231-243 |
 | R1-coordinates-unbounded (review-a7ca1b824b88fd06) | claim refutado: domain/booking.go:343-360 y usecase/clients.go:83-104 |
+
+| R3-001 / R3-002 (review-4d52c4c09a16a422) | falsos positivos verificados: el check de nil vive en `bookings.go:298` y la fila del test en `bookings_test.go:407`, ambos del commit de T7, que ese candidato no tocaba |
 
 > Filas fusionadas por ser el mismo hallazgo en otra lineage: `R1-displayname-unbounded (review-923a035dd8dd3224)`, `R3-dbhandle-leak-composition (review-f90b8b8884381ad5)`, `R1-transition-state-decode (review-9e50b7843687095a)`.
