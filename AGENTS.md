@@ -343,6 +343,30 @@ needs a write token for fork PRs, which `workflow_run` grants from the default b
 resolves the PR by `head_repository` + `head_branch` (`workflow_run.pull_requests` is empty for
 forks) and only ever acts on forks, so a same-repository branch can never be closed by it.
 
+### CI triage recipe: a required check that never appears
+
+Symptom: `mergeStateStatus=BLOCKED` while every check that exists is green, or the required check
+is simply absent from the pull request. Diagnose in this order; each step narrows the cause.
+
+1. **Read the run, do not guess:** `gh run list --branch <branch> --limit 5 --json event,conclusion,name`.
+
+   | Signal | Meaning |
+   |---|---|
+   | `startup_failure`, zero jobs | The workflow never started: the event is blocked by a GitHub policy, or the file declares no valid event at all |
+   | The run starts and the job is `skipping` | The job's `if:` does not match the event that fired |
+   | The job runs and fails | The check is doing its job — read its `::error::` |
+   | No run at all | That event does not trigger for this kind of PR |
+
+2. **Ask the ruleset for the exact unmet requirement:** `gh pr merge <n> --squash --admin` (with
+   a bypass available) names it, e.g. *Required status check "<name>" is expected.* That
+   separates "the check is missing" from "the check exists but the ruleset does not accept it":
+   a check-run published through the API is **not** a check suite, and a ruleset ignores it.
+3. **Choose the trigger by what it produces, not by what is convenient.** A workflow that IS the
+   required gate uses `pull_request` (its job is the check suite the ruleset accepts). A workflow
+   that only needs a write token — closing fork pull requests — uses `workflow_run`.
+4. **Document before coding.** Record what was measured in this section so the next session reads
+   instead of experimenting; that is what the table above is for.
+
 ### The main-ci-gate ruleset
 
 The ruleset (id **28186137** — environment-specific: if the ruleset is ever recreated,
