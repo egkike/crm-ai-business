@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,20 +29,22 @@ import (
 // that the availability window is bucketed in the BUSINESS zone — only exists when the
 // slot arithmetic actually runs.
 
-// The tool names of RF10 (T4b).
+// The tool names of RF10 (T4b, plus list_agenda in T4c).
 const (
 	bookingAvailabilityTool = "get_availability"
 	bookingCreateTool       = "create_booking"
 	bookingCancelTool       = "cancel_booking"
 	bookingRescheduleTool   = "reschedule_booking"
+	bookingAgendaTool       = "list_agenda"
 )
 
-// bookingToolNames is the whole surface this slice adds.
+// bookingToolNames is the whole surface this suite pins.
 var bookingToolNames = []string{
 	bookingAvailabilityTool,
 	bookingCreateTool,
 	bookingCancelTool,
 	bookingRescheduleTool,
+	bookingAgendaTool,
 }
 
 // The identities and fixtures of the booking transport tests. The staff account is the
@@ -86,6 +89,11 @@ type fakeBookingStack struct {
 	cancels      []string
 	reschedules  []string
 	availability int
+
+	// The agenda observations: how many agenda reads happened and the last window they
+	// were asked for.
+	agendaReads  int
+	agendaWindow domain.BookingRange
 }
 
 func newFakeBookingStack() *fakeBookingStack {
@@ -138,12 +146,34 @@ func (f *fakeBookingStack) RescheduleBooking(_ context.Context, previousID strin
 	return next, true, nil
 }
 
-func (f *fakeBookingStack) BookingsByAccount(context.Context, string, domain.BookingRange) ([]domain.Booking, error) {
-	return nil, nil
+func (f *fakeBookingStack) BookingsByAccount(_ context.Context, accountID string, window domain.BookingRange) ([]domain.Booking, error) {
+	f.agendaReads++
+	f.agendaWindow = window
+	return f.bookingsWhere(func(booking domain.Booking) bool { return booking.AccountID == accountID }), nil
 }
 
-func (f *fakeBookingStack) BookingsByClient(context.Context, string, domain.BookingRange) ([]domain.Booking, error) {
-	return nil, nil
+func (f *fakeBookingStack) BookingsByClient(_ context.Context, clientID string, window domain.BookingRange) ([]domain.Booking, error) {
+	f.agendaReads++
+	f.agendaWindow = window
+	return f.bookingsWhere(func(booking domain.Booking) bool { return booking.ClientID == clientID }), nil
+}
+
+func (f *fakeBookingStack) BookingsOfBusiness(_ context.Context, window domain.BookingRange) ([]domain.Booking, error) {
+	f.agendaReads++
+	f.agendaWindow = window
+	return f.bookingsWhere(func(domain.Booking) bool { return true }), nil
+}
+
+// bookingsWhere answers the stored rows that match filter, in Go's own map order: ordering
+// an agenda is the use case's job, so the double must not pre-sort it.
+func (f *fakeBookingStack) bookingsWhere(filter func(domain.Booking) bool) []domain.Booking {
+	rows := make([]domain.Booking, 0, len(f.bookings))
+	for _, booking := range f.bookings {
+		if filter(booking) {
+			rows = append(rows, booking)
+		}
+	}
+	return rows
 }
 
 func (f *fakeBookingStack) BookingByID(_ context.Context, id string) (domain.Booking, bool, error) {
@@ -293,6 +323,7 @@ func newBookingsFixtureWithZone(t *testing.T, zone usecase.BusinessZone) *bookin
 			Create:       uc,
 			Cancel:       uc,
 			Reschedule:   uc,
+			Agenda:       uc,
 		},
 	})
 	if err != nil {
@@ -329,6 +360,19 @@ type bookingWire struct {
 	CatalogItemID string   `json:"catalog_item_id"`
 	Notes         string   `json:"notes"`
 	DurationMin   int      `json:"duration_min"`
+}
+
+// agendaWire is the wire shape of list_agenda.
+type agendaWire struct {
+	From    string            `json:"from"`
+	To      string            `json:"to"`
+	Entries []agendaEntryWire `json:"entries"`
+}
+
+// agendaEntryWire is one appointment as the agenda lists it.
+type agendaEntryWire struct {
+	bookingWire
+	Day string `json:"day"`
 }
 
 // TestBookingToolsAreAnnouncedToTheRolesThatMayCallThem pins the first barrier of the
@@ -419,6 +463,53 @@ func TestBookingDecodersRejectMalformedPayloads(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCreateBookingBoundsNotes pins the maxLength the create_booking schema PUBLISHES
+// (advisory R1-notes-schema-length, review-a7ca1b824b88fd06): a contract announced in the
+// input schema and not enforced by the decoder is not a contract, it is a suggestion the
+// caller discovers is false after the note is already stored.
+//
+// The two arms are the boundary itself: 2000 characters are accepted and stored, 2001 are
+// refused as invalid_arguments and nothing is written. The literal is the number the
+// schema below declares, so the day one of the two moves this test is what notices.
+func TestCreateBookingBoundsNotes(t *testing.T) {
+	t.Run("2000 caracteres se aceptan", func(t *testing.T) {
+		fixture := newBookingsFixture(t)
+		notes := strings.Repeat("n", 2000)
+
+		response := callTool(t, fixture.handler, bookingClientCaller, bookingCreateTool,
+			`{"kind":"servicio","starts_at":"`+bookingInstant(10, 0)+`","staff_id":"`+bookingStaffID+`","notes":"`+notes+`"}`)
+		if response.Error != nil {
+			t.Fatalf("notes de 2000 caracteres = %+v, se esperaba que se acepte", response.Error)
+		}
+		if len(fixture.stack.writes) != 1 {
+			t.Fatalf("escrituras = %d, se esperaba 1", len(fixture.stack.writes))
+		}
+		if stored := len(fixture.stack.writes[0].Notes); stored != 2000 {
+			t.Fatalf("notes almacenadas = %d caracteres, se esperaban 2000", stored)
+		}
+	})
+
+	t.Run("2001 caracteres se rechazan sin escribir", func(t *testing.T) {
+		fixture := newBookingsFixture(t)
+		notes := strings.Repeat("n", 2001)
+
+		response := callTool(t, fixture.handler, bookingClientCaller, bookingCreateTool,
+			`{"kind":"servicio","starts_at":"`+bookingInstant(10, 0)+`","staff_id":"`+bookingStaffID+`","notes":"`+notes+`"}`)
+		if response.Error == nil || response.Error.Code != -32602 {
+			t.Fatalf("notes de 2001 caracteres = %+v, se esperaba -32602 (invalid params)", response.Error)
+		}
+		if code := response.dataCode(t); code != "invalid_arguments" {
+			t.Fatalf("data.code = %q, se esperaba invalid_arguments", code)
+		}
+		if response.Error.Message == "" {
+			t.Fatal("el rechazo no trae el mensaje en español que el caller debe leer")
+		}
+		if len(fixture.stack.writes) != 0 {
+			t.Fatalf("escrituras = %d, se esperaba 0 (un rechazo no escribe)", len(fixture.stack.writes))
+		}
+	})
 }
 
 // TestBookingToolsSurfaceSemanticRejections pins the second barrier over the wire: the
@@ -687,11 +778,12 @@ func TestBookingDependenciesAreWiredAsAWhole(t *testing.T) {
 	})
 
 	partial := map[string]*mcp.BookingDependencies{
-		"sin disponibilidad": {Create: uc, Cancel: uc, Reschedule: uc},
-		"sin alta":           {Availability: uc, Cancel: uc, Reschedule: uc},
-		"sin cancelación":    {Availability: uc, Create: uc, Reschedule: uc},
-		"sin reprogramación": {Availability: uc, Create: uc, Cancel: uc},
-		"con un caso nil":    {Availability: uc, Create: uc, Cancel: uc},
+		"sin disponibilidad": {Create: uc, Cancel: uc, Reschedule: uc, Agenda: uc},
+		"sin alta":           {Availability: uc, Cancel: uc, Reschedule: uc, Agenda: uc},
+		"sin cancelación":    {Availability: uc, Create: uc, Reschedule: uc, Agenda: uc},
+		"sin reprogramación": {Availability: uc, Create: uc, Cancel: uc, Agenda: uc},
+		"sin agenda":         {Availability: uc, Create: uc, Cancel: uc, Reschedule: uc},
+		"con un caso nil":    {Availability: uc, Create: uc, Cancel: uc, Agenda: nil},
 	}
 	for name, deps := range partial {
 		t.Run(name, func(t *testing.T) {
@@ -704,6 +796,190 @@ func TestBookingDependenciesAreWiredAsAWhole(t *testing.T) {
 				t.Fatalf("NewHandler() = (%v, %v), una superficie de reservas parcial debe rehusarse", handler, err)
 			}
 		})
+	}
+}
+
+// TestAgendaWindowIsAppliedInTheBusinessZone is the property of list_agenda that the
+// business timezone decides: an agenda is a set of BUSINESS days, so both the window it
+// reads and the day it labels each appointment with are expressed in the business zone.
+//
+// The same appointment (02:00Z) and the same requested range are sent to a business three
+// hours behind UTC and to a business on UTC: the first one answers that it belongs to
+// 2026-01-31 and reads from the local midnight of the previous day; the second one answers
+// 2026-02-01. An agenda bucketed in UTC would give both businesses the second column.
+func TestAgendaWindowIsAppliedInTheBusinessZone(t *testing.T) {
+	utcMinusThree := time.FixedZone("UTC-3", -3*60*60)
+
+	// 02:00Z: 23:00 of the previous day in a business three hours behind UTC.
+	const nearMidnight = "2026-02-01T02:00:00.000Z"
+
+	call := func(t *testing.T, zone usecase.BusinessZone) agendaWire {
+		t.Helper()
+		fixture := newBookingsFixtureWithZone(t, zone)
+		fixture.stack.bookings[bookingIDActive] = domain.Booking{
+			ID: bookingIDActive, ClientID: bookingClientID, AccountID: bookingStaffID,
+			Kind:     domain.KindService,
+			StartsAt: nearMidnight, EndsAt: "2026-02-01T02:30:00.000Z",
+			State: domain.BookingStateActive,
+		}
+
+		response := callTool(t, fixture.handler, bookingClientCaller, bookingAgendaTool,
+			`{"from":"2026-01-31T00:00:00.000Z","to":"2026-02-02T00:00:00.000Z"}`)
+		var output agendaWire
+		structuredContent(t, response, &output)
+		if len(output.Entries) != 1 {
+			t.Fatalf("entradas = %+v, se esperaba la reserva cerca de la medianoche", output.Entries)
+		}
+		return output
+	}
+
+	local := call(t, configuredBookingZone(utcMinusThree))
+	if local.From != "2026-01-30T03:00:00.000Z" || local.To != "2026-02-02T03:00:00.000Z" {
+		t.Fatalf("ventana de UTC-3 = (%s, %s), se esperaban las medianoches del negocio",
+			local.From, local.To)
+	}
+	if local.Entries[0].Day != "2026-01-31" {
+		t.Fatalf("día en UTC-3 = %q, se esperaba 2026-01-31 (23:00 del día anterior)", local.Entries[0].Day)
+	}
+	if local.Entries[0].StartsAt != nearMidnight {
+		t.Fatalf("inicio = %q, se esperaba el instante canónico %q", local.Entries[0].StartsAt, nearMidnight)
+	}
+	if local.Entries[0].DurationMin != 30 {
+		t.Fatalf("duration_min = %d, se esperaba 30", local.Entries[0].DurationMin)
+	}
+
+	utc := call(t, configuredBookingZone(time.UTC))
+	if utc.From != "2026-01-31T00:00:00.000Z" || utc.To != "2026-02-02T00:00:00.000Z" {
+		t.Fatalf("ventana de UTC = (%s, %s), se esperaban las medianoches UTC", utc.From, utc.To)
+	}
+	if utc.Entries[0].Day != "2026-02-01" {
+		t.Fatalf("día en UTC = %q, se esperaba 2026-02-01", utc.Entries[0].Day)
+	}
+
+	if local.Entries[0].Day == utc.Entries[0].Day {
+		t.Fatal("las dos zonas etiquetaron la reserva con el mismo día: la agenda se está agrupando fuera de la zona del negocio")
+	}
+}
+
+// TestAgendaNarrowsByRoleOverTheWire pins the second barrier on the wire: the narrowing is
+// the use case's (a client reads its own appointments, the staff its own agenda, admin/owner
+// the business), and asking for somebody else's agenda is a semantic rejection with the
+// permission code — never an empty list.
+func TestAgendaNarrowsByRoleOverTheWire(t *testing.T) {
+	otherClientBooking := "88888888-8888-4888-8888-000000000801"
+
+	newFixture := func(t *testing.T) *bookingsFixture {
+		t.Helper()
+		fixture := newBookingsFixture(t)
+		fixture.stack.bookings[bookingIDActive] = domain.Booking{
+			ID: bookingIDActive, ClientID: bookingClientID, AccountID: bookingStaffID,
+			Kind: domain.KindService, StartsAt: bookingInstant(10, 0), EndsAt: bookingInstant(10, 30),
+			State: domain.BookingStateActive,
+		}
+		fixture.stack.bookings[otherClientBooking] = domain.Booking{
+			ID: otherClientBooking, ClientID: otherBookingClient, AccountID: bookingStaffID,
+			Kind: domain.KindService, StartsAt: bookingInstant(11, 0), EndsAt: bookingInstant(11, 30),
+			State: domain.BookingStateActive,
+		}
+		return fixture
+	}
+
+	t.Run("el cliente ve solo lo suyo", func(t *testing.T) {
+		fixture := newFixture(t)
+		var output agendaWire
+		structuredContent(t, callTool(t, fixture.handler, bookingClientCaller, bookingAgendaTool, `{}`), &output)
+		if len(output.Entries) != 1 || output.Entries[0].ID != bookingIDActive {
+			t.Fatalf("agenda del cliente = %+v, se esperaba solo su reserva", output.Entries)
+		}
+	})
+
+	t.Run("el staff ve su agenda", func(t *testing.T) {
+		fixture := newFixture(t)
+		var output agendaWire
+		structuredContent(t, callTool(t, fixture.handler, staffCaller, bookingAgendaTool, `{}`), &output)
+		if len(output.Entries) != 2 {
+			t.Fatalf("agenda del staff = %+v, se esperaban las dos reservas de su agenda", output.Entries)
+		}
+	})
+
+	t.Run("el owner ve el negocio entero", func(t *testing.T) {
+		fixture := newFixture(t)
+		var output agendaWire
+		structuredContent(t, callTool(t, fixture.handler, ownerCaller, bookingAgendaTool, `{}`), &output)
+		if len(output.Entries) != 2 {
+			t.Fatalf("agenda del owner = %+v, se esperaban las dos reservas", output.Entries)
+		}
+		if output.Entries[0].ID != bookingIDActive || output.Entries[1].ID != otherClientBooking {
+			t.Fatalf("orden = %+v, se esperaba ascendente por inicio", output.Entries)
+		}
+	})
+
+	t.Run("el cliente no puede pedir la agenda de un staff", func(t *testing.T) {
+		fixture := newFixture(t)
+		response := callTool(t, fixture.handler, bookingClientCaller, bookingAgendaTool,
+			`{"staff_id":"`+bookingStaffID+`"}`)
+		if response.Error == nil || response.Error.Code != -32002 {
+			t.Fatalf("respuesta = %+v, se esperaba -32002", response.Error)
+		}
+		if code := response.dataCode(t); code != string(usecase.CodeRoleNotAllowed) {
+			t.Fatalf("data.code = %q, se esperaba %q", code, usecase.CodeRoleNotAllowed)
+		}
+		if fixture.stack.agendaReads != 0 {
+			t.Fatalf("lecturas de agenda = %d, se esperaba 0 (el rechazo no consulta)", fixture.stack.agendaReads)
+		}
+	})
+}
+
+// TestAgendaDecoderRejectsMalformedPayloads pins the argument contract of list_agenda: an
+// undeclared key, a value of the wrong type, an unreadable window or two contradictory ways
+// of bounding it are protocol rejections with the documented data.code, and none of them
+// reaches the agenda read.
+func TestAgendaDecoderRejectsMalformedPayloads(t *testing.T) {
+	cases := map[string]string{
+		"clave extra":          `{"staff_id":"` + bookingStaffID + `","role":"owner"}`,
+		"cliente no textual":   `{"client_id":7}`,
+		"ventana e horizonte":  `{"to":"2026-03-03T00:00:00.000Z","horizon_days":2}`,
+		"horizonte cero":       `{"horizon_days":0}`,
+		"horizonte no entero":  `{"horizon_days":"7"}`,
+		"horizonte fuera tope": `{"horizon_days":61}`,
+	}
+
+	for name, arguments := range cases {
+		t.Run(name, func(t *testing.T) {
+			fixture := newBookingsFixture(t)
+			response := callTool(t, fixture.handler, ownerCaller, bookingAgendaTool, arguments)
+			if response.Error == nil || response.Error.Code != -32602 {
+				t.Fatalf("list_agenda con argumentos inválidos = %+v, se esperaba -32602", response.Error)
+			}
+			if code := response.dataCode(t); code != "invalid_arguments" {
+				t.Fatalf("data.code = %q, se esperaba invalid_arguments", code)
+			}
+			if fixture.stack.agendaReads != 0 {
+				t.Fatalf("lecturas de agenda = %d, se esperaba 0 (un payload inválido no consulta)", fixture.stack.agendaReads)
+			}
+		})
+	}
+}
+
+// TestAgendaRefusesWithoutABusinessTimezone pins the degradation T4a fixed on the fifth
+// tool: a business that never configured its zone still serves every other surface, and the
+// agenda rejects with the same Spanish semantic error as the other four tools — naming the
+// configuration and its remedy — instead of answering in a silent UTC.
+func TestAgendaRefusesWithoutABusinessTimezone(t *testing.T) {
+	fixture := newBookingsFixtureWithZone(t, usecase.BusinessZone{})
+
+	response := callTool(t, fixture.handler, ownerCaller, bookingAgendaTool, `{}`)
+	if response.Error == nil || response.Error.Code != -32002 {
+		t.Fatalf("list_agenda sin zona = %+v, se esperaba -32002", response.Error)
+	}
+	if code := response.dataCode(t); code != string(usecase.CodeBusinessTimezoneMissing) {
+		t.Fatalf("data.code = %q, se esperaba %q", code, usecase.CodeBusinessTimezoneMissing)
+	}
+	if !strings.Contains(response.Error.Message, "setup --timezone") {
+		t.Fatalf("mensaje = %q, debe nombrar la configuración que falta y su remedio", response.Error.Message)
+	}
+	if fixture.stack.agendaReads != 0 {
+		t.Fatalf("lecturas de agenda = %d, se esperaba 0 sin zona configurada", fixture.stack.agendaReads)
 	}
 }
 

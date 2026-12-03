@@ -81,10 +81,11 @@ type Dependencies struct {
 	// wired set is a construction error.
 	Alerts *AlertDependencies
 
-	// Bookings carries the four RF10 appointment tools (availability, create, cancel,
-	// reschedule). Nil means "this handler has no booking tools"; a nil use case inside a
-	// wired set is a construction error. It is a whole SET because a surface that could
-	// book but never cancel would be a half-wired product.
+	// Bookings carries the five RF10 appointment tools (availability, create, cancel,
+	// reschedule, agenda). Nil means "this handler has no booking tools"; a nil use case
+	// inside a wired set is a construction error. It is a whole SET because a surface that
+	// could book but never cancel — or never show the agenda it booked into — would be a
+	// half-wired product.
 	Bookings *BookingDependencies
 }
 
@@ -104,7 +105,7 @@ func NewHandler(deps Dependencies) (http.Handler, error) {
 //
 // The default set is register_client plus, when the matching Dependencies field is
 // wired, the three RF4 catalog tools, the five RF5 ticket tools, the three RF6
-// administration tools, the six RF7 area tools, the two RF11 alert tools and the four
+// administration tools, the six RF7 area tools, the two RF11 alert tools and the five
 // RF10 booking tools; the composition root decides which surfaces exist in this handler,
 // and the registry decides who may see each tool. Tools are validated as a whole: a nil
 // definition, a nil handler, a partially wired catalog, ticket, workflow-administration,

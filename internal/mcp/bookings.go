@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -14,18 +15,17 @@ import (
 	"github.com/egkike/crm-ai-business/internal/domain"
 )
 
-// This file declares the four RF10 tools of the appointment surface (T4b):
-// `get_availability`, `create_booking`, `cancel_booking` and `reschedule_booking`.
-// `list_agenda` is deliberately absent — it is T4c, and it needs a use case this
-// slice does not have.
+// This file declares the five RF10 tools of the appointment surface: `get_availability`,
+// `create_booking`, `cancel_booking`, `reschedule_booking` (T4b) and `list_agenda` (T4c).
 //
 // # Who may call what
 //
-// All four declare every RESOLVED role, because RF10's matrix is not a single role:
+// All five declare every RESOLVED role, because RF10's matrix is not a single role:
 // a client books, cancels and reschedules its own appointments, the staff works the
 // agenda it works, and admin/owner act on any of them. The narrowing is the use
-// case's (`authorizeBooking`), and these tools deliberately do not re-implement it:
-// the transport announces a surface, the use case decides who may touch a row.
+// case's (`authorizeBooking` for one row, `agendaScope` for an agenda), and these tools
+// deliberately do not re-implement it: the transport announces a surface, the use case
+// decides who may touch a row and whose agenda may be read.
 //
 // # What the wire does NOT carry
 //
@@ -38,10 +38,11 @@ import (
 // # The window is the tool's job
 //
 // The use case never reads the clock (domain.AvailableSlots takes "now" as an input),
-// so `get_availability` produces the window: the requested `from`/`to`, or a bounded
-// horizon from now. The day bucketing that follows is the DOMAIN's and it happens in
-// the business zone the use case carries — never in UTC, which would shift every
-// offered slot of a business that does not work on UTC.
+// so `get_availability` and `list_agenda` produce their window: the requested `from`/`to`,
+// or a bounded horizon from now. The day bucketing that follows is the DOMAIN's (the slot
+// arithmetic) or the use case's (the agenda window), and it happens in the business zone the
+// use case carries — never in UTC, which would shift every offered slot and label every
+// appointment near midnight with the wrong day for a business that does not work on UTC.
 
 const (
 	// getAvailabilityToolName is the RF10 availability read ("Búsqueda de disponibilidad
@@ -58,9 +59,12 @@ const (
 
 	// rescheduleBookingToolName is the RF10 reschedule ("reprogramar").
 	rescheduleBookingToolName = "reschedule_booking"
+
+	// listAgendaToolName is the RF10 agenda read ("agenda legible por el propio staff").
+	listAgendaToolName = "list_agenda"
 )
 
-// The argument names of the four tools, shared by the schemas and the decoders so a
+// The argument names of the five tools, shared by the schemas and the decoders so a
 // rename cannot desynchronize them. The keys the catalog, ticket and administration
 // tools already declare (kind, client_id, area, from, to) are reused: one wire
 // vocabulary is what keeps the agent's mental model stable.
@@ -87,9 +91,18 @@ const (
 	maxAvailabilityHorizonDays = 60
 )
 
+// maxBookingNotesLength is the length the create_booking schema PUBLISHES for notes.
+//
+// The number lives here so the decoder can enforce what the schema announces (advisory
+// R1-notes-schema-length, review-a7ca1b824b88fd06): a maxLength declared on the wire and
+// unchecked at the boundary lets a caller store a note the contract said was too long.
+// It is counted in CHARACTERS — the unit JSON Schema's maxLength is defined in — never in
+// bytes, so a note of accented Spanish is not cut at a third of the announced size.
+const maxBookingNotesLength = 2000
+
 // The RF10 wire schemas.
 //
-// additionalProperties is false in all four for the reason every other tool states:
+// additionalProperties is false in all five for the reason every other tool states:
 // an unknown key is a second contract smuggled into the call (a "role", an "active"
 // flag, a "state") and is refused, never ignored. `kind` is the closed vocabulary of
 // the schema; the class also decides which duration applies and whether an address is
@@ -256,10 +269,10 @@ var (
   "required": ["duration_min", "from", "to", "staff", "next_slot", "account_id"]
 }`)
 
-	bookingOutputSchema = json.RawMessage(`{
-  "type": "object",
-  "properties": {
-    "id": {"type": "string", "description": "Identificador interno (UUID) de la reserva."},
+	// bookingOutputProperties is the property block of ONE appointment on the wire, shared
+	// by the single-booking answer and by each entry of the agenda, so the two shapes cannot
+	// drift into two vocabularies for the same row.
+	bookingOutputProperties = `    "id": {"type": "string", "description": "Identificador interno (UUID) de la reserva."},
     "client_id": {"type": "string", "description": "Cliente para el que es el turno."},
     "account_id": {"type": "string", "description": "Staff agendable con el que es el turno."},
     "kind": {"type": "string", "enum": ["servicio", "domicilio", "delivery"]},
@@ -271,10 +284,69 @@ var (
     "lng": {"type": ["number", "null"], "description": "Longitud congelada de la ubicación que el cliente compartió, o null."},
     "catalog_item_id": {"type": "string", "description": "Ítem del catálogo que da contexto al turno, o vacío."},
     "notes": {"type": "string", "description": "Nota para el staff, o vacía."},
-    "duration_min": {"type": "integer", "description": "Duración del turno en minutos."}
+    "duration_min": {"type": "integer", "description": "Duración del turno en minutos."}`
+
+	bookingRequiredProperties = `"id", "client_id", "account_id", "kind", "starts_at", "ends_at",
+               "state", "address", "lat", "lng", "catalog_item_id", "notes", "duration_min"`
+
+	bookingOutputSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+` + bookingOutputProperties + `
   },
-  "required": ["id", "client_id", "account_id", "kind", "starts_at", "ends_at", "state",
-               "address", "lat", "lng", "catalog_item_id", "notes", "duration_min"]
+  "required": [` + bookingRequiredProperties + `]
+}`)
+
+	// agendaOutputSchema is the answer of list_agenda: the window that was READ plus one
+	// entry per appointment, each carrying the business day it belongs to.
+	agendaOutputSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "from": {"type": "string", "description": "Inicio de la ventana leída, en ISO-8601 UTC: la medianoche del primer día del negocio."},
+    "to": {"type": "string", "description": "Fin (exclusivo) de la ventana leída, en ISO-8601 UTC: la medianoche que abre el día siguiente al último."},
+    "entries": {
+      "type": "array",
+      "description": "Reservas dentro de la ventana, ordenadas por inicio.",
+      "items": {
+        "type": "object",
+        "properties": {
+` + bookingOutputProperties + `,
+          "day": {"type": "string", "description": "Fecha (YYYY-MM-DD) del inicio en la zona horaria del negocio, que no siempre es la fecha UTC."}
+        },
+        "required": [` + bookingRequiredProperties + `, "day"]
+      }
+    }
+  },
+  "required": ["from", "to", "entries"]
+}`)
+
+	agendaInputSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "client_id": {
+      "type": "string",
+      "description": "Cliente cuya agenda se quiere. Solo para el equipo: un cliente ve siempre la suya."
+    },
+    "staff_id": {
+      "type": "string",
+      "description": "Staff agendable cuya agenda se quiere. Solo para el equipo: un staff ve siempre la suya."
+    },
+    "from": {
+      "type": "string",
+      "description": "Inicio de la ventana, en ISO-8601 con zona horaria. La ventana se abre en la medianoche del primer día del negocio. Por defecto, el instante actual."
+    },
+    "to": {
+      "type": "string",
+      "description": "Fin (exclusivo) de la ventana, en ISO-8601 con zona horaria. Si lo indicás, no envíes horizon_days."
+    },
+    "horizon_days": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60,
+      "description": "Cuántos días desde el inicio listar cuando no se indica 'to'. Por defecto 7."
+    }
+  },
+  "additionalProperties": false
 }`)
 )
 
@@ -354,7 +426,41 @@ func newBookingOutput(record usecase.BookingRecord) bookingOutput {
 	}
 }
 
-// bookingAccess is the access declaration the four tools share: every RESOLVED role may
+// agendaEntryOutput is one appointment as list_agenda lists it: the appointment itself plus
+// the day it belongs to in the business. The embedded carrier is inlined on the wire, so an
+// entry has exactly the fields of a booking plus `day` — one shape, not a second vocabulary.
+type agendaEntryOutput struct {
+	bookingOutput
+
+	Day string `json:"day"`
+}
+
+// agendaOutput is the wire carrier of the agenda read: the window that was read (in the
+// business's own days) and the appointments inside it. It echoes the window so the agent can
+// say "no hay nada entre X e Y" without guessing which days the answer covers.
+type agendaOutput struct {
+	From    string              `json:"from"`
+	To      string              `json:"to"`
+	Entries []agendaEntryOutput `json:"entries"`
+}
+
+// newAgendaOutput carries the agenda to the wire.
+func newAgendaOutput(result usecase.AgendaResult) agendaOutput {
+	output := agendaOutput{
+		From:    result.From,
+		To:      result.To,
+		Entries: make([]agendaEntryOutput, 0, len(result.Entries)),
+	}
+	for _, entry := range result.Entries {
+		output.Entries = append(output.Entries, agendaEntryOutput{
+			bookingOutput: newBookingOutput(entry.BookingRecord),
+			Day:           entry.Day,
+		})
+	}
+	return output
+}
+
+// bookingAccess is the access declaration the five tools share: every RESOLVED role may
 // ask, and the use case narrows what each one may touch (RF10's matrix is not a single
 // role). An anonymous caller is never admitted — it registers first (RF3).
 func bookingAccess() Access {
@@ -385,7 +491,7 @@ func bookingAvailabilityTool(availability BookingAvailability) Tool {
 			}
 
 			query := args.query
-			query.From, query.To = availabilityWindow(args, time.Now())
+			query.From, query.To = args.window.resolve(time.Now())
 
 			result, err := availability.GetAvailability(ctx, caller, query)
 			if err != nil {
@@ -393,6 +499,21 @@ func bookingAvailabilityTool(availability BookingAvailability) Tool {
 			}
 			return encodedResult(newAvailabilityOutput(result, query.From, query.To))
 		},
+	}
+}
+
+// bookingAgendaTool declares the RF10 agenda read.
+func bookingAgendaTool(agenda BookingAgenda) Tool {
+	return Tool{
+		Definition: &gomcp.Tool{
+			Name: listAgendaToolName,
+			Description: "Lista las reservas de una agenda: un cliente ve las suyas, un staff ve la suya y el equipo ve la del negocio, con filtro opcional por staff, por cliente y por ventana. " +
+				"La ventana se abre y se cierra en las medianoches del negocio, y cada reserva trae el día al que pertenece en la zona horaria del negocio.",
+			InputSchema:  agendaInputSchema,
+			OutputSchema: agendaOutputSchema,
+		},
+		Access:  bookingAccess(),
+		Handler: bookingAgendaHandler(agenda),
 	}
 }
 
@@ -511,14 +632,86 @@ func bookingRescheduleHandler(reschedule BookingReschedule) gomcp.ToolHandler {
 	}
 }
 
+// bookingAgendaHandler adapts the agenda use case to the tool handler.
+//
+// The handler produces the WINDOW (the use case never reads the clock, the same way
+// get_availability does) and the use case snaps it onto the business's own days: a window
+// bucketed here, in UTC, would answer a different set of appointments for a business that
+// does not work on UTC.
+func bookingAgendaHandler(agenda BookingAgenda) gomcp.ToolHandler {
+	return func(ctx context.Context, req *gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
+		caller, err := resolvedCaller(ctx, listAgendaToolName)
+		if err != nil {
+			return nil, err
+		}
+
+		args, err := decodeAgendaArgs(rawArguments(req))
+		if err != nil {
+			return nil, err
+		}
+
+		query := args.query
+		query.From, query.To = args.window.resolve(time.Now())
+
+		result, err := agenda.ListAgenda(ctx, caller, query)
+		if err != nil {
+			return nil, err
+		}
+		return encodedResult(newAgendaOutput(result))
+	}
+}
+
 // availabilityArgs is the decoded payload of get_availability: the query the use case
 // consumes plus the WINDOW inputs, which are the tool's own business (the use case never
 // reads the clock).
 type availabilityArgs struct {
-	query       usecase.AvailabilityQuery
+	query  usecase.AvailabilityQuery
+	window windowArgs
+}
+
+// agendaQueryArgs is the decoded payload of list_agenda: whose agenda (both optional, the
+// role decides what they may name) plus the window inputs.
+type agendaQueryArgs struct {
+	query  usecase.AgendaQuery
+	window windowArgs
+}
+
+// windowArgs is the window half of a query payload: the explicit bounds, the horizon and
+// whether the caller named the horizon at all (a 0 day horizon means "not sent").
+type windowArgs struct {
 	from        *time.Time
 	to          *time.Time
 	horizonDays int
+	horizonSet  bool
+}
+
+// resolve produces the window the handler runs on: the requested bounds, or a bounded
+// horizon from now. It is the only place this surface reads the clock.
+func (w windowArgs) resolve(now time.Time) (time.Time, time.Time) {
+	from := now.UTC()
+	if w.from != nil {
+		from = w.from.UTC()
+	}
+
+	days := w.horizonDays
+	if days == 0 {
+		days = defaultAvailabilityHorizonDays
+	}
+	to := from.Add(time.Duration(days) * 24 * time.Hour)
+	if w.to != nil {
+		to = w.to.UTC()
+	}
+	return from, to
+}
+
+// validate refuses two explicit windows at once. Two cannot both be honoured, and silently
+// picking one would answer a question the caller did not ask (the same rule the staff/area
+// pair follows).
+func (w windowArgs) validate() error {
+	if w.horizonSet && w.to != nil {
+		return invalidArguments("indicá 'to' o 'horizon_days', no los dos: elegí una sola forma de acotar la ventana.")
+	}
+	return nil
 }
 
 // decodeAvailabilityArgs validates the availability arguments.
@@ -534,7 +727,6 @@ func decodeAvailabilityArgs(raw json.RawMessage) (availabilityArgs, error) {
 	}
 
 	var args availabilityArgs
-	horizonSet := false
 	for key, value := range arguments {
 		switch key {
 		case argKind:
@@ -566,20 +758,20 @@ func decodeAvailabilityArgs(raw json.RawMessage) (availabilityArgs, error) {
 			if err != nil {
 				return availabilityArgs{}, err
 			}
-			args.from = &instant
+			args.window.from = &instant
 		case argTo:
 			instant, err := decodeInstant(value, argTo)
 			if err != nil {
 				return availabilityArgs{}, err
 			}
-			args.to = &instant
+			args.window.to = &instant
 		case argHorizonDays:
 			horizon, err := decodeHorizonDays(value)
 			if err != nil {
 				return availabilityArgs{}, err
 			}
-			args.horizonDays = horizon
-			horizonSet = true
+			args.window.horizonDays = horizon
+			args.window.horizonSet = true
 		default:
 			return availabilityArgs{}, invalidArguments(getAvailabilityToolName + " no acepta parámetros adicionales.")
 		}
@@ -588,32 +780,63 @@ func decodeAvailabilityArgs(raw json.RawMessage) (availabilityArgs, error) {
 	if _, present := arguments[argKind]; !present {
 		return availabilityArgs{}, invalidArguments("get_availability requiere la clase del turno (kind).")
 	}
-	if horizonSet && args.to != nil {
-		// Two explicit windows cannot both be honoured, and silently picking one would
-		// answer a question the caller did not ask (the same rule the staff/area pair
-		// follows).
-		return availabilityArgs{}, invalidArguments("indicá 'to' o 'horizon_days', no los dos: elegí una sola forma de acotar la ventana.")
+	if err := args.window.validate(); err != nil {
+		return availabilityArgs{}, err
 	}
 	return args, nil
 }
 
-// availabilityWindow produces the window the arithmetic runs on: the requested bounds,
-// or a bounded horizon from now. It is the only place this surface reads the clock.
-func availabilityWindow(args availabilityArgs, now time.Time) (time.Time, time.Time) {
-	from := now.UTC()
-	if args.from != nil {
-		from = args.from.UTC()
+// decodeAgendaArgs validates the list_agenda arguments.
+//
+// Every key is optional: no filter means "the agenda my role can read", and no window means
+// the default horizon from now. What is NOT optional is the vocabulary — an undeclared key
+// (a role, a state, an owner flag) is refused, never ignored, and the window cannot be
+// bounded twice at once.
+func decodeAgendaArgs(raw json.RawMessage) (agendaQueryArgs, error) {
+	arguments, err := argumentObject(raw, listAgendaToolName)
+	if err != nil {
+		return agendaQueryArgs{}, err
 	}
 
-	days := args.horizonDays
-	if days == 0 {
-		days = defaultAvailabilityHorizonDays
+	var args agendaQueryArgs
+	for key, value := range arguments {
+		switch key {
+		case argClientID:
+			if args.query.ClientID, err = decodeText(value, argClientID); err != nil {
+				return agendaQueryArgs{}, err
+			}
+		case argStaffID:
+			if args.query.StaffID, err = decodeText(value, argStaffID); err != nil {
+				return agendaQueryArgs{}, err
+			}
+		case argFrom:
+			instant, err := decodeInstant(value, argFrom)
+			if err != nil {
+				return agendaQueryArgs{}, err
+			}
+			args.window.from = &instant
+		case argTo:
+			instant, err := decodeInstant(value, argTo)
+			if err != nil {
+				return agendaQueryArgs{}, err
+			}
+			args.window.to = &instant
+		case argHorizonDays:
+			horizon, err := decodeHorizonDays(value)
+			if err != nil {
+				return agendaQueryArgs{}, err
+			}
+			args.window.horizonDays = horizon
+			args.window.horizonSet = true
+		default:
+			return agendaQueryArgs{}, invalidArguments(listAgendaToolName + " no acepta parámetros adicionales.")
+		}
 	}
-	to := from.Add(time.Duration(days) * 24 * time.Hour)
-	if args.to != nil {
-		to = args.to.UTC()
+
+	if err := args.window.validate(); err != nil {
+		return agendaQueryArgs{}, err
 	}
-	return from, to
+	return args, nil
 }
 
 // decodeBookingRequestArgs validates the creation payload.
@@ -678,9 +901,15 @@ func decodeBookingRequestArgs(raw json.RawMessage) (usecase.BookingRequest, erro
 				request.Lng = coordinate
 			}
 		case argNotes:
-			if request.Notes, err = decodeText(value, argNotes); err != nil {
+			notes, err := decodeText(value, argNotes)
+			if err != nil {
 				return usecase.BookingRequest{}, err
 			}
+			if utf8.RuneCountInString(notes) > maxBookingNotesLength {
+				return usecase.BookingRequest{}, invalidArguments(fmt.Sprintf(
+					"notes no puede superar los %d caracteres.", maxBookingNotesLength))
+			}
+			request.Notes = notes
 		default:
 			return usecase.BookingRequest{}, invalidArguments(createBookingToolName + " no acepta parámetros adicionales.")
 		}
@@ -849,9 +1078,14 @@ type (
 	BookingReschedule interface {
 		RescheduleBooking(ctx context.Context, caller auth.Caller, request usecase.RescheduleRequest) (usecase.BookingRecord, error)
 	}
+
+	// BookingAgenda is the agenda read (list_agenda).
+	BookingAgenda interface {
+		ListAgenda(ctx context.Context, caller auth.Caller, query usecase.AgendaQuery) (usecase.AgendaResult, error)
+	}
 )
 
-// BookingDependencies are the four RF10 ports, wired as a whole.
+// BookingDependencies are the five RF10 ports, wired as a whole.
 type BookingDependencies struct {
 	// Availability backs get_availability.
 	Availability BookingAvailability
@@ -864,6 +1098,9 @@ type BookingDependencies struct {
 
 	// Reschedule backs reschedule_booking.
 	Reschedule BookingReschedule
+
+	// Agenda backs list_agenda.
+	Agenda BookingAgenda
 }
 
 // errBookingsPartiallyWired is the construction refusal of a partial booking surface: a
@@ -871,7 +1108,7 @@ type BookingDependencies struct {
 // announce a surface the composition root never intended, and the gap would only surface
 // per request.
 var errBookingsPartiallyWired = errors.New(
-	"transporte MCP: las reservas se declaran completas: se requieren la disponibilidad, el alta, la cancelación y la reprogramación")
+	"transporte MCP: las reservas se declaran completas: se requieren la disponibilidad, el alta, la cancelación, la reprogramación y la agenda")
 
 // newBookingTools builds the RF10 tools from their ports. A nil BookingDependencies means
 // the composition root did not wire the booking surface, which is a construction fact (no
@@ -880,7 +1117,7 @@ func newBookingTools(deps *BookingDependencies) ([]Tool, error) {
 	if deps == nil {
 		return nil, nil
 	}
-	if deps.Availability == nil || deps.Create == nil || deps.Cancel == nil || deps.Reschedule == nil {
+	if deps.Availability == nil || deps.Create == nil || deps.Cancel == nil || deps.Reschedule == nil || deps.Agenda == nil {
 		return nil, errBookingsPartiallyWired
 	}
 	return []Tool{
@@ -888,5 +1125,6 @@ func newBookingTools(deps *BookingDependencies) ([]Tool, error) {
 		bookingCreateTool(deps.Create),
 		bookingCancelTool(deps.Cancel),
 		bookingRescheduleTool(deps.Reschedule),
+		bookingAgendaTool(deps.Agenda),
 	}, nil
 }

@@ -388,6 +388,7 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			Create:       bookingsUseCase,
 			Cancel:       bookingsUseCase,
 			Reschedule:   bookingsUseCase,
+			Agenda:       bookingsUseCase,
 		},
 	})
 	if err != nil {
