@@ -103,3 +103,59 @@ func assertHandleOpen(t *testing.T, path string, want bool) {
 		t.Fatalf("no se encontró un descriptor abierto de %q: el detector no encuentra handles y no sirve de prueba", path)
 	}
 }
+
+// TestBuildMCPHandlerToleratesAnUnconfiguredTimezone pins the startup rule of T4a
+// (odd/tasks/bookings.md, L14): the business timezone is NEVER a reason to refuse
+// the start. Tickets, catalog and alerts keep working; the booking tools are the
+// surface that rejects with a Spanish semantic error.
+//
+// Both arms are pinned against the real composition: "the business never configured
+// a zone" (no profile row at all) and "a zone is stored that this binary cannot
+// load" (Marte/Olympus passes the column's CHECK and fails time.LoadLocation). The
+// handle belongs to the composed process — the server keeps it for its lifetime —
+// so these subtests end with it open on purpose, exactly as the process does.
+func TestBuildMCPHandlerToleratesAnUnconfiguredTimezone(t *testing.T) {
+	cases := []struct {
+		name     string
+		timezone string
+	}{
+		{name: "sin zona configurada"},
+		{name: "zona guardada que el binario no puede cargar", timezone: "Marte/Olympus"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "wiring.db")
+			seedBusinessTimezone(t, path, tc.timezone)
+			t.Setenv(db.EnvPath, path)
+
+			composed, err := buildMCPHandler(60 * time.Second)
+			if err != nil {
+				t.Fatalf("buildMCPHandler() = %v; la zona horaria del negocio no debe rehusar el arranque", err)
+			}
+			if composed.handler == nil || composed.sweeper == nil {
+				t.Fatalf("composición incompleta: %+v", composed)
+			}
+		})
+	}
+}
+
+// seedBusinessTimezone creates the migrated file at path with the profile row that
+// carries timezone (no profile row at all when it is empty).
+func seedBusinessTimezone(t *testing.T, path, timezone string) {
+	t.Helper()
+
+	handle, err := db.Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("db.Open(%q) error inesperado: %v", path, err)
+	}
+	if timezone != "" {
+		if _, err := handle.Exec(
+			`INSERT INTO business_profile (id, name, timezone) VALUES (1, ?, ?)`, "Taller Kike", timezone); err != nil {
+			t.Fatalf("sembrar el perfil con zona %q: %v", timezone, err)
+		}
+	}
+	if err := handle.Close(); err != nil {
+		t.Fatalf("cerrar la base sembrada: %v", err)
+	}
+}
