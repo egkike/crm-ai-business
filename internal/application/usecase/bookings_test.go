@@ -3,6 +3,7 @@ package usecase_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +66,13 @@ type fakeBookingStore struct {
 	inserted    []domain.Booking
 	cancelled   []string
 	rescheduled []rescheduleCall
+
+	// The agenda reads: where the use case looked (and with which window) and, when the
+	// double is configured to fail, the internal error it replays.
+	agendaAccounts []string
+	agendaClients  []string
+	agendaWindows  []domain.BookingRange
+	agendaErr      error
 }
 
 // rescheduleCall records one reschedule attempt.
@@ -117,12 +125,35 @@ func (f *fakeBookingStore) RescheduleBooking(_ context.Context, previousID strin
 	return next, true, nil
 }
 
-func (f *fakeBookingStore) BookingsByAccount(context.Context, string, domain.BookingRange) ([]domain.Booking, error) {
-	return nil, nil
+func (f *fakeBookingStore) BookingsByAccount(_ context.Context, accountID string, window domain.BookingRange) ([]domain.Booking, error) {
+	f.agendaAccounts = append(f.agendaAccounts, accountID)
+	f.agendaWindows = append(f.agendaWindows, window)
+	if f.agendaErr != nil {
+		return nil, f.agendaErr
+	}
+	return f.agendaOf(func(booking domain.Booking) bool { return booking.AccountID == accountID }), nil
 }
 
-func (f *fakeBookingStore) BookingsByClient(context.Context, string, domain.BookingRange) ([]domain.Booking, error) {
-	return nil, nil
+func (f *fakeBookingStore) BookingsByClient(_ context.Context, clientID string, window domain.BookingRange) ([]domain.Booking, error) {
+	f.agendaClients = append(f.agendaClients, clientID)
+	f.agendaWindows = append(f.agendaWindows, window)
+	if f.agendaErr != nil {
+		return nil, f.agendaErr
+	}
+	return f.agendaOf(func(booking domain.Booking) bool { return booking.ClientID == clientID }), nil
+}
+
+// agendaOf answers the stored rows that match filter. The map is read in Go's own order,
+// which is arbitrary on purpose: ordering an agenda is the use case's job, so a double
+// that pre-sorted the rows would hide a missing sort.
+func (f *fakeBookingStore) agendaOf(filter func(domain.Booking) bool) []domain.Booking {
+	rows := make([]domain.Booking, 0, len(f.rows))
+	for _, booking := range f.rows {
+		if filter(booking) {
+			rows = append(rows, booking)
+		}
+	}
+	return rows
 }
 
 // fakeBookingReader is the read side: the stored rows and the occupancy of a window.
@@ -132,6 +163,9 @@ type fakeBookingReader struct {
 
 	windows  []domain.BookingRange
 	accounts [][]string
+
+	// businessWindows records the business-wide agenda reads (the owner/admin agenda).
+	businessWindows []domain.BookingRange
 }
 
 func newFakeBookingReader() *fakeBookingReader {
@@ -158,6 +192,17 @@ func (f *fakeBookingReader) BookingsInRange(_ context.Context, accountIDs []stri
 		}
 	}
 	return matches, nil
+}
+
+// BookingsOfBusiness answers the business-wide agenda read over the same rows the one-row
+// read uses, in Go's own map order (the use case is what orders an agenda).
+func (f *fakeBookingReader) BookingsOfBusiness(_ context.Context, window domain.BookingRange) ([]domain.Booking, error) {
+	f.businessWindows = append(f.businessWindows, window)
+	rows := make([]domain.Booking, 0, len(f.byID))
+	for _, booking := range f.byID {
+		rows = append(rows, booking)
+	}
+	return rows, nil
 }
 
 // fakeSchedules is the ScheduleStore double: the week and the exceptions per account.
@@ -1267,6 +1312,10 @@ func TestBookingOperationsRejectWithoutABusinessTimezone(t *testing.T) {
 			})
 			return err
 		},
+		"list_agenda": func() error {
+			_, err := fixture.uc.ListAgenda(ctx, bookingCaller(ownerAccount, auth.RoleOwner), usecase.AgendaQuery{})
+			return err
+		},
 	}
 
 	for name, operation := range operations {
@@ -1309,4 +1358,301 @@ func TestBookingRoleRefusalPrecedesTheTimezoneRefusal(t *testing.T) {
 		t.Fatalf("code = %q, se esperaba %q (el RBAC decide antes que la configuración)",
 			semantic.Code(), usecase.CodeRoleNotAllowed)
 	}
+
+	// The agenda follows the same order, over the same unconfigured business: the role is
+	// decided before the zone, so an unauthorized caller learns nothing about the
+	// configuration from the rejection either.
+	_, err = fixture.uc.ListAgenda(context.Background(), auth.Caller{}, usecase.AgendaQuery{})
+	semantic, ok = err.(*usecase.SemanticError)
+	if !ok {
+		t.Fatalf("ListAgenda(sin rol) = %T (%v), se esperaba un rechazo semántico", err, err)
+	}
+	if semantic.Code() != usecase.CodeRoleNotAllowed {
+		t.Fatalf("ListAgenda code = %q, se esperaba %q", semantic.Code(), usecase.CodeRoleNotAllowed)
+	}
 }
+
+// --- agenda ----------------------------------------------------------------
+
+// seedAgenda stores one appointment of the fixture and answers it, so the agenda tests
+// read the same rows the lifecycle tests write.
+func seedAgenda(
+	fixture *bookingFixture,
+	id, clientID, accountID, startsAt, endsAt string,
+	state domain.BookingState,
+) domain.Booking {
+	booking := domain.Booking{
+		ID:        id,
+		ClientID:  clientID,
+		AccountID: accountID,
+		Kind:      domain.KindService,
+		StartsAt:  startsAt,
+		EndsAt:    endsAt,
+		State:     state,
+	}
+	fixture.bookings.rows[id] = booking
+	return booking
+}
+
+// agendaFixture is the three-appointment fixture of the agenda tests: one of the caller
+// client with Ana, one of ANOTHER client with Ana and one of the caller client with Beto.
+// Every combination of "whose" the narrowing has to tell apart is present.
+func agendaFixture(t *testing.T) *bookingFixture {
+	t.Helper()
+
+	fixture := newBookingFixture(t)
+	seedAgenda(fixture, uuidBooking(1), bookingClient, anaStaff, at(10, 0), at(10, 30), domain.BookingStateActive)
+	seedAgenda(fixture, uuidBooking(2), otherClient, anaStaff, at(11, 0), at(11, 30), domain.BookingStateActive)
+	seedAgenda(fixture, uuidBooking(3), bookingClient, betoStaff, at(12, 0), at(12, 30), domain.BookingStateCancelled)
+	return fixture
+}
+
+// agendaIDs lists the ids of the entries in order.
+func agendaIDs(result usecase.AgendaResult) []string {
+	ids := make([]string, 0, len(result.Entries))
+	for _, entry := range result.Entries {
+		ids = append(ids, entry.ID)
+	}
+	return ids
+}
+
+// TestListAgendaNarrowsByRole pins the RF10 rule of the agenda ("agenda legible por el
+// propio staff") and the double RBAC that carries it: the tool announces the surface, and
+// the use case decides WHICH agenda each role may read — a client its own appointments, a
+// staff member its own agenda, admin/owner the whole business with optional filters.
+//
+// The refusals are semantic rejections and not empty lists on purpose: an empty list would
+// tell the caller "there is nothing there" about an agenda it may not read, and the
+// caller would learn the same fact from a rejection that it learns from somebody else's
+// agenda — nothing. A refusal also never reaches the adapter, which is asserted.
+func TestListAgendaNarrowsByRole(t *testing.T) {
+	cases := []struct {
+		name     string
+		caller   auth.Caller
+		query    usecase.AgendaQuery
+		wantIDs  []string
+		wantCode usecase.ErrorCode
+	}{
+		{
+			name:    "el cliente ve solo sus reservas",
+			caller:  bookingCaller(bookingClient, auth.RoleClient),
+			wantIDs: []string{uuidBooking(1), uuidBooking(3)},
+		},
+		{
+			name:     "el cliente no puede pedir la agenda de otro cliente",
+			caller:   bookingCaller(bookingClient, auth.RoleClient),
+			query:    usecase.AgendaQuery{ClientID: otherClient},
+			wantCode: usecase.CodeRoleNotAllowed,
+		},
+		{
+			name:     "el cliente no puede pedir la agenda de un staff",
+			caller:   bookingCaller(bookingClient, auth.RoleClient),
+			query:    usecase.AgendaQuery{StaffID: anaStaff},
+			wantCode: usecase.CodeRoleNotAllowed,
+		},
+		{
+			name:    "el staff ve su propia agenda",
+			caller:  bookingCaller(anaStaff, auth.RoleStaff),
+			wantIDs: []string{uuidBooking(1), uuidBooking(2)},
+		},
+		{
+			name:     "el staff no ve la agenda de otro staff",
+			caller:   bookingCaller(anaStaff, auth.RoleStaff),
+			query:    usecase.AgendaQuery{StaffID: betoStaff},
+			wantCode: usecase.CodeRoleNotAllowed,
+		},
+		{
+			name:     "el staff no filtra por cliente",
+			caller:   bookingCaller(anaStaff, auth.RoleStaff),
+			query:    usecase.AgendaQuery{ClientID: otherClient},
+			wantCode: usecase.CodeRoleNotAllowed,
+		},
+		{
+			name:    "el owner ve toda la agenda",
+			caller:  bookingCaller(ownerAccount, auth.RoleOwner),
+			wantIDs: []string{uuidBooking(1), uuidBooking(2), uuidBooking(3)},
+		},
+		{
+			name:    "el admin ve toda la agenda",
+			caller:  bookingCaller(ownerAccount, auth.RoleAdmin),
+			wantIDs: []string{uuidBooking(1), uuidBooking(2), uuidBooking(3)},
+		},
+		{
+			name:    "el owner filtra por staff",
+			caller:  bookingCaller(ownerAccount, auth.RoleOwner),
+			query:   usecase.AgendaQuery{StaffID: betoStaff},
+			wantIDs: []string{uuidBooking(3)},
+		},
+		{
+			name:    "el owner filtra por cliente",
+			caller:  bookingCaller(ownerAccount, auth.RoleOwner),
+			query:   usecase.AgendaQuery{ClientID: otherClient},
+			wantIDs: []string{uuidBooking(2)},
+		},
+		{
+			name:     "el owner no puede filtrar por staff y cliente a la vez",
+			caller:   bookingCaller(ownerAccount, auth.RoleOwner),
+			query:    usecase.AgendaQuery{ClientID: otherClient, StaffID: betoStaff},
+			wantCode: domain.CodeInvalidBookingReference,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := agendaFixture(t)
+
+			result, err := fixture.uc.ListAgenda(context.Background(), tc.caller, tc.query)
+			if tc.wantCode != "" {
+				if err == nil {
+					t.Fatalf("ListAgenda() = %v, se esperaba el rechazo %q", agendaIDs(result), tc.wantCode)
+				}
+				semantic, ok := err.(*usecase.SemanticError)
+				if !ok {
+					t.Fatalf("ListAgenda() = %T (%v), se esperaba un rechazo semántico", err, err)
+				}
+				if semantic.Code() != tc.wantCode {
+					t.Fatalf("code = %q, se esperaba %q", semantic.Code(), tc.wantCode)
+				}
+				if len(fixture.bookings.agendaAccounts) != 0 || len(fixture.bookings.agendaClients) != 0 ||
+					len(fixture.reader.businessWindows) != 0 {
+					t.Fatalf("el rechazo consultó la agenda: staff %v / clientes %v / negocio %d",
+						fixture.bookings.agendaAccounts, fixture.bookings.agendaClients, len(fixture.reader.businessWindows))
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("ListAgenda() error inesperado: %v", err)
+			}
+			if got := agendaIDs(result); !reflect.DeepEqual(got, tc.wantIDs) {
+				t.Fatalf("agenda = %v, se esperaba %v (ordenada por inicio)", got, tc.wantIDs)
+			}
+		})
+	}
+}
+
+// TestListAgendaReadsTheRightAgenda pins WHICH read each narrowed caller produces: the
+// client's history, the staff's agenda or the business-wide read — never a third one, and
+// never a post-filter of the whole business over somebody else's rows.
+func TestListAgendaReadsTheRightAgenda(t *testing.T) {
+	t.Run("el cliente lee su historial", func(t *testing.T) {
+		fixture := agendaFixture(t)
+		if _, err := fixture.uc.ListAgenda(context.Background(),
+			bookingCaller(bookingClient, auth.RoleClient), usecase.AgendaQuery{}); err != nil {
+			t.Fatalf("ListAgenda() error inesperado: %v", err)
+		}
+		if !reflect.DeepEqual(fixture.bookings.agendaClients, []string{bookingClient}) {
+			t.Fatalf("lecturas por cliente = %v, se esperaba solo la propia", fixture.bookings.agendaClients)
+		}
+		if len(fixture.bookings.agendaAccounts) != 0 || len(fixture.reader.businessWindows) != 0 {
+			t.Fatalf("el cliente disparó una lectura de staff (%v) o del negocio (%d)",
+				fixture.bookings.agendaAccounts, len(fixture.reader.businessWindows))
+		}
+	})
+
+	t.Run("el staff lee su agenda", func(t *testing.T) {
+		fixture := agendaFixture(t)
+		if _, err := fixture.uc.ListAgenda(context.Background(),
+			bookingCaller(anaStaff, auth.RoleStaff), usecase.AgendaQuery{}); err != nil {
+			t.Fatalf("ListAgenda() error inesperado: %v", err)
+		}
+		if !reflect.DeepEqual(fixture.bookings.agendaAccounts, []string{anaStaff}) {
+			t.Fatalf("lecturas por staff = %v, se esperaba la propia (%q)", fixture.bookings.agendaAccounts, anaStaff)
+		}
+		if len(fixture.bookings.agendaClients) != 0 || len(fixture.reader.businessWindows) != 0 {
+			t.Fatalf("el staff disparó una lectura por cliente (%v) o del negocio (%d)",
+				fixture.bookings.agendaClients, len(fixture.reader.businessWindows))
+		}
+	})
+
+	t.Run("el owner lee el negocio entero", func(t *testing.T) {
+		fixture := agendaFixture(t)
+		result, err := fixture.uc.ListAgenda(context.Background(),
+			bookingCaller(ownerAccount, auth.RoleOwner), usecase.AgendaQuery{})
+		if err != nil {
+			t.Fatalf("ListAgenda() error inesperado: %v", err)
+		}
+		if len(fixture.reader.businessWindows) != 1 {
+			t.Fatalf("lecturas del negocio = %d, se esperaba 1", len(fixture.reader.businessWindows))
+		}
+		if len(fixture.bookings.agendaAccounts) != 0 || len(fixture.bookings.agendaClients) != 0 {
+			t.Fatalf("el owner sin filtros leyó por staff (%v) o por cliente (%v)",
+				fixture.bookings.agendaAccounts, fixture.bookings.agendaClients)
+		}
+		if len(result.Entries) == 0 {
+			t.Fatal("la agenda del negocio llegó vacía con tres reservas almacenadas")
+		}
+
+		// The entry carries the resolved duration and the business-local day the booking
+		// belongs to, which is what the agent reads out loud.
+		first := result.Entries[0]
+		if first.ID != uuidBooking(1) || first.StartsAt != at(10, 0) || first.EndsAt != at(10, 30) {
+			t.Fatalf("primera entrada = %+v, se esperaba la reserva de las 10:00", first)
+		}
+		if first.DurationMin != 30 {
+			t.Fatalf("duration_min = %d, se esperaba 30", first.DurationMin)
+		}
+		if first.Day != "2026-03-02" {
+			t.Fatalf("día = %q, se esperaba 2026-03-02 (la fecha del negocio)", first.Day)
+		}
+	})
+}
+
+// TestListAgendaEvaluatesTheWindowInTheBusinessZone pins the other half of the timezone
+// contract: the agenda is a set of BUSINESS days, so the requested instants are snapped to
+// the local midnights of the business zone before the read. A window bucketed in UTC would
+// answer a different set of appointments for a business that does not work on UTC.
+//
+// The business works at UTC-3: an instant at 00:00Z is still the previous day locally, so
+// the read opens at the local midnight of that previous day (03:00Z) and closes at the
+// midnight of the day after the last one (03:00Z two days later).
+func TestListAgendaEvaluatesTheWindowInTheBusinessZone(t *testing.T) {
+	utcMinusThree := time.FixedZone("UTC-3", -3*60*60)
+	fixture := newBookingFixtureWithZone(t, configuredZone(utcMinusThree))
+
+	result, err := fixture.uc.ListAgenda(context.Background(),
+		bookingCaller(bookingClient, auth.RoleClient), usecase.AgendaQuery{
+			From: time.Date(2026, time.March, 2, 0, 0, 0, 0, time.UTC),
+			To:   time.Date(2026, time.March, 3, 0, 0, 0, 0, time.UTC),
+		})
+	if err != nil {
+		t.Fatalf("ListAgenda() error inesperado: %v", err)
+	}
+
+	wantFrom := time.Date(2026, time.March, 1, 3, 0, 0, 0, time.UTC).Format(domain.InstantLayout)
+	wantTo := time.Date(2026, time.March, 3, 3, 0, 0, 0, time.UTC).Format(domain.InstantLayout)
+	if result.From != wantFrom || result.To != wantTo {
+		t.Fatalf("ventana = (%s, %s), se esperaba (%s, %s) — las medianoches del negocio",
+			result.From, result.To, wantFrom, wantTo)
+	}
+	if len(fixture.bookings.agendaClients) != 1 {
+		t.Fatalf("lecturas por cliente = %d, se esperaba 1", len(fixture.bookings.agendaClients))
+	}
+	window := fixture.bookings.agendaWindows[0]
+	if window.From != wantFrom || window.To != wantTo {
+		t.Fatalf("la ventana consultada = (%s, %s), se esperaba (%s, %s) en instantes canónicos",
+			window.From, window.To, wantFrom, wantTo)
+	}
+}
+
+// TestListAgendaKeepsInternalFailuresInternal pins the sanitization boundary of the agenda:
+// an adapter failure is not a business rejection and travels as an error the caller wraps,
+// never as a Spanish rejection the agent would read to the client.
+func TestListAgendaKeepsInternalFailuresInternal(t *testing.T) {
+	fixture := agendaFixture(t)
+	fixture.bookings.agendaErr = errFakeRepository
+
+	_, err := fixture.uc.ListAgenda(context.Background(), bookingCaller(bookingClient, auth.RoleClient), usecase.AgendaQuery{})
+	if err == nil {
+		t.Fatal("ListAgenda() = nil error, se esperaba el fallo del adaptador")
+	}
+	if _, semantic := err.(*usecase.SemanticError); semantic {
+		t.Fatalf("ListAgenda() = %v, un fallo interno no puede viajar como rechazo semántico", err)
+	}
+	if !errors.Is(err, errFakeRepository) {
+		t.Fatalf("ListAgenda() = %v, se esperaba el error del adaptador envuelto", err)
+	}
+}
+
+// errFakeRepository is the internal failure the agenda test injects.
+var errFakeRepository = errors.New("sqlite: no such table: bookings (código 1)")

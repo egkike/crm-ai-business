@@ -14,8 +14,8 @@ import (
 )
 
 // This file is the application layer of RF10 (reservas sobre staff agendable): the
-// creation, cancellation and rescheduling of appointments, and the availability read
-// behind them.
+// creation, cancellation and rescheduling of appointments, the availability read behind
+// them, and the agenda those appointments are read from.
 //
 // # What lives here and what does not
 //
@@ -88,6 +88,13 @@ type BookingReader interface {
 	// window, ordered by account and start instant. An empty account list answers an
 	// empty slice.
 	BookingsInRange(ctx context.Context, accountIDs []string, window domain.BookingRange) ([]domain.Booking, error)
+
+	// BookingsOfBusiness returns every booking of the BUSINESS that intersects the
+	// window, ordered by start instant. It is the read of an owner/admin agenda that
+	// names no staff and no client: asking it one query per bookable account would be
+	// the same answer with N round trips, and it would silently miss the bookings of an
+	// account that stopped being bookable.
+	BookingsOfBusiness(ctx context.Context, window domain.BookingRange) ([]domain.Booking, error)
 }
 
 // BookableStaffDirectory answers the two questions the booking use cases ask about
@@ -194,7 +201,7 @@ type BusinessZone struct {
 // the four application ports above and the business timezone.
 //
 // It is one named set instead of a long positional constructor because the same eight
-// dependencies serve four operations, and a missing port has to fail at construction
+// dependencies serve five operations, and a missing port has to fail at construction
 // (fail-closed) rather than per request.
 type BookingDeps struct {
 	// Bookings is the guarded write side (domain.BookingStore).
@@ -281,8 +288,8 @@ func NewBookings(deps BookingDeps) (*Bookings, error) {
 // location returns the business zone the slot arithmetic is expressed in, or the ONE
 // rejection this surface gives while the business has no usable zone (T4a).
 //
-// It is the single place that phrases that rejection, so the four operations cannot drift
-// into four different texts, and it is what keeps a nil zone away from the arithmetic:
+// It is the single place that phrases that rejection, so the five operations cannot drift
+// into five different texts, and it is what keeps a nil zone away from the arithmetic:
 // every public operation asks for the location before it computes anything.
 func (uc *Bookings) location() (*time.Location, error) {
 	if !uc.deps.Zone.Configured || uc.deps.Zone.Location == nil {
@@ -349,6 +356,52 @@ type RescheduleRequest struct {
 
 	// StartsAt is the new start, an RFC 3339 instant with a zone.
 	StartsAt string
+}
+
+// AgendaQuery is the input of ListAgenda: whose agenda, and over which window.
+//
+// Both filters are OPTIONAL and the role decides what they may name (agendaScope): an
+// internal caller may narrow the business agenda to one staff member or one client, while
+// a client and a staff member only ever read their own — naming somebody else is a
+// rejection, never a silently different answer.
+type AgendaQuery struct {
+	// ClientID narrows the agenda to one client. Only an internal role may name it.
+	ClientID string
+
+	// StaffID narrows the agenda to one staff account. Admin/owner may name any, a staff
+	// member only itself.
+	StaffID string
+
+	// From is the inclusive lower bound of the requested window. The zero value leaves the
+	// window open on that side.
+	From time.Time
+
+	// To is the exclusive upper bound. The zero value leaves the window open on that side.
+	To time.Time
+}
+
+// AgendaEntry is one appointment as an agenda lists it: the stored booking, the duration
+// the window was sized with and the day it belongs to in the business.
+type AgendaEntry struct {
+	BookingRecord
+
+	// Day is the calendar date (YYYY-MM-DD) of the start in the BUSINESS zone — the day the
+	// agent says out loud, which is not the UTC date of a booking near midnight. It is the
+	// reason an agenda cannot be bucketed outside the business zone.
+	Day string
+}
+
+// AgendaResult is ListAgenda's answer.
+type AgendaResult struct {
+	// From and To are the window that was actually read, as canonical stored instants:
+	// both bounds are BUSINESS-local midnights, so the caller can say "no hay nada entre X
+	// e Y" without guessing which days the answer covers. An empty bound means the window
+	// is open on that side.
+	From string
+	To   string
+
+	// Entries are the appointments that intersect the window, ascending by start instant.
+	Entries []AgendaEntry
 }
 
 // AvailabilityQuery is the input of GetAvailability.
@@ -431,6 +484,70 @@ func requireBookingCreator(caller auth.Caller) error {
 		return nil
 	}
 	return newSemanticError(CodeRoleNotAllowed, "tu rol no permite agendar turnos.")
+}
+
+// requireAgendaReader re-asserts the permission to read an agenda. Every RESOLVED role may
+// read ONE agenda — its own — and the zero role is refused before anything else is read,
+// which is the order the whole surface follows (RBAC first, configuration second, data
+// third).
+func requireAgendaReader(caller auth.Caller) error {
+	if caller.Role.Valid() {
+		return nil
+	}
+	return newSemanticError(CodeRoleNotAllowed, "tu rol no permite consultar la agenda de turnos.")
+}
+
+// agendaScope resolves WHICH agenda the caller may read, and therefore which read the
+// operation performs. It answers at most one of clientID / staffID; neither means the whole
+// business.
+//
+// The narrowing is the whole point of RF10's "agenda legible por el propio staff": a
+// client reads its own appointments, a staff member the agenda it works, and admin/owner
+// the business with optional filters. Asking for an agenda that is not the caller's is a
+// SEMANTIC rejection and never an empty list: an empty answer would read as "you have
+// nothing" to a caller who has plenty, and it would whisper that somebody else's agenda is
+// empty.
+func agendaScope(caller auth.Caller, query AgendaQuery) (clientID, staffID string, err error) {
+	requestedClient := strings.TrimSpace(query.ClientID)
+	requestedStaff := strings.TrimSpace(query.StaffID)
+
+	switch caller.Role {
+	case auth.RoleOwner, auth.RoleAdmin:
+		// Two explicit filters cannot both be honoured by one read, and silently picking
+		// one would discard an argument the caller sent without ever saying so (the same
+		// rule the staff/area pair follows in CreateBooking).
+		if requestedClient != "" && requestedStaff != "" {
+			return "", "", newSemanticError(domain.CodeInvalidBookingReference,
+				"indicá el staff o el cliente, no los dos: elegí un solo filtro para la agenda.")
+		}
+		return requestedClient, requestedStaff, nil
+	case auth.RoleStaff:
+		// The staff member's agenda is its own, so naming another staff account — or
+		// filtering by a client, which would answer a different question about the same
+		// rows — is refused instead of quietly resolved to something else.
+		if (requestedStaff != "" && requestedStaff != caller.ID) || requestedClient != "" {
+			return "", "", agendaNotYoursError()
+		}
+		return "", caller.ID, nil
+	case auth.RoleClient:
+		if requestedClient != "" && requestedClient != caller.ID {
+			return "", "", agendaNotYoursError()
+		}
+		if requestedStaff != "" {
+			return "", "", agendaNotYoursError()
+		}
+		return caller.ID, "", nil
+	}
+	// Unreachable today: requireAgendaReader refused every role outside this switch. Kept as
+	// the fail-closed answer for the day a role is added and this switch is not.
+	return "", "", requireAgendaReader(caller)
+}
+
+// agendaNotYoursError is the ONE refusal of an agenda that is not the caller's own. It is a
+// permission rejection (CodeRoleNotAllowed) because that is what it is: the caller is
+// allowed to read an agenda, just not that one.
+func agendaNotYoursError() error {
+	return newSemanticError(CodeRoleNotAllowed, "solo podés consultar tu propia agenda.")
 }
 
 // authorizeBooking re-asserts the permission on ONE existing appointment:
@@ -1014,6 +1131,124 @@ func (uc *Bookings) slotsFor(
 		return nil, err
 	}
 	return slots, nil
+}
+
+// --- agenda ----------------------------------------------------------------
+
+// ListAgenda answers the appointments of ONE agenda (RF10: "agenda legible por el propio
+// staff"), narrowed by the caller's role.
+//
+// The order of the barriers is the contract: the role decides first (an unauthorized
+// caller learns nothing about the business's configuration), then the business zone (the
+// window is made of the business's own days), then the narrowing (whose agenda), and only
+// then the data. The window travels into the read as CANONICAL instants — the shape the
+// columns store — so no consumer has to interpret a second spelling of the same moment.
+//
+// Nothing is written and nothing is authorized per row: the read itself is already scoped
+// by the narrowing, which is why this method never needs authorizeBooking. An "all"
+// request is one statement, not a post-filter of rows the caller may not see.
+func (uc *Bookings) ListAgenda(ctx context.Context, caller auth.Caller, query AgendaQuery) (AgendaResult, error) {
+	if err := requireAgendaReader(caller); err != nil {
+		return AgendaResult{}, err
+	}
+	location, err := uc.location()
+	if err != nil {
+		return AgendaResult{}, err
+	}
+
+	clientID, staffID, err := agendaScope(caller, query)
+	if err != nil {
+		return AgendaResult{}, err
+	}
+
+	window := agendaRange(query, location)
+
+	var bookings []domain.Booking
+	switch {
+	case clientID != "":
+		bookings, err = uc.deps.Bookings.BookingsByClient(ctx, clientID, window)
+		if err != nil {
+			return AgendaResult{}, fmt.Errorf("reservas: leer la agenda del cliente: %w", err)
+		}
+	case staffID != "":
+		bookings, err = uc.deps.Bookings.BookingsByAccount(ctx, staffID, window)
+		if err != nil {
+			return AgendaResult{}, fmt.Errorf("reservas: leer la agenda del staff: %w", err)
+		}
+	default:
+		bookings, err = uc.deps.Reader.BookingsOfBusiness(ctx, window)
+		if err != nil {
+			return AgendaResult{}, fmt.Errorf("reservas: leer la agenda del negocio: %w", err)
+		}
+	}
+
+	entries := make([]AgendaEntry, 0, len(bookings))
+	for _, booking := range bookings {
+		durationMin, err := durationOf(booking)
+		if err != nil {
+			return AgendaResult{}, err
+		}
+		day, err := agendaDayOf(booking.StartsAt, location)
+		if err != nil {
+			return AgendaResult{}, err
+		}
+		entries = append(entries, AgendaEntry{
+			BookingRecord: BookingRecord{Booking: booking, DurationMin: durationMin},
+			Day:           day,
+		})
+	}
+	// The adapters already order their answers, but the agenda is assembled from several
+	// reads across releases, so the order is asserted here: an agenda the agent reads out
+	// loud cannot depend on which statement produced it. The id breaks the tie so two
+	// appointments at the same instant are always listed in the same order.
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].StartsAt != entries[j].StartsAt {
+			return entries[i].StartsAt < entries[j].StartsAt
+		}
+		return entries[i].ID < entries[j].ID
+	})
+
+	return AgendaResult{From: window.From, To: window.To, Entries: entries}, nil
+}
+
+// agendaRange turns the requested instants into the range the read uses: the window is
+// made of the BUSINESS's days, so both bounds are snapped to local midnights of the
+// business zone. A window bucketed in UTC would answer a different set of appointments for
+// every business that does not work on UTC.
+//
+// The upper bound is exclusive and lands on the midnight that STARTS the day after the last
+// requested instant, which is why the instant is first pulled back by a nanosecond: a
+// window ending exactly at midnight must not swallow the next day.
+func agendaRange(query AgendaQuery, location *time.Location) domain.BookingRange {
+	window := domain.BookingRange{}
+	if !query.From.IsZero() {
+		window.From = localMidnight(query.From, location).UTC().Format(domain.InstantLayout)
+	}
+	if !query.To.IsZero() {
+		window.To = nextLocalMidnight(query.To.Add(-time.Nanosecond), location).UTC().Format(domain.InstantLayout)
+	}
+	return window
+}
+
+// agendaDayOf is the business-local calendar date of a stored start instant, in the
+// YYYY-MM-DD shape a conversation reads.
+//
+// A value the product cannot read is an internal failure, never a semantic one: the caller
+// sent a window, not this row, so a rejection phrased for the caller would blame the wrong
+// party.
+func agendaDayOf(instant string, location *time.Location) (string, error) {
+	parsed, err := time.Parse(domain.InstantLayout, instant)
+	if err != nil {
+		return "", fmt.Errorf("reservas: interpretar el inicio de la reserva: %w", err)
+	}
+	return parsed.In(location).Format("2006-01-02"), nil
+}
+
+// nextLocalMidnight returns the local midnight that STARTS the day after the one instant
+// belongs to, built from its calendar fields so a DST shift never lands on another date.
+func nextLocalMidnight(instant time.Time, location *time.Location) time.Time {
+	local := instant.In(location)
+	return time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, location)
 }
 
 // --- shared helpers --------------------------------------------------------
