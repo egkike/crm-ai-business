@@ -3,6 +3,7 @@ package usecase_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,8 +34,9 @@ const (
 )
 
 // The fixture day is 2026-03-02, a Monday (weekday 1). The business timezone is UTC
-// in these tests: it is a wiring dependency (BookingDeps.Location), not a fact of the
-// use case.
+// in these tests: it is a wiring dependency (BookingDeps.Zone), not a fact of the use
+// case. One test wires the fixture WITHOUT a zone, because that is the state of a
+// business that has not run its bootstrap yet.
 
 // at returns the canonical instant of a clock time on the fixture day.
 func at(hour, minute int) string {
@@ -260,9 +262,23 @@ type bookingFixture struct {
 	uc        *usecase.Bookings
 }
 
+// configuredZone is the business zone a wired business declares: the two fields of
+// usecase.BusinessZone travel together, and the constructor refuses any pair that does
+// not.
+func configuredZone(location *time.Location) usecase.BusinessZone {
+	return usecase.BusinessZone{Location: location, Configured: true}
+}
+
 // newBookingFixture wires the use case with the RF10 defaults: one area with Ana and
-// Beto, service_min=30 and the two clients known.
+// Beto, service_min=30, the two clients known and the business working in UTC.
 func newBookingFixture(t *testing.T) *bookingFixture {
+	t.Helper()
+	return newBookingFixtureWithZone(t, configuredZone(time.UTC))
+}
+
+// newBookingFixtureWithZone wires the same fixture with an explicit business zone, so a
+// test can pin what the surface does while the business has none.
+func newBookingFixtureWithZone(t *testing.T, zone usecase.BusinessZone) *bookingFixture {
 	t.Helper()
 
 	fixture := &bookingFixture{
@@ -302,7 +318,7 @@ func newBookingFixture(t *testing.T) *bookingFixture {
 		Areas:     fixture.areas,
 		Clients:   fixture.clients,
 		Catalog:   fixture.items,
-		Location:  time.UTC,
+		Zone:      zone,
 	})
 	if err != nil {
 		t.Fatalf("NewBookings() error inesperado: %v", err)
@@ -327,7 +343,7 @@ func TestNewBookingsRejectsMissingDeps(t *testing.T) {
 			Areas:     newFakeAreas(),
 			Clients:   newFakeClientDirectory(),
 			Catalog:   &fakeItems{},
-			Location:  time.UTC,
+			Zone:      configuredZone(time.UTC),
 		}
 	}
 
@@ -340,7 +356,11 @@ func TestNewBookingsRejectsMissingDeps(t *testing.T) {
 		"sin áreas":                   func(deps *usecase.BookingDeps) { deps.Areas = nil },
 		"sin clientes":                func(deps *usecase.BookingDeps) { deps.Clients = nil },
 		"sin catálogo":                func(deps *usecase.BookingDeps) { deps.Catalog = nil },
-		"sin zona horaria":            func(deps *usecase.BookingDeps) { deps.Location = nil },
+		// A zone is a PAIR of facts (the location and whether the business chose it), so
+		// the two contradictory halves are refused while "no zone configured at all" is
+		// a legitimate wire (T4a): the surface exists and rejects per operation.
+		"zona marcada como configurada sin ubicación": func(deps *usecase.BookingDeps) { deps.Zone = usecase.BusinessZone{Configured: true} },
+		"ubicación sin zona configurada declarada":    func(deps *usecase.BookingDeps) { deps.Zone = usecase.BusinessZone{Location: time.UTC} },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -411,6 +431,11 @@ func TestCreateBookingResolvesTheDuration(t *testing.T) {
 			}
 		})
 	}
+}
+
+// uuidBooking builds a UUID-shaped booking id for the lifecycle operations.
+func uuidBooking(n int) string {
+	return "77777777-7777-4777-8777-00000000000" + string(rune('0'+n))
 }
 
 // uuidItem builds a UUID-shaped catalog item id.
@@ -1196,4 +1221,92 @@ func TestBookingSelectionRejectsStaffAndAreaTogether(t *testing.T) {
 		assertSemantic(t, err, usecase.CodeUnknownBookingSelection,
 			"indicá el staff o el área, no los dos: elegí uno de los dos criterios para agendar.")
 	})
+}
+
+// TestBookingOperationsRejectWithoutABusinessTimezone pins T4a's contract at the
+// application layer (odd/tasks/bookings.md, L14): a business that never configured its
+// timezone still gets a working server — tickets, catalog and alerts have nothing to do
+// with the zone — so the booking use case MUST be constructible, and what rejects is
+// each operation, with ONE Spanish semantic error that names the missing configuration
+// and its remedy.
+//
+// The alternative shapes are both wrong and this test is what keeps them out: a nil
+// location would be a construction failure (the server would not start), and a
+// placeholder UTC would silently move every appointment of a business that does not
+// work on UTC.
+func TestBookingOperationsRejectWithoutABusinessTimezone(t *testing.T) {
+	fixture := newBookingFixtureWithZone(t, usecase.BusinessZone{})
+	ctx := context.Background()
+
+	operations := map[string]func() error{
+		"create_booking": func() error {
+			_, err := fixture.uc.CreateBooking(ctx, bookingCaller(bookingClient, auth.RoleClient), usecase.BookingRequest{
+				Kind:     domain.KindService,
+				StartsAt: at(10, 0),
+				StaffID:  anaStaff,
+			})
+			return err
+		},
+		"cancel_booking": func() error {
+			_, err := fixture.uc.CancelBooking(ctx, bookingCaller(ownerAccount, auth.RoleOwner), uuidBooking(1))
+			return err
+		},
+		"reschedule_booking": func() error {
+			_, err := fixture.uc.RescheduleBooking(ctx, bookingCaller(ownerAccount, auth.RoleOwner), usecase.RescheduleRequest{
+				BookingID: uuidBooking(1),
+				StartsAt:  at(11, 0),
+			})
+			return err
+		},
+		"get_availability": func() error {
+			_, err := fixture.uc.GetAvailability(ctx, bookingCaller(bookingClient, auth.RoleClient), usecase.AvailabilityQuery{
+				Kind:    domain.KindService,
+				StaffID: anaStaff,
+				From:    atTime(9, 0),
+				To:      atTime(13, 0),
+			})
+			return err
+		},
+	}
+
+	for name, operation := range operations {
+		t.Run(name, func(t *testing.T) {
+			err := operation()
+			if err == nil {
+				t.Fatalf("%s sin zona horaria = nil error; la operación debe rechazar", name)
+			}
+			semantic, ok := err.(*usecase.SemanticError)
+			if !ok {
+				t.Fatalf("%s sin zona horaria = %T (%v), se esperaba *usecase.SemanticError", name, err, err)
+			}
+			if semantic.Code() != usecase.CodeBusinessTimezoneMissing {
+				t.Fatalf("%s code = %q, se esperaba %q", name, semantic.Code(), usecase.CodeBusinessTimezoneMissing)
+			}
+			if !strings.Contains(semantic.Message(), "setup --timezone") {
+				t.Fatalf("%s mensaje = %q, debe nombrar la configuración que falta y su remedio", name, semantic.Message())
+			}
+		})
+	}
+}
+
+// TestBookingRoleRefusalPrecedesTheTimezoneRefusal pins the order of the two barriers:
+// RBAC is decided first, so a caller with no valid role cannot learn anything about the
+// business's configuration from the answer.
+func TestBookingRoleRefusalPrecedesTheTimezoneRefusal(t *testing.T) {
+	fixture := newBookingFixtureWithZone(t, usecase.BusinessZone{})
+
+	_, err := fixture.uc.GetAvailability(context.Background(), auth.Caller{}, usecase.AvailabilityQuery{
+		Kind:    domain.KindService,
+		StaffID: anaStaff,
+		From:    atTime(9, 0),
+		To:      atTime(13, 0),
+	})
+	semantic, ok := err.(*usecase.SemanticError)
+	if !ok {
+		t.Fatalf("GetAvailability(sin rol) = %T (%v), se esperaba un rechazo semántico", err, err)
+	}
+	if semantic.Code() != usecase.CodeRoleNotAllowed {
+		t.Fatalf("code = %q, se esperaba %q (el RBAC decide antes que la configuración)",
+			semantic.Code(), usecase.CodeRoleNotAllowed)
+	}
 }
