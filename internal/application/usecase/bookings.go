@@ -39,10 +39,15 @@ import (
 // # The business timezone
 //
 // RF10's availability is wall-clock time, so the slot calculation needs the business
-// timezone (domain.SlotQuery.Location). The product has no configuration surface for
-// it yet, so it is a WIRING dependency (BookingDeps.Location) and the constructor
-// fails closed without it: a silent UTC would move every appointment of a business
-// that does not work on UTC.
+// timezone (domain.SlotQuery.Location). It is business DATA (business_profile.timezone,
+// T4a), resolved by the composition root and carried here as a WIRING dependency
+// (BookingDeps.Zone): a silent UTC would move every appointment of a business that does
+// not work on UTC.
+//
+// A business that never configured a zone is NOT a construction failure (T4a: the server
+// still serves tickets, catalog and alerts). The booking surface exists and every
+// operation rejects with ONE Spanish semantic error that names the missing
+// configuration — see BusinessZone and Bookings.location.
 //
 // # The strategy of an area request
 //
@@ -155,6 +160,36 @@ func (s BookingSelection) selection() (BookingSelection, error) {
 	}
 }
 
+// CodeBusinessTimezoneMissing: the business never configured its timezone (or the stored
+// name cannot be loaded), so no appointment can be computed. It is NOT a domain code:
+// the rule is not about an entity's shape but about the CONFIGURATION the whole surface
+// needs, and the remedy it names (the bootstrap subcommand) belongs to the product, not
+// to the appointment.
+const CodeBusinessTimezoneMissing ErrorCode = "business_timezone_missing"
+
+// BusinessZone is the business timezone as the product knows it: a CONFIGURED zone, or
+// the explicit absence of one (RF10, T4a).
+//
+// It is a value rather than a bare *time.Location because the product must tell "the
+// business works in UTC" apart from "the business never chose a zone". T4a fixed the
+// startup contract: a server without a zone still starts — tickets, catalog and alerts
+// have nothing to do with it — and the booking surface is what rejects, with ONE Spanish
+// semantic error naming the remedy. A nil location alone could not carry that
+// distinction, and a placeholder UTC would move every appointment of a business that
+// does not work on UTC.
+//
+// The zero value is "not configured", which is the state of every business until the
+// bootstrap subcommand runs.
+type BusinessZone struct {
+	// Location is the zone the wall-clock arithmetic is expressed in. It is nil while the
+	// business has no zone configured.
+	Location *time.Location
+
+	// Configured reports that Location is the business's OWN choice. The two fields are
+	// checked together at construction, so they cannot disagree.
+	Configured bool
+}
+
 // BookingDeps is the wiring of the booking use cases: the three domain ports of F3 plus
 // the four application ports above and the business timezone.
 //
@@ -186,8 +221,11 @@ type BookingDeps struct {
 	// Catalog reads the item that may override the class duration.
 	Catalog ItemDurationReader
 
-	// Location is the business timezone the weekly minutes are expressed in.
-	Location *time.Location
+	// Zone is the business timezone the weekly minutes are expressed in, WITH the fact of
+	// whether the business configured one (BusinessZone). An unconfigured zone is a
+	// legitimate wiring: the operations reject per call with their one Spanish
+	// rejection.
+	Zone BusinessZone
 }
 
 // Bookings is the RF10 use case of the appointments: one method per operation, one
@@ -226,10 +264,38 @@ func NewBookings(deps BookingDeps) (*Bookings, error) {
 	if deps.Catalog == nil {
 		return nil, errors.New("reservas: se requiere un ItemDurationReader para la duración del ítem")
 	}
-	if deps.Location == nil {
-		return nil, errors.New("reservas: se requiere la zona horaria del negocio para el cálculo de la disponibilidad")
+	// The zone is a pair of facts, so the two halves are checked against each other: a
+	// location nobody marked as configured, and a configured zone with nothing loaded,
+	// are both wiring bugs. "No zone at all" (the zero value) is NOT one of them — that is
+	// a business that has not configured its timezone yet, and T4a makes it a startup-safe
+	// state.
+	switch {
+	case deps.Zone.Configured && deps.Zone.Location == nil:
+		return nil, errors.New("reservas: la zona horaria del negocio está marcada como configurada pero no se cargó su ubicación")
+	case !deps.Zone.Configured && deps.Zone.Location != nil:
+		return nil, errors.New("reservas: se recibió una ubicación horaria que el negocio no tiene configurada")
 	}
 	return &Bookings{deps: deps}, nil
+}
+
+// location returns the business zone the slot arithmetic is expressed in, or the ONE
+// rejection this surface gives while the business has no usable zone (T4a).
+//
+// It is the single place that phrases that rejection, so the four operations cannot drift
+// into four different texts, and it is what keeps a nil zone away from the arithmetic:
+// every public operation asks for the location before it computes anything.
+func (uc *Bookings) location() (*time.Location, error) {
+	if !uc.deps.Zone.Configured || uc.deps.Zone.Location == nil {
+		return nil, businessTimezoneMissingError()
+	}
+	return uc.deps.Zone.Location, nil
+}
+
+// businessTimezoneMissingError is the Spanish rejection of a business without a usable
+// zone. It names the remedy because the operator's only other signal is this answer.
+func businessTimezoneMissingError() error {
+	return newSemanticError(CodeBusinessTimezoneMissing,
+		"el negocio no tiene configurada una zona horaria válida: ejecutá `crm-ai-business setup --timezone=<IANA>` para configurarla y volvé a intentar.")
 }
 
 // BookingRequest is the input of CreateBooking.
@@ -421,6 +487,10 @@ func (uc *Bookings) CreateBooking(ctx context.Context, caller auth.Caller, reque
 	if err := requireBookingCreator(caller); err != nil {
 		return BookingRecord{}, err
 	}
+	location, err := uc.location()
+	if err != nil {
+		return BookingRecord{}, err
+	}
 
 	clientID, err := uc.resolveClient(ctx, caller, request.ClientID)
 	if err != nil {
@@ -437,7 +507,7 @@ func (uc *Bookings) CreateBooking(ctx context.Context, caller auth.Caller, reque
 		return BookingRecord{}, err
 	}
 
-	accountID, err := uc.resolveStaff(ctx, request, startsAt, endsAt, durationMin)
+	accountID, err := uc.resolveStaff(ctx, request, startsAt, endsAt, durationMin, location)
 	if err != nil {
 		return BookingRecord{}, err
 	}
@@ -544,6 +614,7 @@ func (uc *Bookings) resolveStaff(
 	request BookingRequest,
 	startsAt, endsAt string,
 	durationMin int,
+	location *time.Location,
 ) (string, error) {
 	if staffAndAreaConflicting(request.StaffID, request.Area) {
 		return "", conflictingSelectionError()
@@ -578,11 +649,11 @@ func (uc *Bookings) resolveStaff(
 	if err != nil {
 		return "", fmt.Errorf("reservas: interpretar el inicio del turno: %w", err)
 	}
-	dayFrom := localMidnight(starts, uc.deps.Location)
+	dayFrom := localMidnight(starts, location)
 	dayTo := dayFrom.Add(24 * time.Hour)
 
 	// The candidates that can actually take the requested window, in rotation order.
-	free, err := uc.freeCandidates(ctx, candidates, startsAt, durationMin, dayFrom, dayTo)
+	free, err := uc.freeCandidates(ctx, candidates, startsAt, durationMin, dayFrom, dayTo, location)
 	if err != nil {
 		return "", err
 	}
@@ -616,6 +687,7 @@ func (uc *Bookings) freeCandidates(
 	startsAt string,
 	durationMin int,
 	from, to time.Time,
+	location *time.Location,
 ) ([]candidate, error) {
 	free := make([]candidate, 0, len(accountIDs))
 	for _, accountID := range accountIDs {
@@ -629,7 +701,7 @@ func (uc *Bookings) freeCandidates(
 			// is not available), not an error of the caller.
 			continue
 		}
-		slots, err := uc.slotsFor(ctx, accountID, durationMin, bufferMin, from, to)
+		slots, err := uc.slotsFor(ctx, accountID, durationMin, bufferMin, from, to, location)
 		if err != nil {
 			return nil, err
 		}
@@ -668,6 +740,17 @@ func bookingWindow(requestedStart string, durationMin int) (string, string, erro
 // refused instead of being rewritten, because the appointment the client holds is the
 // row a reschedule created.
 func (uc *Bookings) CancelBooking(ctx context.Context, caller auth.Caller, bookingID string) (BookingRecord, error) {
+	// The order is the contract: the role decides first (it must not be possible to learn
+	// anything about the business's configuration without a role), then the configuration
+	// the whole surface needs, then the row. bookingFor re-asserts the role on the row
+	// itself, which is a different check (ownership) and stays where it is.
+	if err := requireBookingReader(caller); err != nil {
+		return BookingRecord{}, err
+	}
+	if _, err := uc.location(); err != nil {
+		return BookingRecord{}, err
+	}
+
 	booking, err := uc.bookingFor(ctx, caller, bookingID)
 	if err != nil {
 		return BookingRecord{}, err
@@ -703,6 +786,14 @@ func (uc *Bookings) CancelBooking(ctx context.Context, caller auth.Caller, booki
 // coordinates, context item and notes — and its duration: a reschedule moves the
 // appointment, it does not resize it.
 func (uc *Bookings) RescheduleBooking(ctx context.Context, caller auth.Caller, request RescheduleRequest) (BookingRecord, error) {
+	// Same order as CancelBooking: role, configuration, row.
+	if err := requireBookingReader(caller); err != nil {
+		return BookingRecord{}, err
+	}
+	if _, err := uc.location(); err != nil {
+		return BookingRecord{}, err
+	}
+
 	previous, err := uc.bookingFor(ctx, caller, request.BookingID)
 	if err != nil {
 		return BookingRecord{}, err
@@ -790,6 +881,10 @@ func (uc *Bookings) GetAvailability(ctx context.Context, caller auth.Caller, que
 	if err := requireBookingReader(caller); err != nil {
 		return AvailabilityResult{}, err
 	}
+	location, err := uc.location()
+	if err != nil {
+		return AvailabilityResult{}, err
+	}
 
 	durationMin, err := uc.effectiveDuration(ctx, query.Kind, query.CatalogItemID)
 	if err != nil {
@@ -817,7 +912,7 @@ func (uc *Bookings) GetAvailability(ctx context.Context, caller auth.Caller, que
 		if !found {
 			continue
 		}
-		slots, err := uc.slotsFor(ctx, accountID, durationMin, bufferMin, query.From, query.To)
+		slots, err := uc.slotsFor(ctx, accountID, durationMin, bufferMin, query.From, query.To, location)
 		if err != nil {
 			return AvailabilityResult{}, err
 		}
@@ -889,12 +984,13 @@ func (uc *Bookings) slotsFor(
 	accountID string,
 	durationMin, bufferMin int,
 	from, to time.Time,
+	location *time.Location,
 ) ([]string, error) {
 	schedule, err := uc.deps.Schedules.ListSchedule(ctx, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("reservas: leer el horario semanal: %w", err)
 	}
-	exceptions, err := uc.deps.Schedules.ListExceptions(ctx, accountID, dateRangeOf(from, to, uc.deps.Location))
+	exceptions, err := uc.deps.Schedules.ListExceptions(ctx, accountID, dateRangeOf(from, to, location))
 	if err != nil {
 		return nil, fmt.Errorf("reservas: leer las excepciones de horario: %w", err)
 	}
@@ -912,7 +1008,7 @@ func (uc *Bookings) slotsFor(
 		BufferMin:   bufferMin,
 		From:        from,
 		To:          to,
-		Location:    uc.deps.Location,
+		Location:    location,
 	})
 	if err != nil {
 		return nil, err
