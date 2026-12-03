@@ -339,7 +339,9 @@ policy for personal repositories, or if the repository moves to an organization 
 does; then move `pr-gate.yml` back to `pull_request_target` (the job's `if:` already accepts
 both names). `close-unsolicited-prs.yml` migrated to **`workflow_run`** (issue #102) for the same reason
 inverted: it is not a required check, so it does not need the ruleset to accept a check — it
-needs a write token for fork PRs, which `workflow_run` grants from the default branch. It
+needs `pull-requests: write`. A `workflow_run` run executes in the default branch's context,
+so it holds the permissions the workflow file declares; that is what lets it write to a fork
+PR, and it grants nothing to the fork author. It
 resolves the PR by `head_repository` + `head_branch` (`workflow_run.pull_requests` is empty for
 forks) and only ever acts on forks, so a same-repository branch can never be closed by it.
 
@@ -363,7 +365,9 @@ is simply absent from the pull request. Diagnose in this order; each step narrow
    a check-run published through the API is **not** a check suite, and a ruleset ignores it.
 3. **Choose the trigger by what it produces, not by what is convenient.** A workflow that IS the
    required gate uses `pull_request` (its job is the check suite the ruleset accepts). A workflow
-   that only needs a write token — closing fork pull requests — uses `workflow_run`.
+   that only needs the default branch's declared write permissions — closing fork pull
+   requests — uses `workflow_run`; those permissions belong to the run, never to the fork
+   author.
 4. **Document before coding.** Record what was measured in this section so the next session reads
    instead of experimenting; that is what the table above is for.
 
