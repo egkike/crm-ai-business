@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sistema de diseño · Panel interno (dirección A)</title>
+<style>
+  :root{--bg:#f6f7f9;--surface:#fff;--line:#dde2e8;--line-strong:#6f7b8a;--ink:#1b2430;--muted:#5b6675;
+        --accent:#1f5fd0;--brand:#10305e;--ok:#0f7b4f;--ok-bg:#e7f5ee;--warn:#8a4b06;--warn-bg:#fdf1dc;
+        --danger:#b42318;--danger-bg:#fdeceb;--neutral-bg:#eef1f5;--radius:6px}
+  *{box-sizing:border-box}
+  body{margin:0;padding:24px 32px;background:var(--bg);color:var(--ink);
+       font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.45}
+  h1{font-size:20px;margin:0 0 4px}
+  p.lead{margin:0 0 24px;color:var(--muted);font-size:13px}
+  h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:24px 0 10px}
+  .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;list-style:none;margin:0;padding:0}
+  .grid li{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:10px;display:grid;gap:4px}
+  .sw{display:block;height:36px;border-radius:4px;border:1px solid var(--line)}
+  code{font-size:12px}
+  .hex{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .type{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:16px}
+  .type div{border-bottom:1px solid var(--line);padding:6px 0}
+  .type div:last-child{border-bottom:0}
+  .comps{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start}
+  .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:16px}
+  .card h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 10px}
+  label{display:block;font-size:13px;font-weight:600;margin:0 0 6px}
+  input{font:inherit;padding:11px 12px;border:1px solid var(--line-strong);border-radius:var(--radius);min-width:240px}
+  .btn{font:inherit;padding:8px 12px;border-radius:var(--radius);border:1px solid var(--line-strong);
+       background:var(--surface);cursor:pointer;min-height:36px}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+  :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}
+  .b-nuevo{background:var(--neutral-bg);color:#31404f}
+  .b-espera{background:var(--warn-bg);color:var(--warn)}
+  .b-resuelto{background:var(--ok-bg);color:var(--ok)}
+  .alert{display:flex;gap:10px;background:var(--danger-bg);border:1px solid #f3c9c5;border-left:3px solid var(--danger);
+         color:#7a1a12;padding:10px 12px;border-radius:var(--radius);font-size:13px;max-width:420px}
+</style>
+</head>
+<body>
+<h1>Panel interno · sistema de diseño</h1>
+<p class="lead">Dirección A «Operativa densa» — tokens, escala y componentes fijados desde <code>01-a-login.html</code> y <code>02-a-board.html</code>.</p>
+
+<h2>Color</h2>
+<ul class="grid">
+    <li><span class="sw" style="background:#f6f7f9"></span><code>--bg</code><span class="hex">#f6f7f9</span></li>
+    <li><span class="sw" style="background:#ffffff"></span><code>--surface</code><span class="hex">#ffffff</span></li>
+    <li><span class="sw" style="background:#dde2e8"></span><code>--line</code><span class="hex">#dde2e8</span></li>
+    <li><span class="sw" style="background:#6f7b8a"></span><code>--line-strong</code><span class="hex">#6f7b8a</span></li>
+    <li><span class="sw" style="background:#1b2430"></span><code>--ink</code><span class="hex">#1b2430</span></li>
+    <li><span class="sw" style="background:#5b6675"></span><code>--muted</code><span class="hex">#5b6675</span></li>
+    <li><span class="sw" style="background:#1f5fd0"></span><code>--accent</code><span class="hex">#1f5fd0</span></li>
+    <li><span class="sw" style="background:#10305e"></span><code>--brand</code><span class="hex">#10305e</span></li>
+    <li><span class="sw" style="background:#0f7b4f"></span><code>--ok</code><span class="hex">#0f7b4f</span></li>
+    <li><span class="sw" style="background:#8a4b06"></span><code>--warn</code><span class="hex">#8a4b06</span></li>
+    <li><span class="sw" style="background:#b42318"></span><code>--danger</code><span class="hex">#b42318</span></li>
+    <li><span class="sw" style="background:#eef1f5"></span><code>--neutral-bg</code><span class="hex">#eef1f5</span></li>
+</ul>
+
+<h2>Escala tipográfica</h2>
+<div class="type">
+  <div style="font-size:26px;line-height:1.2">26 · título de acceso</div>
+  <div style="font-size:20px;line-height:1.3;font-weight:600">20 · título de tarjeta</div>
+  <div style="font-size:16px;line-height:1.3;font-weight:600">16 · título de pantalla</div>
+  <div style="font-size:15px">15 · cuerpo</div>
+  <div style="font-size:14px">14 · cuerpo compacto de tabla</div>
+  <div style="font-size:13px;font-weight:600">13 · etiqueta de control</div>
+  <div style="font-size:12px;color:var(--muted)">12 · metadato y chip</div>
+</div>
+
+<h2>Componentes</h2>
+<div class="comps">
+  <div class="card">
+    <h3>Campo</h3>
+    <label for="d1">Correo</label>
+    <input id="d1" type="email" value="julian@punto-norte.com.ar">
+  </div>
+  <div class="card">
+    <h3>Botones</h3>
+    <button class="btn primary" type="button">Entrar</button>
+    <button class="btn" type="button">Exportar CSV</button>
+  </div>
+  <div class="card">
+    <h3>Badges de estado</h3>
+    <span class="badge b-nuevo">Nuevo</span>
+    <span class="badge b-espera">Esperando cliente</span>
+    <span class="badge b-resuelto">Resuelto</span>
+  </div>
+  <div class="card">
+    <h3>Alerta de formulario</h3>
+    <div class="alert" role="alert">
+      <div>Correo o contraseña incorrectos.<br><span style="color:#8d3a31">Van 5 intentos fallidos: podés reintentar en 30 segundos.</span></div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

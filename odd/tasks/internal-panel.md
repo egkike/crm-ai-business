@@ -107,8 +107,8 @@ nunca son claves foráneas.)*
 
 | ID | Specs | Work unit | Route | Commit |
 |---|---|---|---|---|
-| D1 | S1–S7 (transversal) | sistema de diseño mínimo: tokens (color, tipografía, espaciado, radios), shell con navegación y componentes base (tabla, formulario con error en español, badge de estado, vacío, carga, confirmación destructiva) en `design/internal-panel/` y fijado en este doc | inline | — |
-| D2 | S1–S7 (transversal) | dos direcciones visuales HTML de login y board; el owner elige una y queda como referencia de implementación | inline | `ceacc18` (#156) — 906 líneas en un solo slice, **deliberado**: A y B son alternativas que se comparan juntas, y separarlas en dos PRs obligaría a juzgar una dirección sin su contraparte |
+| D1 | S1–S7 (transversal) | sistema de diseño mínimo: tokens (color, tipografía, espaciado, radios), shell con navegación y componentes base (tabla, formulario con error en español, badge de estado, vacío, carga, confirmación destructiva) en `design/internal-panel/` y fijado en este doc | inline | `design/system.md` + `design/system.html` (L11) |
+| D2 | S1–S7 (transversal) | dos direcciones visuales HTML de login y board; el owner elige una y queda como referencia de implementación | inline | `ceacc18` (#156) — **elegida por el owner: 01 + 02** (L10). 906 líneas en un solo slice, **deliberado**: A y B son alternativas que se comparan juntas, y separarlas en dos PRs obligaría a juzgar una dirección sin su contraparte |
 | T1 | S1 | esquema y dominio de sesiones: migración v9 `sessions` (hash del token, cuenta, expiración, inactividad), port + adaptador, argon2id (hash/verify) y gate de rate-limit/backoff con sus números documentados | inline | — |
 | T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`) | inline | — |
 | T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) y la **revisión PRD 1.15** (reescribe la frase de «único paso de terminal» de RF18 y corrige el typo «resuelvable», L8) | inline | — |
@@ -197,3 +197,18 @@ nunca son claves foráneas.)*
     (`overflow-y:auto`, intencional); si el owner prefiere que entre completo se recorta una entrada
     del historial. Los botones de acción y los «+N más» son estáticos: el mock muestra jerarquía y
     targets, no un flujo inventado sin backend.
+- **L10** — **El owner eligió la dirección A para las dos pantallas** (respuesta a la consulta de D2:
+  «A: partido con panel de marca» para el acceso y «A: tabla densa» para tickets). Artboards
+  elegidos: `01-a-login.html` y `02-a-board.html`. Descartados: `03-b-login.html` y
+  `04-b-board.html` — no se implementan, quedan como alternativas registradas. La elección se
+  consultó por pantalla porque el primer intento de preguntarla como una sola decisión «A o B»
+  confundió: son dos pantallas y cada una tiene su versión, así que la decisión se hace dos veces y
+  la unidad visual se unifica al fijar los tokens (no es una decisión del owner).
+- **L11** — **D1 cerrado**: `design/system.md` fija los tokens de la dirección A (color con
+  contraste medido por token, escala tipográfica, ritmo de 8 px, radios y sombras, y la tabla de
+  componentes con sus reglas), y `design/system.html` los renderiza como tablero de sistema. Regla
+  que ata la implementación: **toda pantalla del panel usa estos tokens**; una clase que necesite un
+  color, tamaño o radio fuera del sistema es una decisión de sistema y se agrega primero a
+  `design/system.md`. Contrastes medidos de los pares que más se usan: tinta sobre superficie
+  15.65:1, `--muted` sobre superficie 5.83:1, blanco sobre `--brand` 13.07:1, `--line-strong` sobre
+  superficie 4.31:1.
