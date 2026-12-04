@@ -29,17 +29,21 @@ func mustFail(t *testing.T, handle *sql.DB, want, query string, args ...any) {
 	}
 }
 
-// TestSchemaTables pins the phase scope of the schema: the F1, F2 and F3 tables
-// exist and later-phase tables do not, so a phase's schema cannot be created by
-// accident before its own migration (and its own ODD work unit).
+// TestSchemaTables pins the phase scope of the schema: every table the product
+// declares exists, so a phase's schema cannot be created by accident before its
+// own migration (and its own ODD work unit).
 //
 // F2 (migration 5) flips the four entries the F1 version of this test asserted
 // absent: areas, ticket_states, ticket_transitions and alerts are the workflow
 // engine's tables and now part of the product.
 //
 // F3 (migration 6, RF10) flips the three booking entries: schedules,
-// hours_exceptions and bookings are part of the product now. `sessions` stays
-// absent — it belongs to the panel of F4.
+// hours_exceptions and bookings are part of the product now.
+//
+// F4 (migration 9, RF13) flips the last deferred entry: `sessions` is the panel's
+// server-side session, and it arrives with `login_attempts`, the persisted login
+// backoff state. No deferred table is left, so the pin is a single list now — a
+// future phase appends its own table to it with its own migration.
 func TestSchemaTables(t *testing.T) {
 	handle := openTempDB(t)
 
@@ -62,21 +66,14 @@ func TestSchemaTables(t *testing.T) {
 		"schedules",
 		"hours_exceptions",
 		"bookings",
+		// F4 (migration 9): la sesión del panel y el backoff de login.
+		"sessions",
+		"login_attempts",
 	}
 	for _, table := range present {
 		if got := queryValue(t, handle,
 			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table); got != "1" {
-			t.Errorf("falta la tabla %q del alcance F1/F2/F3", table)
-		}
-	}
-
-	absent := []string{
-		"sessions",
-	}
-	for _, table := range absent {
-		if got := queryValue(t, handle,
-			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table); got != "0" {
-			t.Errorf("la tabla %q pertenece a una fase posterior y no debe existir todavía", table)
+			t.Errorf("falta la tabla %q del alcance F1/F2/F3/F4", table)
 		}
 	}
 }
@@ -710,5 +707,178 @@ UPDATE clients SET default_lat = ?, default_lng = ? WHERE id = ?`, -34.6037, -58
 		mustFail(t, handle, "CHECK", `
 UPDATE clients SET default_address = ?, default_lat = ?, default_lng = ? WHERE id = ?`,
 			"  ", -34.6037, -58.3816, clientID)
+	})
+}
+
+// The canonical instants the session pins store. They are the shape
+// strftime('%Y-%m-%dT%H:%M:%fZ','now') writes (UTC, millisecond precision,
+// trailing Z), so the CHECKs that compare them as text compare them as time.
+const (
+	sessionCreatedAt = "2026-01-01T10:00:00.000Z"
+	sessionExpiresAt = "2026-01-01T22:00:00.000Z"
+	sessionLastSeen  = "2026-01-01T10:05:00.000Z"
+)
+
+// sessionInsert is the projection the session pins write: the columns the
+// adapter writes, without the nullable revocation.
+const sessionInsert = `
+INSERT INTO sessions (id, account_id, token_hash, created_at, expires_at, last_seen_at)
+VALUES (?, ?, ?, ?, ?, ?)`
+
+// TestSessionColumns pins the migration-9 table of the panel's session (PRD §3.7
+// `sessions`: "token hash, account, expiración, inactividad"; RF13).
+//
+// What the file owns here, and why:
+//
+//   - Only the HASH is storable: there is no token column, and the repository pin
+//     (internal/repository/sessions_test.go) proves the plaintext never lands.
+//   - The absolute expiry is a stored instant, and it must be strictly later than
+//     the creation — a session that expires before it exists could never be used.
+//   - Inactivity is NOT a column: it is `last_seen_at` plus a rule the upper layer
+//     owns (domain.Session), so the two expiries have one owner each.
+//   - Revocation is a timestamp, not a delete (RF11's trace convention): the row
+//     keeps saying when it stopped being valid.
+//   - Deleting the account deletes its sessions (RF13's acceptance criterion: an
+//     account the Owner removes leaves the session revoked on the next request).
+func TestSessionColumns(t *testing.T) {
+	handle := openTempDB(t)
+	accountID := uuidLike(910)
+	otherAccountID := uuidLike(911)
+	mustExec(t, handle, `INSERT INTO accounts (id, email, role) VALUES (?, ?, ?)`,
+		accountID, "duenia@example.com", "owner")
+	mustExec(t, handle, `INSERT INTO accounts (id, email, role) VALUES (?, ?, ?)`,
+		otherAccountID, "staff@example.com", "staff")
+
+	t.Run("una sesión activa se guarda con su hash y sin revocar", func(t *testing.T) {
+		mustExec(t, handle, sessionInsert,
+			uuidLike(920), accountID, "a3f1c0d2e4b5a6978877665544332211aabbccddeeff00112233445566778899",
+			sessionCreatedAt, sessionExpiresAt, sessionLastSeen)
+		if got := queryValue(t, handle,
+			`SELECT COUNT(*) FROM sessions WHERE id = ? AND account_id = ? AND revoked_at IS NULL`,
+			uuidLike(920), accountID); got != "1" {
+			t.Fatalf("la sesión no se guardó como activa, count=%s", got)
+		}
+	})
+
+	t.Run("el hash del token es único", func(t *testing.T) {
+		mustFail(t, handle, "UNIQUE", sessionInsert,
+			uuidLike(921), accountID, "a3f1c0d2e4b5a6978877665544332211aabbccddeeff00112233445566778899",
+			sessionCreatedAt, sessionExpiresAt, sessionLastSeen)
+	})
+
+	t.Run("un hash demasiado corto es rechazado", func(t *testing.T) {
+		mustFail(t, handle, "CHECK", sessionInsert,
+			uuidLike(922), accountID, "corto", sessionCreatedAt, sessionExpiresAt, sessionLastSeen)
+	})
+
+	t.Run("una expiración no posterior a la creación es rechazada", func(t *testing.T) {
+		mustFail(t, handle, "CHECK", sessionInsert,
+			uuidLike(923), accountID, "b3f1c0d2e4b5a6978877665544332211aabbccddeeff00112233445566778899",
+			sessionCreatedAt, sessionCreatedAt, sessionLastSeen)
+		mustFail(t, handle, "CHECK", sessionInsert,
+			uuidLike(924), accountID, "c3f1c0d2e4b5a6978877665544332211aabbccddeeff00112233445566778899",
+			sessionCreatedAt, "2026-01-01T09:59:59.999Z", sessionLastSeen)
+	})
+
+	t.Run("un last_seen_at anterior a la creación es rechazado", func(t *testing.T) {
+		mustFail(t, handle, "CHECK", sessionInsert,
+			uuidLike(925), accountID, "d3f1c0d2e4b5a6978877665544332211aabbccddeeff00112233445566778899",
+			sessionCreatedAt, sessionExpiresAt, "2026-01-01T09:59:59.999Z")
+	})
+
+	t.Run("una revocación anterior a la creación es rechazada", func(t *testing.T) {
+		mustFail(t, handle, "CHECK", `
+UPDATE sessions SET revoked_at = ? WHERE id = ?`,
+			"2026-01-01T09:59:59.999Z", uuidLike(920))
+	})
+
+	t.Run("la revocación se guarda como instante, no como borrado", func(t *testing.T) {
+		mustExec(t, handle, `UPDATE sessions SET revoked_at = ? WHERE id = ?`,
+			"2026-01-01T11:00:00.000Z", uuidLike(920))
+		if got := queryValue(t, handle,
+			`SELECT revoked_at FROM sessions WHERE id = ?`, uuidLike(920)); got != "2026-01-01T11:00:00.000Z" {
+			t.Fatalf("revoked_at = %q, se esperaba el instante de revocación", got)
+		}
+	})
+
+	t.Run("el índice por cuenta existe", func(t *testing.T) {
+		if got := queryValue(t, handle,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'sessions_account_idx'`); got != "1" {
+			t.Fatalf("falta el índice sessions_account_idx (revocar todas las sesiones de una cuenta), count=%s", got)
+		}
+	})
+
+	t.Run("borrar la cuenta borra sus sesiones", func(t *testing.T) {
+		mustExec(t, handle, sessionInsert,
+			uuidLike(926), otherAccountID, "e3f1c0d2e4b5a6978877665544332211aabbccddeeff00112233445566778899",
+			sessionCreatedAt, sessionExpiresAt, sessionLastSeen)
+		mustExec(t, handle, `DELETE FROM accounts WHERE id = ?`, otherAccountID)
+		if got := queryValue(t, handle,
+			`SELECT COUNT(*) FROM sessions WHERE account_id = ?`, otherAccountID); got != "0" {
+			t.Fatalf("las sesiones de la cuenta borrada sobreviven, count=%s", got)
+		}
+	})
+}
+
+// TestLoginAttemptsColumn pins the migration-9 backoff table (RF13: "rate-limit/
+// backoff en intentos fallidos"): one row per login identifier, with the number of
+// consecutive failures, the instant of the last one and — nullable — the instant the
+// current denial episode began.
+//
+// Why the state is in the file at all, and not in memory: RF13 demands a backoff
+// that a restart does not reset (a process restart is exactly what an attacker who
+// exhausted the gate would want). Why no `blocked_until` column: the wait derives
+// from (failures, last_failed_at) through one documented rule
+// (auth.LoginBackoff), so storing it would be a second source of truth for the
+// same fact. denied_since is not that: it records when the DENIAL started, which is
+// what the gate's sustained-denial report is measured from, and the adapter stamps it
+// exactly once.
+func TestLoginAttemptsColumn(t *testing.T) {
+	handle := openTempDB(t)
+	const insert = `INSERT INTO login_attempts (identifier, failures, first_failed_at, last_failed_at) VALUES (?, ?, ?, ?)`
+
+	t.Run("el identificador es único", func(t *testing.T) {
+		mustExec(t, handle, insert, "duenia@example.com", 1, "2026-01-01T10:00:00.000Z", "2026-01-01T10:00:00.000Z")
+		mustFail(t, handle, "UNIQUE", insert, "duenia@example.com", 2, "2026-01-01T10:00:00.000Z", "2026-01-01T10:00:30.000Z")
+	})
+
+	t.Run("el índice único por identificador existe", func(t *testing.T) {
+		if got := queryValue(t, handle,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'login_attempts_identifier_uniq'`); got != "1" {
+			t.Fatalf("falta el índice login_attempts_identifier_uniq, count=%s", got)
+		}
+	})
+
+	t.Run("el contador de fallos no puede ser negativo", func(t *testing.T) {
+		mustFail(t, handle, "CHECK", insert, "staff@example.com", -1, "2026-01-01T10:00:00.000Z", "2026-01-01T10:00:00.000Z")
+	})
+
+	t.Run("un identificador vacío es rechazado", func(t *testing.T) {
+		mustFail(t, handle, "CHECK", insert, "", 1, "2026-01-01T10:00:00.000Z", "2026-01-01T10:00:00.000Z")
+	})
+
+	t.Run("el último fallo es obligatorio", func(t *testing.T) {
+		mustFail(t, handle, "NOT NULL", insert, "admin@example.com", 1, nil, nil)
+	})
+
+	t.Run("denied_since nace en NULL", func(t *testing.T) {
+		mustExec(t, handle, insert, "sin-anclaje@example.com", 5, "2026-01-01T10:00:00.000Z", "2026-01-01T10:00:00.000Z")
+		got := queryValue(t, handle,
+			`SELECT CAST(COUNT(*) AS TEXT) FROM login_attempts WHERE identifier = ? AND denied_since IS NULL`,
+			"sin-anclaje@example.com")
+		if got != "1" {
+			t.Fatalf("denied_since debía nacer en NULL, count=%s", got)
+		}
+	})
+
+	t.Run("denied_since guarda el instante canónico", func(t *testing.T) {
+		mustExec(t, handle,
+			`INSERT INTO login_attempts (identifier, failures, first_failed_at, last_failed_at, denied_since) VALUES (?, ?, ?, ?, ?)`,
+			"con-anclaje@example.com", 6, "2026-01-01T10:00:00.000Z", "2026-01-01T10:00:30.000Z", "2026-01-01T10:00:05.000Z")
+		got := queryValue(t, handle,
+			`SELECT denied_since FROM login_attempts WHERE identifier = ?`, "con-anclaje@example.com")
+		if got != "2026-01-01T10:00:05.000Z" {
+			t.Fatalf("denied_since = %q, se esperaba el instante guardado", got)
+		}
 	})
 }
