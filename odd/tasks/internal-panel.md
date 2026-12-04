@@ -254,3 +254,38 @@ nunca son claves foráneas.)*
     hacia arriba; un `password_hash` NULL o ilegible es **hash ilegible**, no «contraseña vacía
     correcta», y no cuenta como intento fallido; y `Check` del gate corre **antes** de verificar la
     contraseña, para que un identificador throttled no gaste 64 MiB de argon2.
+- **L14** — **Verificador independiente de T1 (Risk: item 2, seguridad): PASS con un PARTIAL, y el
+  PARTIAL se arregló.** Lo que probó con evidencia propia, no leyendo los tests: el DDL de
+  `sessions` no tiene ninguna columna donde quepa un token en claro (sólo `token_hash`, con
+  `CHECK (length BETWEEN 32 AND 128)`); su propio probe contra SQLite con las cuatro formas de
+  sesión (activa / revocada / vencida / cuenta desactivada) devolvió **sólo la activa**, y la
+  frontera `expires_at == now` queda excluida (fail-closed); un atacante con escritura en
+  `accounts.password_hash` **no puede** elegir parámetros baratos de argon2 porque `m/t/p` se
+  comparan por igualdad contra las constantes del build y después se ignoran, y 23 hashes
+  manipulados se rechazan sin panic ni reserva desmedida; la secuencia del backoff la recalculó
+  llamando la función (`5→30s, 6→60s, 7→120s, 8→240s, 9→480s, 10..MaxInt→900s`) y la persistencia
+  sobrevive cerrar y reabrir la base. Corrió además el pipeline completo por su cuenta, verde.
+  - **El PARTIAL**: `CreateSession` era el único camino de escritura que no gateaba sus instantes
+    (`created_at`, `expires_at`, `last_seen_at`) con `requireCanonicalInstant`; se apoyaba en el
+    `Validate` del llamador mientras el resto del archivo lo aplica estructuralmente. No era un
+    agujero explotable (la entidad y los CHECK existen), pero rompía el patrón que el propio
+    archivo declara. **Arreglado con test primero**: `TestCreateSessionRefusesANonCanonicalInstant`
+    recorrió los tres instantes × cuatro formas no canónicas, mostró **RED** con
+    «CreateSession() aceptó expires_at no canónico "2026-01-01T12:00:00Z"», y después del fix quedó
+    **GREEN** verificando además que no se escribe fila alguna al rechazar.
+  - **Obligaciones que T2 hereda** (las reporta el verificador y las asumo acá, además de las de
+    L13): `password_hash` NULL o ilegible es **credencial fallida**, no contraseña vacía; un
+    `ErrPasswordHashUnreadable` es falla de operador —se registra, se rechaza el login y **no**
+    consume un intento del gate—; el digest del token debe tener ≥32 caracteres (el CHECK asume
+    sha256 en hex); y `Check` del gate corre antes de verificar la contraseña.
+  - **Divergencia de normalización a vigilar en T2**: el gate pliega el identificador con
+    `strings.ToLower` de Go (Unicode) mientras SQLite `lower(email)` pliega sólo ASCII; para
+    local-parts no ASCII la clave del gate y la búsqueda en la base pueden discrepar. Todo camino
+    observado falla cerrado, pero T2 debe **clavear el gate sobre la cuenta resuelta**, no sobre una
+    segunda grafía.
+  - **Dos invariantes viven sólo en SQL/config**: la revocación al borrar la cuenta es el
+    `ON DELETE CASCADE` (con `foreign_keys=ON` en `db.Open`), y los TTL de sesión son política, no
+    esquema: mover las constantes cambia el veredicto de sesiones existentes sin migración.
+    `login_attempts` no decae nunca por tiempo (RF13 prohíbe el lock-out permanente y el tope acota
+    la espera): las filas crecen una por grafía distinta, acotadas por el CHECK de 320 caracteres,
+    no en cantidad.

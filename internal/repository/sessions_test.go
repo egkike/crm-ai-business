@@ -463,3 +463,31 @@ func TestSessionAdapterRefusesANonCanonicalInstant(t *testing.T) {
 		t.Fatalf("la sesión cambió pese al rechazo: %+v", found)
 	}
 }
+
+// TestCreateSessionRefusesANonCanonicalInstant closes the one write path of this
+// adapter that relied on the caller's Validate instead of gating the instant
+// itself: an offset-carrying timestamp compares as text, so it would be stored as
+// a different moment than it means. Nothing is written on rejection.
+func TestCreateSessionRefusesANonCanonicalInstant(t *testing.T) {
+	handle := openDB(t)
+	sessions := newSessionsOf(t, handle)
+	ctx := context.Background()
+	accountID := uuid(770)
+	seedAccount(t, handle, account{id: accountID, email: "duenia-instant@example.com", role: "owner", active: true, name: "Dueña"})
+
+	for _, wrong := range []string{"2026-01-01T12:00:00Z", "2026-01-01T12:00:00+02:00", "2026-01-01T12:00:00.000", ""} {
+		cases := map[string]domain.Session{
+			"created_at":   sessionFixture(uuid(771), accountID, "token-created-instant", wrong, sessionExpires, sessionLastSeen),
+			"expires_at":   sessionFixture(uuid(772), accountID, "token-expires-instant", sessionCreated, wrong, sessionLastSeen),
+			"last_seen_at": sessionFixture(uuid(773), accountID, "token-seen-instant", sessionCreated, sessionExpires, wrong),
+		}
+		for field, session := range cases {
+			if _, err := sessions.CreateSession(ctx, session); err == nil {
+				t.Fatalf("CreateSession() aceptó %s no canónico %q", field, wrong)
+			}
+			if _, found, err := sessions.FindSessionByTokenHash(ctx, session.TokenHash, sessionCreated); err != nil || found {
+				t.Fatalf("CreateSession() con %s no canónico %q escribió una fila (found=%v, err=%v)", field, wrong, found, err)
+			}
+		}
+	}
+}

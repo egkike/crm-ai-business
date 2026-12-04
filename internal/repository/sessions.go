@@ -125,6 +125,20 @@ func (r *SessionsRepo) CreateSession(ctx context.Context, session domain.Session
 	if strings.TrimSpace(session.TokenHash) == "" {
 		return domain.Session{}, errors.New("repositorio de sesiones: la sesión no guarda el hash del token")
 	}
+	// The three instants are gated here like on every other write path of this file.
+	// The insert compares them as text, so a non-canonical spelling (an offset, a
+	// missing fraction, an empty string) would be stored as a different moment than
+	// the one it means. Relying on the caller's Validate made this the only path whose
+	// defense was a documented convention instead of the same structural gate.
+	for _, instant := range []struct{ label, value string }{
+		{"el instante de creación de la sesión", session.CreatedAt},
+		{"el instante de expiración de la sesión", session.ExpiresAt},
+		{"el último instante de actividad de la sesión", session.LastSeenAt},
+	} {
+		if err := requireCanonicalInstant(instant.label, instant.value); err != nil {
+			return domain.Session{}, err
+		}
+	}
 
 	if _, err := r.db.ExecContext(ctx, insertSession,
 		session.ID, session.AccountID, session.TokenHash,
