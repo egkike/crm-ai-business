@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "chosen": "02-a-board.html",
+  "handoffs": {
+    "01-a-login.html": {
+      "status": "sent",
+      "queued": true,
+      "sentAt": "2026-12-04T19:17:14.034Z",
+      "startedAt": null,
+      "implementedAt": null,
+      "feature": "odd/tasks/internal-panel.md"
+    },
+    "02-a-board.html": {
+      "status": "sent",
+      "queued": true,
+      "sentAt": "2026-12-04T19:17:24.051Z",
+      "startedAt": null,
+      "implementedAt": null,
+      "feature": "odd/tasks/internal-panel.md"
+    }
+  }
+}
