@@ -246,6 +246,12 @@ summary — the native lifecycle owns the mechanics; these rules bind the agent.
     outlives one work unit without a row here, or that lives only in session memory, is a
     process defect — not a backlog item.
 
+- **Structural claims are type-checked, not grepped.** Before asserting who implements a
+  port or what a rename touches, locate the symbol with grep and confirm with
+  `gopls implementation|references|call_hierarchy <file>:<line>:<col>`. Its output is
+  advisory evidence, never a gate: `go vet` and `go test -race` remain the pipeline.
+  If gopls is unavailable, say so and label the claim textual, not verified.
+
 ## Branch & Commit Strategy
 
 - **No direct pushes to `main`.** Every change lands through a feature branch and a pull
