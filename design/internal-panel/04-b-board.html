@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Punto Norte · Board de tickets (Dirección B)</title>
+<style>
+  :root{
+    --bg:#fbf9f6; --surface:#ffffff; --well:#f4efe8; --line:#e7e1d8; --line-strong:#8a837a;
+    --ink:#24211d; --muted:#6b645c;
+    --accent:#0f766e; --accent-hover:#0b5f59; --accent-soft:#e6f2f0;
+    --danger:#b3261e; --danger-ink:#8f1d17; --danger-soft:#fbeceb;
+    --warn:#8a4b06; --warn-soft:#fdf3e3;
+    --ok:#14663f; --ok-soft:#e8f4ec;
+    --radius:12px;
+    --shadow:0 1px 2px rgba(36,33,29,.05), 0 8px 24px rgba(36,33,29,.06);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0; height:100%}
+  body{
+    display:flex; flex-direction:column; overflow:hidden;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    font-size:14px; line-height:1.5; color:var(--ink); background:var(--bg);
+  }
+  p,h1,h2,h3{margin:0}
+  a{color:var(--accent)}
+  :focus-visible{outline:2px solid var(--accent); outline-offset:2px}
+  .visually-hidden{position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap}
+
+  /* ── barra superior ─────────────────────────────────────────── */
+  .topbar{
+    flex:0 0 auto; display:flex; align-items:center; gap:32px;
+    height:72px; padding:0 32px; background:var(--surface); border-bottom:1px solid var(--line);
+  }
+  .brand{display:flex; align-items:center; gap:12px}
+  .brand p{font-size:16px; font-weight:600; letter-spacing:-.01em}
+  .monogram{display:block; flex:0 0 auto}
+  .nav ul{list-style:none; display:flex; gap:4px; margin:0; padding:0}
+  .nav a{
+    display:block; min-height:44px; padding:12px; border-radius:var(--radius);
+    font-size:14px; color:var(--ink); text-decoration:none;
+  }
+  .nav a:hover{background:var(--well)}
+  .nav a[aria-current="page"]{background:var(--accent-soft); color:var(--accent); font-weight:600}
+  .who{display:flex; align-items:center; gap:12px; margin-left:auto; font-size:13px; color:var(--muted)}
+  .who .avatar{
+    display:grid; place-items:center; width:32px; height:32px; border-radius:50%;
+    background:var(--accent-soft); color:var(--accent); font-size:12px; font-weight:600;
+  }
+  .who strong{color:var(--ink); font-weight:600}
+
+  /* ── área de trabajo ────────────────────────────────────────── */
+  main{flex:1; min-height:0; display:flex; flex-direction:column; gap:16px; padding:24px 32px 32px}
+  .toolbar{display:flex; align-items:center; gap:24px; flex-wrap:wrap}
+  .titles h1{font-size:20px; letter-spacing:-.01em; line-height:1.2}
+  .titles .sub{font-size:12px; color:var(--muted); margin-top:4px}
+  .search{position:relative; flex:1 1 300px; max-width:420px; min-width:240px}
+  .search svg{position:absolute; left:16px; top:50%; transform:translateY(-50%); color:var(--muted)}
+  .search input{
+    width:100%; min-height:44px; padding:12px 16px 12px 44px; font:inherit; font-size:14px;
+    color:var(--ink); background:var(--surface);
+    border:1px solid var(--line-strong); border-radius:var(--radius);
+  }
+  .tally{font-size:13px; color:var(--muted); margin-left:auto}
+  .tally strong{color:var(--ink); font-weight:600}
+  .toolbar-actions{display:flex; gap:12px}
+  .btn{
+    font:inherit; font-size:14px; font-weight:500; min-height:44px; padding:12px 16px;
+    border:1px solid var(--line-strong); border-radius:var(--radius);
+    background:var(--surface); color:var(--ink); cursor:pointer;
+  }
+  .btn:hover{background:var(--well)}
+  .btn-primary{background:var(--accent); border-color:var(--accent); color:#ffffff; font-weight:600}
+  .btn-primary:hover{background:var(--accent-hover); border-color:var(--accent-hover)}
+
+  .workspace{
+    flex:1; min-height:0;
+    display:grid; grid-template-columns:minmax(0,1fr) 400px; gap:24px;
+  }
+
+  /* ── columnas ───────────────────────────────────────────────── */
+  .board{display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:16px; min-height:0}
+  .col{
+    display:flex; flex-direction:column; min-height:0;
+    background:var(--well); border:1px solid var(--line); border-radius:var(--radius);
+    padding:16px 16px 8px;
+  }
+  .col-head{display:flex; align-items:baseline; justify-content:space-between; gap:8px; padding:0 4px 16px}
+  .col-head h2{font-size:16px; font-weight:600; letter-spacing:-.01em}
+  .col-head .count{font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums}
+  .cards{list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:12px; overflow-y:auto; min-height:0; flex:1}
+  .tcard{
+    position:relative; background:var(--surface); border:1px solid var(--line);
+    border-radius:var(--radius); padding:16px; box-shadow:0 1px 2px rgba(36,33,29,.04);
+  }
+  .tcard:hover{border-color:var(--line-strong)}
+  .tcard:focus-within{outline:2px solid var(--accent); outline-offset:2px}
+  .tcard h3{font-size:14px; font-weight:600; line-height:1.4}
+  .tcard h3 a{color:var(--ink); text-decoration:none}
+  .tcard h3 a::after{content:""; position:absolute; inset:0; border-radius:var(--radius)}
+  .tcard h3 a:focus-visible{outline:none}
+  .tcard .id{display:block; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; margin-bottom:4px}
+  .tcard .client{font-size:13px; color:var(--muted); margin-top:8px}
+  .tcard-meta{list-style:none; display:flex; flex-wrap:wrap; gap:8px 12px; margin:8px 0 0; padding:0; font-size:12px; color:var(--muted)}
+  .tcard-meta .late{color:var(--danger-ink); font-weight:600; display:inline-flex; align-items:center; gap:4px}
+  .tcard-meta .pill{
+    background:var(--accent-soft); color:var(--accent); font-weight:600;
+    padding:2px 8px; border-radius:var(--radius);
+  }
+  .tcard.is-selected{border-color:var(--accent); box-shadow:inset 4px 0 0 var(--accent)}
+  .more{display:flex; align-items:center; justify-content:center; min-height:44px; font-size:13px; padding:8px; text-decoration:none}
+
+  /* ── panel de detalle ───────────────────────────────────────── */
+  .detail{
+    display:flex; flex-direction:column; gap:16px; min-height:0; overflow-y:auto;
+    background:var(--surface); border:1px solid var(--line); border-radius:var(--radius);
+    box-shadow:var(--shadow); padding:24px;
+  }
+  .detail-id{font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums}
+  .detail h2{font-size:20px; line-height:1.25; letter-spacing:-.01em; margin-top:4px}
+  .flags{list-style:none; display:flex; flex-wrap:wrap; gap:8px; margin:16px 0 0; padding:0}
+  .badge{display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:var(--radius); font-size:12px; font-weight:600}
+  .b-curso{background:var(--accent-soft); color:var(--accent)}
+  .b-late{background:var(--danger-soft); color:var(--danger-ink)}
+  .b-espera{background:var(--warn-soft); color:var(--warn)}
+  .b-resuelto{background:var(--ok-soft); color:var(--ok)}
+  .b-nuevo{background:var(--well); color:var(--ink)}
+
+  .meta{display:grid; grid-template-columns:1fr 1fr; gap:16px; margin:0; padding:16px 0; border-top:1px solid var(--line); border-bottom:1px solid var(--line)}
+  .meta dt{font-size:12px; color:var(--muted)}
+  .meta dd{margin:0; font-size:14px}
+  .meta .late{color:var(--danger-ink); font-weight:600}
+  .desc{font-size:14px; color:var(--ink)}
+
+  .actions{display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px}
+  .state-form{display:flex; flex-direction:column; gap:8px}
+  .state-form label{font-size:13px; font-weight:600}
+  .state-row{display:flex; gap:8px}
+  .state-row select{
+    flex:1; font:inherit; font-size:14px; min-height:44px; padding:12px;
+    color:var(--ink); background:var(--surface);
+    border:1px solid var(--line-strong); border-radius:var(--radius);
+  }
+  .state-form .help{font-size:12px; color:var(--muted)}
+
+  .timeline h3{font-size:16px; font-weight:600; margin-bottom:16px}
+  .timeline ol{list-style:none; margin:0; padding:0}
+  .timeline li{position:relative; padding:0 0 16px 28px; font-size:13px; color:var(--muted)}
+  .timeline li::before{content:""; position:absolute; left:4px; top:7px; width:8px; height:8px; border-radius:50%; background:var(--line-strong)}
+  .timeline li::after{content:""; position:absolute; left:7px; top:19px; bottom:2px; width:2px; background:var(--line)}
+  .timeline li:last-child{padding-bottom:0}
+  .timeline li:last-child::after{content:none}
+  .timeline .when{display:block; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums}
+  .timeline strong{color:var(--ink); font-weight:600}
+
+  @media (max-width:1200px){
+    .workspace{grid-template-columns:minmax(0,1fr) 340px}
+    .board{grid-template-columns:repeat(2, minmax(0,1fr)); overflow-y:auto}
+  }
+  @media (prefers-reduced-motion: reduce){
+    *{transition:none !important; animation:none !important}
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg class="monogram" width="32" height="32" viewBox="0 0 44 44" aria-hidden="true" focusable="false">
+      <rect width="44" height="44" rx="12" fill="#0f766e"/>
+      <path d="M22 11l7.5 21-7.5-4.6L14.5 32 22 11Z" fill="#ffffff"/>
+      <circle cx="22" cy="33.5" r="1.6" fill="#ffffff" opacity=".55"/>
+    </svg>
+    <p>Punto Norte</p>
+  </div>
+
+  <nav class="nav" aria-label="Secciones del panel">
+    <ul>
+      <li><a href="#" aria-current="page">Tickets</a></li>
+      <li><a href="#">Agenda</a></li>
+      <li><a href="#">Clientes</a></li>
+      <li><a href="#">Catálogo</a></li>
+      <li><a href="#">Workflows</a></li>
+      <li><a href="#">Reportes</a></li>
+    </ul>
+  </nav>
+
+  <p class="who"><span class="avatar" aria-hidden="true">MR</span> <strong>Marina Rivas</strong> · Owner</p>
+</header>
+
+<main>
+  <div class="toolbar">
+    <div class="titles">
+      <h1>Tickets</h1>
+      <p class="sub">Actualizado hace 12 s · Taller y Ventas a la vista</p>
+    </div>
+
+    <form class="search" role="search" aria-label="Buscar tickets">
+      <label class="visually-hidden" for="q">Buscar en asunto, cliente o número de ticket</label>
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="7" cy="7" r="4.6"/><path d="m10.6 10.6 3 3"/></svg>
+      <input id="q" type="search" name="q" value="bomba">
+    </form>
+
+    <p class="tally"><strong>12</strong> tickets · <strong>3</strong> vencidos</p>
+
+    <div class="toolbar-actions">
+      <button class="btn" type="button">Exportar CSV</button>
+      <button class="btn btn-primary" type="button">Nuevo ticket</button>
+    </div>
+  </div>
+
+  <div class="workspace">
+    <div class="board">
+
+      <section class="col" aria-labelledby="col-nuevo">
+        <div class="col-head">
+          <h2 id="col-nuevo">Nuevo</h2>
+          <span class="count">3 tickets</span>
+        </div>
+        <ul class="cards">
+          <li class="tcard">
+            <h3>
+              <span class="id">#1039</span>
+              <a href="#">Filtro de bomba con pérdida</a>
+            </h3>
+            <p class="client">Andrea Ledesma · Taller</p>
+            <ul class="tcard-meta">
+              <li class="late">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm.9 3.5v4l3 1.8-.9 1.5-3.6-2.2V4.5h1.5Z"/></svg>
+                Vencido 1 d
+              </li>
+              <li>Sin asignar</li>
+            </ul>
+          </li>
+        </ul>
+        <a class="more" href="#">Ver los otros 2 de Nuevo</a>
+      </section>
+
+      <section class="col" aria-labelledby="col-curso">
+        <div class="col-head">
+          <h2 id="col-curso">En curso</h2>
+          <span class="count">4 tickets</span>
+        </div>
+        <ul class="cards">
+          <li class="tcard is-selected">
+            <h3>
+              <span class="id">#1042</span>
+              <a href="#">Bomba de agua no arranca</a>
+            </h3>
+            <p class="client">Sofía Aguirre · Taller</p>
+            <ul class="tcard-meta">
+              <li class="pill">En detalle</li>
+              <li class="late">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm.9 3.5v4l3 1.8-.9 1.5-3.6-2.2V4.5h1.5Z"/></svg>
+                Vencido 2 h
+              </li>
+              <li>Carla Duarte</li>
+            </ul>
+          </li>
+          <li class="tcard">
+            <h3>
+              <span class="id">#1034</span>
+              <a href="#">Cambio de bomba por garantía</a>
+            </h3>
+            <p class="client">Lucía Benítez · Taller</p>
+            <ul class="tcard-meta">
+              <li>Vence en 6 h</li>
+              <li>Carla Duarte</li>
+            </ul>
+          </li>
+        </ul>
+        <a class="more" href="#">Ver los otros 2 de En curso</a>
+      </section>
+
+      <section class="col" aria-labelledby="col-espera">
+        <div class="col-head">
+          <h2 id="col-espera">Esperando cliente</h2>
+          <span class="count">2 tickets</span>
+        </div>
+        <ul class="cards">
+          <li class="tcard">
+            <h3>
+              <span class="id">#1041</span>
+              <a href="#">Presupuesto de instalación</a>
+            </h3>
+            <p class="client">Miguel Ferrari · Ventas</p>
+            <ul class="tcard-meta">
+              <li>Vence en 3 d</li>
+              <li>Nico Peralta</li>
+            </ul>
+          </li>
+        </ul>
+        <a class="more" href="#">Ver el otro de Esperando cliente</a>
+      </section>
+
+      <section class="col" aria-labelledby="col-resuelto">
+        <div class="col-head">
+          <h2 id="col-resuelto">Resuelto</h2>
+          <span class="count">3 tickets</span>
+        </div>
+        <ul class="cards">
+          <li class="tcard">
+            <h3>
+              <span class="id">#1036</span>
+              <a href="#">Repuesto de bomba sumergible</a>
+            </h3>
+            <p class="client">Hernán Sosa · Administración</p>
+            <ul class="tcard-meta">
+              <li>Cerrado hoy 10:12</li>
+              <li>Marina Rivas</li>
+            </ul>
+          </li>
+        </ul>
+        <a class="more" href="#">Ver los otros 2 de Resuelto</a>
+      </section>
+
+    </div>
+
+    <aside class="detail" aria-labelledby="detail-title">
+      <div>
+        <p class="detail-id">Ticket #1042 · Taller</p>
+        <h2 id="detail-title">Bomba de agua no arranca</h2>
+        <ul class="flags">
+          <li class="badge b-curso">En curso</li>
+          <li class="badge b-late">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm.9 3.5v4l3 1.8-.9 1.5-3.6-2.2V4.5h1.5Z"/></svg>
+            Vencido 2 h
+          </li>
+        </ul>
+      </div>
+
+      <dl class="meta">
+        <div><dt>Cliente</dt><dd>Sofía Aguirre</dd></div>
+        <div><dt>Contacto</dt><dd>+54 341 ···· 4937</dd></div>
+        <div><dt>Área</dt><dd>Taller</dd></div>
+        <div><dt>Asignado</dt><dd>Carla Duarte</dd></div>
+        <div><dt>Creado</dt><dd>2 dic 2026, 09:14</dd></div>
+        <div><dt>SLA</dt><dd class="late">Vencido hace 2 h</dd></div>
+      </dl>
+
+      <p class="desc">La bomba del tanque no arranca desde ayer a la tarde. El cliente ya probó con otra térmica y sigue igual; el tablero está en el patio de atrás.</p>
+
+      <div class="actions">
+        <button class="btn btn-primary" type="button">Tomar</button>
+        <button class="btn" type="button">Asignar</button>
+        <button class="btn" type="button">Comentar</button>
+      </div>
+
+      <form class="state-form" method="post" action="/tickets/1042/estado">
+        <label for="nuevo-estado">Cambiar estado</label>
+        <div class="state-row">
+          <select id="nuevo-estado" name="estado">
+            <option value="nuevo">Nuevo</option>
+            <option value="en-curso" selected>En curso</option>
+            <option value="esperando-cliente">Esperando cliente</option>
+            <option value="resuelto">Resuelto</option>
+          </select>
+          <button class="btn" type="submit">Aplicar</button>
+        </div>
+        <p class="help">Al pasar a «Resuelto», Hermes avisa al cliente por el canal de origen.</p>
+      </form>
+
+      <section class="timeline" aria-labelledby="timeline-title">
+        <h3 id="timeline-title">Historial de actividad</h3>
+        <ol>
+          <li>
+            <span class="when">Hoy, 09:40</span>
+            <strong>Hermes</strong> envió al equipo el aviso de SLA vencido.
+          </li>
+          <li>
+            <span class="when">Hoy, 08:10</span>
+            <strong>Hermes</strong> recordó al cliente el turno de las 15:00.
+          </li>
+          <li>
+            <span class="when">2 dic, 11:05</span>
+            <strong>Carla Duarte</strong> comentó: «Coordino la visita de hoy a las 15. Reviso térmica y capacitor.»
+          </li>
+          <li>
+            <span class="when">2 dic, 09:22</span>
+            <strong>Marina Rivas</strong> asignó a Carla Duarte y pasó el ticket a En curso.
+          </li>
+          <li>
+            <span class="when">2 dic, 09:14</span>
+            <strong>Sofía Aguirre</strong> abrió el ticket por WhatsApp: «la bomba no arranca desde ayer».
+          </li>
+        </ol>
+      </section>
+    </aside>
+  </div>
+</main>
+</body>
+</html>

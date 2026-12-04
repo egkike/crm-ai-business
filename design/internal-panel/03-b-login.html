@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Punto Norte · Panel interno — Acceso (Dirección B)</title>
+<style>
+  :root{
+    --bg:#fbf9f6; --surface:#ffffff; --line:#e7e1d8; --line-strong:#8a837a;
+    --ink:#24211d; --muted:#6b645c;
+    --accent:#0f766e; --accent-hover:#0b5f59; --accent-soft:#e6f2f0;
+    --danger:#b3261e; --danger-ink:#8f1d17; --danger-soft:#fbeceb;
+    --radius:12px;
+    --shadow:0 1px 2px rgba(36,33,29,.05), 0 12px 32px rgba(36,33,29,.07);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{
+    min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center;
+    gap:32px; padding:48px 24px;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    font-size:14px; line-height:1.5; color:var(--ink);
+    background:var(--bg);
+    background-image:radial-gradient(120% 70% at 50% 0%, #fffdfa 0%, #fbf9f6 62%);
+  }
+  h1,p{margin:0}
+  a{color:var(--accent)}
+  :focus-visible{outline:2px solid var(--accent); outline-offset:2px}
+  .visually-hidden{position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap}
+
+  .brand{display:flex; align-items:center; gap:16px}
+  .brand .wordmark{font-size:20px; font-weight:600; letter-spacing:-.01em; line-height:1.2}
+  .brand .tagline{font-size:13px; color:var(--muted); margin-top:4px}
+  .monogram{display:block; flex:0 0 auto}
+
+  .card{
+    width:100%; max-width:432px; background:var(--surface);
+    border:1px solid var(--line); border-radius:var(--radius); box-shadow:var(--shadow);
+    padding:40px 32px 32px;
+  }
+  .card h1{font-size:26px; line-height:1.2; letter-spacing:-.01em; margin-bottom:8px}
+  .card .hint{font-size:14px; color:var(--muted); margin-bottom:32px}
+
+  .alert{
+    display:flex; gap:12px; align-items:flex-start;
+    background:var(--danger-soft); border:1px solid #f0cdc9; border-left:3px solid var(--danger);
+    border-radius:var(--radius); padding:16px; margin-bottom:24px;
+  }
+  .alert svg{flex:0 0 16px; margin-top:2px; color:var(--danger)}
+  .alert p{font-size:13px; color:var(--danger-ink)}
+  .alert p + p{margin-top:8px; color:#7d2a22}
+  .alert strong{font-weight:600}
+
+  .field{margin-bottom:24px}
+  .field:last-of-type{margin-bottom:32px}
+  label{display:block; font-size:13px; font-weight:600; margin-bottom:8px}
+  input[type=email],input[type=password]{
+    width:100%; min-height:44px; padding:12px 16px; font:inherit; font-size:16px;
+    color:var(--ink); background:var(--surface);
+    border:1px solid var(--line-strong); border-radius:var(--radius);
+  }
+  input[type=email]:hover,input[type=password]:hover{border-color:var(--muted)}
+  .help{display:block; margin-top:8px; font-size:12px; color:var(--muted)}
+
+  button[type=submit]{
+    width:100%; min-height:44px; padding:12px 16px; font:inherit; font-size:14px; font-weight:600;
+    color:#ffffff; background:var(--accent); border:1px solid var(--accent);
+    border-radius:var(--radius); cursor:pointer;
+  }
+  button[type=submit]:hover{background:var(--accent-hover); border-color:var(--accent-hover)}
+
+  .session{
+    display:flex; gap:12px; align-items:flex-start;
+    margin-top:32px; padding-top:24px; border-top:1px solid var(--line);
+    font-size:13px; color:var(--muted);
+  }
+  .session svg{flex:0 0 16px; margin-top:2px; color:var(--accent)}
+  .session strong{color:var(--ink); font-weight:600}
+
+  .foot{display:flex; flex-direction:column; align-items:center; gap:16px; text-align:center}
+  .foot nav ul{list-style:none; display:flex; gap:24px; margin:0; padding:0; flex-wrap:wrap; justify-content:center}
+  .foot nav a{font-size:13px; min-height:44px; padding:0 8px; display:inline-flex; align-items:center}
+  .foot .note{font-size:12px; color:var(--muted)}
+
+  @media (max-width:520px){
+    body{padding:32px 16px}
+    .card{padding:32px 24px 24px}
+    .foot nav ul{gap:16px}
+  }
+  @media (prefers-reduced-motion: reduce){
+    *{transition:none !important; animation:none !important}
+  }
+</style>
+</head>
+<body>
+  <header class="brand">
+    <svg class="monogram" width="44" height="44" viewBox="0 0 44 44" aria-hidden="true" focusable="false">
+      <rect width="44" height="44" rx="12" fill="#0f766e"/>
+      <path d="M22 11l7.5 21-7.5-4.6L14.5 32 22 11Z" fill="#ffffff"/>
+      <circle cx="22" cy="33.5" r="1.6" fill="#ffffff" opacity=".55"/>
+    </svg>
+    <div>
+      <p class="wordmark">Punto Norte</p>
+      <p class="tagline">Servicio técnico y ventas · Rosario</p>
+    </div>
+  </header>
+
+  <main>
+    <section class="card" aria-labelledby="login-title">
+      <h1 id="login-title">Entrá al panel</h1>
+      <p class="hint">Usá el correo con el que te dio de alta el Owner.</p>
+
+      <div class="alert" role="alert">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false"><path d="M8 1.5 15 14H1L8 1.5Zm0 4.2a.9.9 0 0 0-.9 1l.3 2.9a.6.6 0 0 0 1.2 0l.3-2.9a.9.9 0 0 0-.9-1Zm0 6.6a.95.95 0 1 0 0-1.9.95.95 0 0 0 0 1.9Z"/></svg>
+        <div>
+          <p>Correo o contraseña incorrectos.</p>
+          <p>Van <strong>5 intentos fallidos</strong>: podés reintentar en <strong>30 segundos</strong>. No se bloquea la cuenta.</p>
+        </div>
+      </div>
+
+      <form method="post" action="/login" novalidate>
+        <div class="field">
+          <label for="email">Correo</label>
+          <input id="email" name="email" type="email" autocomplete="username" spellcheck="false"
+                 value="julian@punto-norte.com.ar" aria-describedby="email-help" required>
+          <span class="help" id="email-help">El mismo que usás para el chat del equipo.</span>
+        </div>
+        <div class="field">
+          <label for="password">Contraseña</label>
+          <input id="password" name="password" type="password" autocomplete="current-password"
+                 value="············" aria-describedby="password-help" required>
+          <span class="help" id="password-help">Si la olvidaste, pedile al Owner que te la restablezca.</span>
+        </div>
+        <button type="submit">Entrar</button>
+      </form>
+
+      <p class="session">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="6.2"/><path d="M8 4.6V8l2.4 1.6"/></svg>
+        <span>Sesión del servidor, se cierra sola <strong>a los 30 minutos sin actividad</strong>.</span>
+      </p>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <nav aria-label="Ayuda del panel">
+      <ul>
+        <li><a href="#">Cómo funciona el acceso</a></li>
+        <li><a href="#">Avisar al Owner</a></li>
+      </ul>
+    </nav>
+    <p class="note">Panel interno de Punto Norte · se sirve desde este servidor, nadie lo ve desde afuera.</p>
+  </footer>
+</body>
+</html>
