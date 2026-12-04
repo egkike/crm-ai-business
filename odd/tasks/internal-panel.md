@@ -110,6 +110,7 @@ nunca son claves foráneas.)*
 | D1 | S1–S7 (transversal) | sistema de diseño mínimo: tokens (color, tipografía, espaciado, radios), shell con navegación y componentes base (tabla, formulario con error en español, badge de estado, vacío, carga, confirmación destructiva) en `design/internal-panel/` y fijado en este doc | inline | `design/system.md` + `design/system.html` (L11) |
 | D2 | S1–S7 (transversal) | dos direcciones visuales HTML de login y board; el owner elige una y queda como referencia de implementación | inline | `ceacc18` (#156) — **elegida por el owner: 01 + 02** (L10). 906 líneas en un solo slice, **deliberado**: A y B son alternativas que se comparan juntas, y separarlas en dos PRs obligaría a juzgar una dirección sin su contraparte |
 | T1 | S1 | esquema y dominio de sesiones: migración v9 `sessions` (hash del token, cuenta, expiración, inactividad), port + adaptador, argon2id (hash/verify) y gate de rate-limit/backoff con sus números documentados | inline | — |
+| T1b | S1 | **desbloqueo del operador** (L15): tool MCP `clear_login_attempts` Owner-only que borra el estado del gate de un identificador, porque un lock-out sostenido se resuelve con una acción del operador y el chat sigue funcionando cuando el panel está trabado. Es requisito de RF13 ("no lock-out permanente"), no un extra | inline | — |
 | T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`) | inline | — |
 | T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) y la **revisión PRD 1.15** (reescribe la frase de «único paso de terminal» de RF18 y corrige el typo «resuelvable», L8) | inline | — |
 | T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | — |
@@ -212,3 +213,130 @@ nunca son claves foráneas.)*
   `design/system.md`. Contrastes medidos de los pares que más se usan: tinta sobre superficie
   15.65:1, `--muted` sobre superficie 5.83:1, blanco sobre `--brand` 13.07:1, `--line-strong` sobre
   superficie 4.31:1.
+- **L12** — **Dos handoffs del canvas, con dueño asignado**: el owner entregó a implementación
+  `01-a-login.html` y `02-a-board.html`. El primero es la spec de **T2** (acceso con sesión, CSRF y
+  backoff) y el segundo la de **T4** (board con filtros, chips, conteo y paginación). Los dos se
+  registraron como `in_progress` sin `previewUrl` porque **no hay app web corriendo**: `web/`,
+  `internal/webassets` y el puerto `:3002` son exactamente T2, y sin T1 no hay sesión que autorice
+  ninguna vista. Se implementan mapeando al sistema de `design/system.md`, nunca copiando el HTML
+  del artboard.
+- **L13** — **T1 entregado** (sesiones: persistencia, dominio, criptografía y gate). Contenido:
+  migración **v9** con `sessions` (hash del token, ventana absoluta e inactividad, revocación) y
+  `login_attempts` (contador por identificador); entidad `Session` con `Validate` y `ActiveAt` como
+  **dueña única** de la regla de inactividad, más `SessionAbsoluteTTL` 12 h y `SessionInactivityTTL`
+  30 min; puertos `SessionStore` y `LoginAttemptStore`; adaptadores con statements preparados —
+  la lectura del request autenticado es **un solo statement** que excluye revocadas y vencidas y
+  hace JOIN con `accounts` exigiendo `is_active = 1`, así el criterio de RF13 («desactivar al
+  usuario revoca sus sesiones en el próximo request») es estructural y no una regla que T2 deba
+  recordar; argon2id en formato PHC (`m=65536`, `t=3`, `p=2`, salt de 16 bytes por hash, clave de
+  32) con comparación en tiempo constante y `VerifyPassword` que distingue contraseña incorrecta de
+  hash ilegible; y gate de backoff persistido en SQLite: **5.º fallo → 30 s, duplicando hasta el
+  tope de 15 min**, sin lock-out permanente, reset con login exitoso y guarda explícita de overflow.
+  - **Dependencia (decisión del padre, autorizada)**: `golang.org/x/crypto v0.59.0` como directa
+    para argon2id, porque el algoritmo lo fija RF13 y el estándar de seguridad del repo —
+    reemplazarlo por PBKDF2 para evitar una dependencia habría sido una desviación de contrato.
+    Arrastra `golang.org/x/sys` a v0.50.0 (indirecta, exigida por x/crypto; verificado con
+    `go mod graph` y `go mod why`). `govulncheck ./...` → sin vulnerabilidades.
+  - **Pipeline observado por el padre, no sólo reportado**: `gofmt -l .` vacío, `go vet ./...` 0,
+    `go build ./...` 0, `go test -race -count=1 ./internal/...` verde en los 7 paquetes con tests
+    (auth 6.2 s y repository 44.6 s: el costo de argon2 y de SQLite real), `golangci-lint run ./...`
+    → «0 issues», `govulncheck ./...` → limpio.
+  - **TDD**: el worker declaró honestamente que en esta unidad el RED clásico no existía para
+    `password.go` (código y test en el mismo turno) y aportó en su lugar evidencia de mutación
+    (parámetros de argon2 alterados → falla; `SessionInactivityTTL` alterado → falla en la frontera
+    al milisegundo), cada mutación revertida con la suite verde después.
+  - **Tamaño**: ~2.1k líneas para una sola entrega, contra la guía de ~≤400 por unidad. Se mantiene
+    como una sola unidad **deliberadamente**: esquema, dominio, adaptador, criptografía y gate son
+    la misma conducta (primitivas de login) y ninguna mitad se puede probar sin la otra; el límite
+    que manda acá es el presupuesto de contexto del reviewer nativo, no una división artificial.
+  - **Lo que T2 no puede olvidar** (lo reporta el worker y lo asumo acá): token CSPRNG de 32 bytes
+    guardando sólo su sha256; instantes siempre en `domain.InstantLayout` —el adaptador **rechaza**
+    otra forma en vez de almacenarla—; largo de email ≤320 antes del gate; `Retry-After` redondeado
+    hacia arriba; un `password_hash` NULL o ilegible es **hash ilegible**, no «contraseña vacía
+    correcta», y no cuenta como intento fallido; y `Check` del gate corre **antes** de verificar la
+    contraseña, para que un identificador throttled no gaste 64 MiB de argon2.
+- **L14** — **Verificador independiente de T1 (Risk: item 2, seguridad): PASS con un PARTIAL, y el
+  PARTIAL se arregló.** Lo que probó con evidencia propia, no leyendo los tests: el DDL de
+  `sessions` no tiene ninguna columna donde quepa un token en claro (sólo `token_hash`, con
+  `CHECK (length BETWEEN 32 AND 128)`); su propio probe contra SQLite con las cuatro formas de
+  sesión (activa / revocada / vencida / cuenta desactivada) devolvió **sólo la activa**, y la
+  frontera `expires_at == now` queda excluida (fail-closed); un atacante con escritura en
+  `accounts.password_hash` **no puede** elegir parámetros baratos de argon2 porque `m/t/p` se
+  comparan por igualdad contra las constantes del build y después se ignoran, y 23 hashes
+  manipulados se rechazan sin panic ni reserva desmedida; la secuencia del backoff la recalculó
+  llamando la función (`5→30s, 6→60s, 7→120s, 8→240s, 9→480s, 10..MaxInt→900s`) y la persistencia
+  sobrevive cerrar y reabrir la base. Corrió además el pipeline completo por su cuenta, verde.
+  - **El PARTIAL**: `CreateSession` era el único camino de escritura que no gateaba sus instantes
+    (`created_at`, `expires_at`, `last_seen_at`) con `requireCanonicalInstant`; se apoyaba en el
+    `Validate` del llamador mientras el resto del archivo lo aplica estructuralmente. No era un
+    agujero explotable (la entidad y los CHECK existen), pero rompía el patrón que el propio
+    archivo declara. **Arreglado con test primero**: `TestCreateSessionRefusesANonCanonicalInstant`
+    recorrió los tres instantes × cuatro formas no canónicas, mostró **RED** con
+    «CreateSession() aceptó expires_at no canónico "2026-01-01T12:00:00Z"», y después del fix quedó
+    **GREEN** verificando además que no se escribe fila alguna al rechazar.
+  - **Obligaciones que T2 hereda** (las reporta el verificador y las asumo acá, además de las de
+    L13): `password_hash` NULL o ilegible es **credencial fallida**, no contraseña vacía; un
+    `ErrPasswordHashUnreadable` es falla de operador —se registra, se rechaza el login y **no**
+    consume un intento del gate—; el digest del token debe tener ≥32 caracteres (el CHECK asume
+    sha256 en hex); y `Check` del gate corre antes de verificar la contraseña.
+  - **Divergencia de normalización a vigilar en T2**: el gate pliega el identificador con
+    `strings.ToLower` de Go (Unicode) mientras SQLite `lower(email)` pliega sólo ASCII; para
+    local-parts no ASCII la clave del gate y la búsqueda en la base pueden discrepar. Todo camino
+    observado falla cerrado, pero T2 debe **clavear el gate sobre la cuenta resuelta**, no sobre una
+    segunda grafía.
+  - **Dos invariantes viven sólo en SQL/config**: la revocación al borrar la cuenta es el
+    `ON DELETE CASCADE` (con `foreign_keys=ON` en `db.Open`), y los TTL de sesión son política, no
+    esquema: mover las constantes cambia el veredicto de sesiones existentes sin migración.
+    `login_attempts` no decae nunca por tiempo (RF13 prohíbe el lock-out permanente y el tope acota
+    la espera): las filas crecen una por grafía distinta, acotadas por el CHECK de 320 caracteres,
+    no en cantidad.
+- **L15** — **R4-001 aceptado, dos diseños descartados y el desenlace con números.** El review del
+  candidato final de T1 (`review-3c0c0697cc1f52d2`, tier high) trajo un **CRITICAL** que el refuter
+  corroboró: el gate podía mantener una cuenta conocida en **lock-out permanente**, lo que RF13
+  prohíbe, porque `Check` niega todo intento durante la espera —incluida la contraseña correcta— y
+  cada fallo re-ancla `last_failed_at`.
+  - **Primer intento (rechazado por el validador dirigido)**: acotar el episodio y reiniciar el
+    contador a los 30 min. El validador mostró que (a) no cerraba nada —reiniciaba a 1 fallo, o sea
+    otra vez 30 s de denegación— y (b) **triplicaba** la tasa de adivinación (12/h vs 4/h). El
+    lineage quedó `rejected_targeted_validator_terminal` y se **liberó** con autorización explícita
+    del owner (`gentle-ai review repair`, clase `rejected_targeted_validator_terminal`), sin aprobar
+    nada.
+  - **Segundo intento (medido y descartado con el owner)**: fall-open a los 15 min con piso de 2 s.
+    Medido: **1800 intentos/hora para siempre** contra 4/hora de la escalera — 450×, la misma clase
+    de regresión que el validador ya había rechazado. Se presentó al owner con esos números.
+  - **Decisión del owner: opción A — proteger la contraseña.** La escalera queda intacta (5.º fallo
+    → 30 s duplicando hasta 15 min, anclada al último fallo, `failures` que **nunca** se reinicia
+    salvo login exitoso → **~4 intentos/hora** del atacante), **no hay fail-open**, y `denied_since`
+    pasa a ser **observabilidad**: el veredicto sigue denegando y expone `SustainedThrottle` cuando
+    la denegación lleva 15 min sostenidos, para que T2 emita la alerta de negocio.
+  - **El desbloqueo del operador es parte del mecanismo, no un extra**: baja como **T1b** (tool MCP
+    `clear_login_attempts`, Owner-only, porque el chat funciona cuando el panel está trabado). Hasta
+    que T1b exista, RF13 se apoya sólo en que toda espera vence sola; por eso T1b es requisito para
+    cerrar F4 y no un advisory.
+- **L16** — **El review del candidato final volvió a marcar R4-001 y la causa fue mía: dejé el
+  mecanismo sin salida.** El reviewer de reliability y el refuter coincidieron en el punto
+  exacto: *"the only exits are a successful login or ClearLoginAttempts, and no caller of
+  ClearLoginAttempts exists in this candidate"*. Un requisito («no lock-out permanente») que se
+  apoya en una tarea que todavía no existe no está cumplido.
+  - **Corrección (dentro del presupuesto de 180 líneas)**: la salida del operador entra **en T1**,
+    no en una tarea futura. `crm-ai-business setup --clear-login-attempts=<identificador>` borra el
+    estado del gate de un identificador usando **la misma normalización que el gate** (una sola
+    grafía de clave) e informa en español cuántos intentos había. Es la salida que el gate ya
+    documentaba (`ClearLoginAttempts`) y ahora tiene llamador real; no depende del panel —que es
+    justamente lo que puede estar trabado— ni del chat.
+  - **Consecuencia para T1b**: deja de ser requisito de cierre de F4. Queda como **mejora de
+    canal** (el mismo borrado desde el chat, Owner-only), opcional, para cuando T2 tenga el
+    handler de login y la alerta de `SustainedThrottle` conectada.
+  - **Lo que sigue igual**: la escalera es la única regla de permiso (~4 intentos/hora), no hay
+    fail-open, y un lock-out sostenido se resuelve con un login exitoso o con la acción del
+    operador — nunca con el paso del tiempo.
+  - **Cómo se ve en la práctica**: si alguien deja la cuenta en denegación sostenida, el dueño **no
+    puede entrar** y el operador lo desbloquea con `crm-ai-business setup
+    --clear-login-attempts=<identificador>`, que borra esa fila con la misma clave normalizada que
+    usa el gate e imprime cuántos intentos olvidó. Evidencia separada por quién la observó: el
+    **writer** corrió sobre una base sembrada y borró 6 intentos de `duenia@example.com` aceptando
+    `  Duenia@Example.COM  ` sin tocar otra cuenta; mi propia corrida del padre, con base aislada y
+    binario recién compilado, verificó la normalización (`  Owner@Example.COM  ` →
+    `owner@example.com`), el mensaje «no tenía intentos de login registrados», el **exit 1** para un
+    identificador vacío y el **rechazo del uso combinado** con `--business-name` antes de abrir la
+    base.

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
 	"github.com/egkike/crm-ai-business/internal/db"
 	"github.com/egkike/crm-ai-business/internal/repository"
 )
@@ -36,6 +37,7 @@ import (
 // setupUsage is the Spanish usage of the bootstrap subcommand. It is printed by
 // --help and never contains internals (no paths, no env names).
 const setupUsage = `Uso: crm-ai-business setup --timezone=<IANA> [--business-name=<nombre>]
+     crm-ai-business setup --clear-login-attempts=<identificador>
 
 Configura la zona horaria del negocio: el nombre IANA en el que se expresan sus
 reservas (por ejemplo America/Argentina/Buenos_Aires, Europe/Madrid o UTC). Es un
@@ -48,6 +50,8 @@ Opciones:
                             todavía no existe, porque crear la fila requiere un
                             nombre. Sobre un perfil existente, omitirlo deja el
                             nombre como está.
+  --clear-login-attempts=<identificador>
+                            desbloquea la cuenta borrando el estado del gate de login.
   --help                    muestra esta ayuda
 
 No hay preguntas interactivas y la zona horaria no se toma de ninguna variable de
@@ -66,6 +70,7 @@ func runSetup(args []string, out io.Writer) error {
 	flags.SetOutput(io.Discard)
 	timezone := flags.String("timezone", "", "zona horaria IANA del negocio")
 	businessName := flags.String("business-name", "", "nombre del negocio, solo al crear el perfil")
+	clearTarget := flags.String("clear-login-attempts", "", "identificador del login cuyo estado del gate se borra")
 	flags.Usage = func() { _, _ = io.WriteString(out, setupUsage) }
 
 	if err := flags.Parse(args); err != nil {
@@ -78,6 +83,17 @@ func runSetup(args []string, out io.Writer) error {
 	}
 	if flags.NArg() > 0 {
 		return fmt.Errorf("setup: no acepta argumentos sueltos (%q)", flags.Arg(0))
+	}
+
+	// Flags USED, not values set: `--clear-login-attempts=` must reach the unlock.
+	used := map[string]bool{}
+	flags.Visit(func(f *flag.Flag) { used[f.Name] = true })
+
+	if used["clear-login-attempts"] {
+		if used["timezone"] || used["business-name"] {
+			return errors.New("setup: --clear-login-attempts se ejecuta solo, sin --timezone ni --business-name (no se escribió nada)")
+		}
+		return clearLoginAttempts(*clearTarget, out)
 	}
 
 	// The name is validated before anything touches the filesystem: a typo must not
@@ -122,5 +138,37 @@ func runSetup(args []string, out io.Writer) error {
 		return errors.New("setup: la zona horaria no quedó guardada; revisá el archivo de la base")
 	}
 	_, err = fmt.Fprintf(out, "crm-ai-business setup: zona horaria del negocio guardada: %s\n", stored)
+	return err
+}
+
+// clearLoginAttempts is the operator's exit from a sustained login denial: the gate never
+// expires one, so the way out must not depend on the panel (which may be the blocked thing).
+func clearLoginAttempts(identifier string, out io.Writer) error {
+	path, err := db.ResolvePath(os.Getenv(db.EnvPath))
+	if err != nil {
+		return fmt.Errorf("setup: %w", err)
+	}
+	handle, err := db.Open(context.Background(), path)
+	if err != nil {
+		return fmt.Errorf("setup: %w", err)
+	}
+	defer func() { _ = handle.Close() }()
+	store, err := repository.NewLoginAttemptsRepo(handle)
+	if err != nil {
+		return fmt.Errorf("setup: %w", err)
+	}
+	admin, err := usecase.NewLockoutAdmin(store)
+	if err != nil {
+		return fmt.Errorf("setup: %w", err)
+	}
+	cleared, err := admin.Clear(context.Background(), identifier)
+	if err != nil {
+		return fmt.Errorf("setup: %w", err)
+	}
+	if !cleared.Found {
+		_, err = fmt.Fprintf(out, "crm-ai-business setup: %s no tenía intentos de login registrados; no se borró nada\n", cleared.Identifier)
+		return err
+	}
+	_, err = fmt.Fprintf(out, "crm-ai-business setup: desbloqueado %s; se borraron %d intentos fallidos\n", cleared.Identifier, cleared.Failures)
 	return err
 }
