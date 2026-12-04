@@ -294,6 +294,30 @@ var migrations = []migration{
 			ddlClientsDefaultLng,
 		},
 	},
+	{
+		// Migration 9: the panel's server-side session (F4, RF13) and the login
+		// backoff state.
+		//
+		// Two additive tables, in the order their foreign keys demand: `sessions`
+		// references accounts (migration 1) and `login_attempts` references nothing.
+		// Both exist because RF13 asks for a login whose state survives the process:
+		// "sesión en SQLite" for the first, and a rate-limit/backoff that a restart
+		// must not reset for the second (in-memory state is exactly what an attacker
+		// who exhausted the gate would pay for).
+		//
+		// What the file deliberately does NOT express: the inactivity rule. The table
+		// stores `last_seen_at`; whether a session is still valid is
+		// domain.Session's decision (last_seen_at plus SessionInactivityTTL), taken
+		// from the value this step stores. Keeping the rule out of the DDL is what
+		// leaves exactly one owner for each expiry.
+		version: 9,
+		statements: []string{
+			ddlSessions,
+			ddlSessionsAccountIndex,
+			ddlLoginAttempts,
+			ddlLoginAttemptsIdentifierIndex,
+		},
+	},
 }
 
 // Timestamps: ISO-8601 UTC with millisecond precision. Lexicographic order
@@ -1310,3 +1334,120 @@ ALTER TABLE business_profile ADD COLUMN default_delivery_min INTEGER CHECK (defa
 // storing, and trim() with the four whitespace characters catches all of them.
 const ddlBusinessProfileTimezone = `
 ALTER TABLE business_profile ADD COLUMN timezone TEXT CHECK (timezone IS NULL OR (length(timezone) BETWEEN 1 AND 64 AND timezone = trim(timezone, char(32) || char(9) || char(10) || char(13))))`
+
+// --- F4: the panel's session (migration 9, RF13) ----------------------------
+//
+// RF13 (PRD §3.7 `sessions`: "token hash, account, expiración, inactividad") gives
+// the panel a server-side session in SQLite instead of a JWT: one server, so
+// revocation wins over statelessness. Two tables: the sessions themselves and the
+// per-identifier login backoff state.
+
+// ddlSessions is one panel session.
+//
+//   - id is the internal UUID primary key, like every business entity. It is also
+//     what the middleware carries once the token has been resolved, so revoking one
+//     session never needs the token again.
+//   - account_id is the only owner a session has. ON DELETE CASCADE is RF13's
+//     acceptance criterion at the file level: "cuando el Owner/Admin borra la
+//     cuenta ... la sesión queda revocada en el próximo request" — a session whose
+//     account is gone cannot be read back, because the row is gone.
+//   - token_hash is the ONLY form the credential is stored in: there is no token
+//     column anywhere in this schema. It is the hex digest of the random token the
+//     panel hands to the browser, UNIQUE because the read of every authenticated
+//     request is "the session of this hash" and it must answer at most one row. The
+//     32..128 bound accepts any digest from SHA-256 upward (a 64-character hex
+//     SHA-256 digest is 64) and rejects a truncated or accidental value.
+//   - created_at / expires_at are the ABSOLUTE window in the schema's canonical
+//     instant format, so the read can compare the stored text (lexicographic order
+//     equals chronological order) and a session past its expiry is not returned.
+//     `expires_at > created_at` makes a session that expires before it exists — or
+//     exactly when it starts — unstorable.
+//   - last_seen_at is the INACTIVITY anchor, not a second expiry: the schema stores
+//     when the session was last used, and the upper layer decides with it
+//     (domain.Session.ActiveAt). Nothing here fires on it, because a rule the file
+//     cannot compute (it needs "now") must not be half-expressed as a column
+//     default.
+//   - revoked_at NULL means active; a timestamp means the session stopped being
+//     valid at that instant. Revocation is a timestamp and not a DELETE, the same
+//     convention alerts follow: the trace of what happened survives. `revoked_at >=
+//     created_at` pins that a session cannot be revoked before it exists; deletion
+//     of the account is the one case that removes the row (cascade above).
+//
+// Note what is NOT here: no CSRF token, no user agent, no IP address. The CSRF
+// double-submit token of RF13 is per-request material the transport owns, and the
+// other two would be PII the product does not need to log.
+const ddlSessions = `
+CREATE TABLE sessions (
+    id           TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
+    account_id   TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    token_hash   TEXT NOT NULL UNIQUE CHECK (length(token_hash) BETWEEN 32 AND 128),
+    created_at   TEXT NOT NULL DEFAULT (` + timestampDefault + `),
+    expires_at   TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL DEFAULT (` + timestampDefault + `),
+    revoked_at   TEXT,
+    CHECK (expires_at > created_at),
+    CHECK (last_seen_at >= created_at),
+    CHECK (revoked_at IS NULL OR revoked_at >= created_at)
+)`
+
+// ddlSessionsAccountIndex serves the operation RF13 and L4 need when an account is
+// deleted, deactivated or its owner changes the password: "revoke every session of
+// this account". Without it that write is a scan of every session the business ever
+// created.
+const ddlSessionsAccountIndex = `
+CREATE INDEX sessions_account_idx ON sessions (account_id)`
+
+// ddlLoginAttempts is the persisted login backoff state (RF13: "rate-limit/backoff
+// en intentos fallidos"). One row per login identifier, holding the consecutive
+// failure count, when the last one happened, and when the current denial episode
+// began.
+//
+// Why not in memory: the obligation is that the gate survives a restart. A backoff
+// that lives in a map of the process is reset by a deploy — or by crashing it.
+//
+// Why no `blocked_until` column: the wait DERIVES from (failures, last_failed_at)
+// through one documented rule (auth.LoginBackoff, the doubling 30s → 60s → … capped
+// at 15 min). Storing the derived instant would be a second source of truth for the
+// same fact, and the two would disagree the moment the rule is tuned.
+//
+//   - identifier is the login identifier the attempt was made for. The adapter and
+//     the gate keep it normalized (trimmed and lowercased: `accounts` matches e-mail
+//     over lower(email), so a throttle keyed on the raw spelling would be bypassed
+//     by changing the case). 320 characters is the RFC 5321 maximum for an e-mail
+//     address, so no legal login identifier is rejected and no unbounded value is
+//     stored.
+//   - failures is consecutive failures: it is reset by a successful login (the row
+//     is deleted) and stays put on EVERY other path — it does not decay with time and
+//     it is never restarted. That is deliberate: the wait grows with the count, and a
+//     restart would hand an attacker a fresh ladder (more guesses per hour), which is
+//     a brute-force regression. RF13's "sin lock-out permanente" is met by the
+//     operator's explicit action (ClearLoginAttempts), never by shrinking this counter.
+//   - last_failed_at is the canonical instant of the most recent failure; the wait
+//     is anchored to it, so an expired wait lets the next attempt through.
+//   - denied_since is the canonical instant the current DENIAL EPISODE began — the
+//     failure that reached the gate's threshold — or NULL while there is none. The
+//     adapter stamps it once, inside the same upsert that counts the failure, and
+//     never moves it afterwards; only a successful login, which deletes the row,
+//     clears it. Its reader is OBSERVABILITY, not permission: the gate allows
+//     nothing above the ladder, and uses this anchor only to report that the denial
+//     has been sustained (auth.LoginSustainedDenial) so the panel can alert the owner
+//     — and the operator, in turn, can clear the state. It is not a second spelling
+//     of the wait (see above): the wait is still derived from last_failed_at, and this
+//     column records WHEN the denial started, a fact no other column holds.
+const ddlLoginAttempts = `
+CREATE TABLE login_attempts (
+    identifier     TEXT NOT NULL CHECK (length(identifier) BETWEEN 1 AND 320),
+    failures       INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0),
+    first_failed_at TEXT NOT NULL,
+    last_failed_at TEXT NOT NULL,
+    denied_since   TEXT
+)`
+
+// ddlLoginAttemptsIdentifierIndex is the UNIQUE index the table's whole contract
+// rests on: the identifier is the key (there is at most one state per login), and it
+// is the conflict target of the upsert that counts a failure atomically. It has a
+// name instead of being an inline PRIMARY KEY so the write's `ON CONFLICT
+// (identifier)` and the read of a state both target a declared index, and so a
+// reader of sqlite_master can name it.
+const ddlLoginAttemptsIdentifierIndex = `
+CREATE UNIQUE INDEX login_attempts_identifier_uniq ON login_attempts (identifier)`

@@ -2,7 +2,7 @@
 // connection factory and the versioned migration runner (AGENTS.md: "schema
 // changes only via the canonical DDL in internal/db").
 //
-// # Scope: F1 and the F2 workflow configuration
+// # Scope: the shipped schema (F1–F4)
 //
 // The schema in this package is exactly what the shipped consumers use. Later
 // phases add their tables and columns as NEW numbered migrations in schema.go —
@@ -16,10 +16,16 @@
 // from internal/domain, so the pipeline shipped and the pipeline executed are one
 // declaration.
 //
-// The following are deliberately absent and arrive with their phase:
+// Migration 6 (F3) added the schedules, hours_exceptions and bookings tables of
+// RF10; migration 9 (F4, RF13) added `sessions` (the server-side panel session:
+// token hash, account, absolute expiry, inactivity anchor and revocation instant)
+// and `login_attempts` (the persisted login backoff state, so a restart cannot
+// reset the gate).
 //
-//   - schedules, hours_exceptions, bookings — F3 (bookings).
-//   - sessions — F4 (the panel's server-side sessions).
+// No table is deferred any more: every table this package reserved for a later phase
+// now has its own numbered migration, which is why the deferred list that used to live
+// here is gone. A future phase appends its step to schema.go and names it in this
+// paragraph; nothing else in the doc has to change.
 //
 // `tickets.state` stays a free TEXT column: the states are rows in ticket_states
 // now, and a CHECK here would demand a migration per configured state. The
