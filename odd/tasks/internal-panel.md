@@ -1,0 +1,168 @@
+# internal-panel — F4: panel web interno (Astro embebido)
+
+Abre la Fase 4 (RF13–RF18): el negocio opera completo desde el navegador, con el panel
+servido desde el binario único en `127.0.0.1:3002`. El PRD no trae revisión propia de F4;
+las decisiones de producto de apertura están en L2–L5 y las disposiciones del padre en L6–L7.
+
+## Specs
+
+**S1 — RF13: login con sesión de servidor**
+
+> **RF13: Panel interno — login con sesión de servidor**
+> - **Descripción**: login email+contraseña contra `accounts` (argon2id), sesión en SQLite con
+>   cookie `HttpOnly`/`Secure`/`SameSite=Strict`, expiración e inactividad, CSRF
+>   double-submit, rate-limit/backoff en intentos fallidos. 2FA TOTP: fase posterior (Could).
+> - **Prioridad**: Must (F4)
+> - **Criterios de Aceptación**:
+>   - [ ] Dados 5 intentos fallidos, cuando se intenta un 6.º, entonces hay backoff
+>     creciente documentado (no lock-out permanente).
+>   - [ ] Dada una sesión activa, cuando el Owner/Admin borra la cuenta o desactiva al
+>     usuario, entonces la sesión queda revocada en el próximo request.
+
+**S2 — RF14: board de tickets y operación**
+
+> **RF14: Panel — board de tickets y operación**
+> - **Descripción**: board de tickets filtrable por área/estado/asignado según visibilidad;
+>   acciones: transicionar, comentar, tomar, asignar (según rol).
+> - **Prioridad**: Must (F4)
+
+**S3 — RF15: editor de workflows**
+
+> **RF15: Panel — editor de workflows**
+> - **Descripción**: UI para tipos/estados/transiciones/reglas declarativas con validación
+>   íntegra antes de guardar (mismas reglas que RF6).
+> - **Prioridad**: Must (F4)
+
+**S4 — RF16: settings del negocio**
+
+> **RF16: Panel — settings del negocio**
+> - **Descripción**: perfil del negocio y canales, catálogo, staff (roles, `is_bookable`,
+>   horarios), áreas, umbral de fidelización. Todo el setup post-owner vive acá (sin TUI, sin
+>   wizard de instalación).
+> - **Prioridad**: Must (F4)
+
+**S5 — RF17: reportes, export CSV y gráficos**
+
+> **RF17: Panel — reportes, export CSV y gráficos**
+> - **Descripción**: dashboard operativo (tickets abiertos/overdue por tipo, área y SLA,
+>   actividad de clientes, reincidencia, inactivos, ranking) + export CSV/JSON por reporte +
+>   gráficos simples de tendencia semanal.
+> - **Prioridad**: Must (F4 base / F5 fidelización + export)
+
+**S6 — RF18: bootstrap por CLI mínimo**
+
+> **RF18: Bootstrap por CLI mínimo**
+> - **Descripción**: `crm-ai-business setup --create-owner` crea la cuenta Owner (único paso
+>   de terminal del producto); el resto del setup se hace en el panel. Hasta F4 (panel), las
+>   fases de desarrollo usan fixtures documentadas.
+> - **Prioridad**: Must (F4)
+> - **Criterios de Aceptación**:
+>   - [ ] Dada una DB vacía, cuando corre `setup --create-owner`, entonces la cuenta queda
+>     resuelvable como `owner` por teléfono y no se puede crear un segundo owner (invariante
+>     single-owner heredada).
+
+*(El PRD escribe literalmente "resuelvable": se cita verbatim y el typo viaja al rider de la
+revisión 1.15 junto con la frase de "único paso de terminal" de L6.)*
+
+**S7 — F4: entregables y Definition of Done**
+
+> ### Fase 4: web interna (Estimación: L)
+>
+> **Objetivo**: el negocio opera completo desde el navegador sin terminal.
+>
+> **Entregables**:
+> - Panel Astro embebido (`go:embed`): login con sesión (argon2id/CSRF/rate-limit), board de
+>   tickets, editor de workflows, settings completos (perfil, catálogo, staff, áreas),
+>   reportes base.
+> - `crm-ai-business setup --create-owner` (bootstrap CLI mínimo).
+>
+> **Definition of Done**:
+> - [ ] RF13–RF18 verificados; flujo real: VPS → CLI owner → login → configurar negocio.
+> - [ ] Panel sirve desde el binario único en `127.0.0.1:3002`; build verificado en release.
+
+**S8 — RF3: fusión de clientes duplicados en su fase declarada**
+
+> **RF3: Registro e identidad de clientes**
+> - **Descripción**: `clients.id` es un **UUID interno**; los identificadores naturales son
+>   `phone` (UNIQUE nullable, verbatim) y `email` (UNIQUE nullable sobre `lower(email)`).
+>   Un cliente nuevo se auto-registra en el canal por el que llegó (loop con rate-limit por
+>   identificador de canal): WhatsApp-first crea con `phone`; e-mail-first crea con `email`
+>   (y `phone` NULL). Reclamar por chat un email que ya pertenece a otro cliente NO
+>   auto-vincula (fail-closed): error semántico con degradación elegante + **alerta de
+>   sugerencia de merge** (`posible-duplicado`) para Owner/Admin. `merge_clients` (Owner/Admin)
+>   fusiona duplicados preservando historia (tickets, reservas, eventos).
+> - **Prioridad**: Must (F1 registro por canal) / alerta `posible-duplicado` y `merge_clients`:
+>   Should (F2 y F4 respectivamente)
+> - **Criterios de Aceptación**:
+>   - [ ] Dados dos clientes duplicados con tickets y reservas, cuando el Owner ejecuta
+>     `merge_clients`, entonces el sobreviviente conserva todos los tickets, reservas y
+>     eventos y el duplicado deja de resolverse.
+
+*(Las otras dos casillas de RF3 ya se verificaron en F1 — `odd/tasks/core-mcp.md`; T7 implementa
+la última. El contrato del repo que la gobierna es `AGENTS.md:132`: el re-point de claves
+foráneas al UUID sobreviviente ocurre en una sola transacción, y los identificadores naturales
+nunca son claves foráneas.)*
+
+## Tasks
+
+| ID | Specs | Work unit | Route | Commit |
+|---|---|---|---|---|
+| D1 | S1–S7 (transversal) | sistema de diseño mínimo: tokens (color, tipografía, espaciado, radios), shell con navegación y componentes base (tabla, formulario con error en español, badge de estado, vacío, carga, confirmación destructiva) en `design/internal-panel/` y fijado en este doc | inline | — |
+| D2 | S1–S7 (transversal) | dos direcciones visuales HTML de login y board; el owner elige una y queda como referencia de implementación | inline | — |
+| T1 | S1 | esquema y dominio de sesiones: migración v9 `sessions` (hash del token, cuenta, expiración, inactividad), port + adaptador, argon2id (hash/verify) y gate de rate-limit/backoff con sus números documentados | inline | — |
+| T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`) | inline | — |
+| T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, y coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) | inline | — |
+| T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | — |
+| T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | — |
+| T6 | S4 | settings del negocio: perfil y canales, catálogo, staff (roles, `is_bookable`, horarios), áreas y umbral de fidelización; incluye la retry-safety de `CreateArea` (backlog `R4-002`, `odd/tasks/backlog.md:47`) | inline | — |
+| T7 | S8 | `merge_clients` desde el panel (Owner/Admin) con re-point transaccional de FKs, más el aviso de transferencia de identificadores que pide el advisory aceptado `R1-enabled-shadow` (`odd/tasks/backlog.md:39`) | inline | — |
+| T8 | S5 | reportes base de F4: dashboard operativo y tendencia semanal según L6; el export CSV/JSON queda en F5 como declara la prioridad del RF | inline | — |
+| T9 | S7 | docs (`docs/demo.md` §F4, `docs/pairing.md` con el `setup --create-owner` real) + DoD de F4 verificado end-to-end + cierre de la fase | inline | — |
+
+## Log
+
+- **L1** — Pedido del owner que abre la fase, verbatim: *"Lo que sea de CodeGraph descartalo
+  de los pendientes, no vamos a usar CodeGraph. Arranquemos con F4 incluyendo las 2 deudas
+  menores donde corresponda. Te parece bien?"* CodeGraph sale del inventario de pendientes
+  por decisión del owner; queda sólo como memoria histórica (`crm-ai-business/codegraph-decision`).
+- **L2** — **Diseño de la web en esta etapa** (decisión del owner): *"Sistema + artboards
+  (login y board)"* — tokens y componentes base se fijan en el feature doc, y antes de
+  codear pantallas se presentan dos direcciones visuales de login y board para que el owner
+  elija. D1 y D2 existen por esta decisión; las pantallas (T4–T8) implementan sobre esos
+  tokens. El flujo de diseño del harness (inventario de fuentes + `design/system.md`) se
+  corre al abrir D1.
+- **L3** — **Cookie `Secure` contra loopback** (decisión del owner): *"Según el Host del
+  request"*. La cookie lleva `Secure` salvo cuando el Host del request es
+  `127.0.0.1`/`localhost`. Resuelve la contradicción real entre `PRD:567` (exige `Secure`) y
+  `PRD:311-312,844` (el panel vive en `http://127.0.0.1:3002`): el origen loopback no puede
+  filtrar la cookie fuera de la máquina, y el acceso remoto llega por túnel WireGuard, que ya
+  cifra el tránsito (`docs/remote-access-tailcat.md:15-19`). Un despliegue remoto servido en
+  HTTP plano sin cifrar deja de persistir la sesión de forma visible: es un despliegue mal
+  configurado, nunca una degradación silenciosa.
+- **L4** — **Matriz de roles del panel** (decisión del owner): Owner todo, incluida gestión de
+  cuentas; Admin todo salvo crear o borrar Owner; Staff board de su visibilidad + agenda, sin
+  settings, workflows, reportes ni cuentas. El PRD sólo define visibilidad de tools (§3.8) y
+  de tickets, así que esta matriz es la que gobierna T4–T8 (RN "least privilege" de
+  `AGENTS.md`).
+- **L5** — **`merge_clients` en F4** (decisión del owner): entra, desde el panel de clientes,
+  con el aviso de transferencia de identificadores. Cierra RF3 en su fase declarada
+  (`PRD:399`) y paga el advisory aceptado `R1-enabled-shadow`.
+- **L6** — **Disposiciones del padre** (derivadas, revisables por el owner):
+  - **RF17 en F4** = dashboard operativo + tendencia semanal; **export CSV/JSON queda en F5**,
+    que es lo que declara la prioridad del propio RF (`F4 base / F5 fidelización + export`).
+  - **Deudas de doc de F3 cerradas en el commit de apertura de esta fase**, que es su primer
+    slice de docs: el commit de T7 (`ddc5d54`) se registra en `odd/tasks/bookings.md:79`, y se
+    agrega **L21 append-only** a ese Log —el Log es evidencia append-only, así que el renglón
+    de L19 que declaraba la pre-carga como no implementada no se edita: L21 lo supersede
+    explícitamente.
+  - **Pendiente para el owner, no ejecutado**: RF18 dice "único paso de terminal" y la
+    realidad ya tiene dos subcomandos (`setup --timezone` de F3 y el `--create-owner` de
+    F4). Propuesta: PRD 1.15 reescribe esa frase como los dos pasos de bootstrap
+    documentados, sin tocar el resto de RF18.
+  - **Filas de backlog que atan tasks de F4**: `R1-enabled-shadow` → T7; `R4-002`
+    (`CreateArea` no retry-safe) → T6; `mark-alert-not-area-scoped` → T8 (el panel es el
+    primer consumidor interno que no es Hermes); `loss-log-uses-stdlib-log` → T2 (no hay
+    logger estructurado, `log.Printf` es la convención).
+- **L7** — **Ruteo por unidad**: ningún trigger de delegación dispara por defecto; cada task se
+  re-evalúa al despacharse (Writer rule sólo con 2+ unidades independientes lanzadas juntas, y
+  verificación independiente sólo con un ítem de riesgo alto nombrado).
