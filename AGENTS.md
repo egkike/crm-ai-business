@@ -247,10 +247,14 @@ summary — the native lifecycle owns the mechanics; these rules bind the agent.
     process defect — not a backlog item.
 
 - **Structural claims are type-checked, not grepped.** Before asserting who implements a
-  port or what a rename touches, locate the symbol with grep and confirm with
-  `gopls implementation|references|call_hierarchy <file>:<line>:<col>`. Its output is
-  advisory evidence, never a gate: `go vet` and `go test -race` remain the pipeline.
-  If gopls is unavailable, say so and label the claim textual, not verified.
+  port or what a rename touches, locate the symbol with grep and confirm with gopls. Run
+  **both** `gopls implementation <file>:<line>:<col>` and
+  `gopls references <file>:<line>:<col>`: `references` returns call sites but not the
+  types that satisfy the port, and `gopls rename -l` can omit a production adapter while
+  reporting success (observed on `domain.AlertStore`: five files renamed, `go build` then
+  failed in `cmd/server`). Output is advisory evidence, never a gate: `go vet`,
+  `go build` and `go test -race` remain the pipeline. If gopls is unavailable, say so and
+  label the claim textual, not verified.
 
 ## Branch & Commit Strategy
 
