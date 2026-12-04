@@ -111,7 +111,7 @@ nunca son claves foráneas.)*
 | D2 | S1–S7 (transversal) | dos direcciones visuales HTML de login y board; el owner elige una y queda como referencia de implementación | inline | — |
 | T1 | S1 | esquema y dominio de sesiones: migración v9 `sessions` (hash del token, cuenta, expiración, inactividad), port + adaptador, argon2id (hash/verify) y gate de rate-limit/backoff con sus números documentados | inline | — |
 | T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`) | inline | — |
-| T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, y coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) | inline | — |
+| T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) y la **revisión PRD 1.15** (reescribe la frase de «único paso de terminal» de RF18 y corrige el typo «resuelvable», L8) | inline | — |
 | T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | — |
 | T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | — |
 | T6 | S4 | settings del negocio: perfil y canales, catálogo, staff (roles, `is_bookable`, horarios), áreas y umbral de fidelización; incluye la retry-safety de `CreateArea` (backlog `R4-002`, `odd/tasks/backlog.md:47`) | inline | — |
@@ -166,3 +166,34 @@ nunca son claves foráneas.)*
 - **L7** — **Ruteo por unidad**: ningún trigger de delegación dispara por defecto; cada task se
   re-evalúa al despacharse (Writer rule sólo con 2+ unidades independientes lanzadas juntas, y
   verificación independiente sólo con un ítem de riesgo alto nombrado).
+- **L8** — **La revisión PRD 1.15 entra en T3** (decisión del owner, verbatim: *"El punto 1. PRD
+  1.15 metelo en T3"*). Deja de ser un pendiente suelto y pasa a ser parte de la unidad que
+  implementa RF18. T3 entrega entonces las dos cosas juntas: `setup --create-owner` **y** la
+  revisión 1.15 del canon, que (a) reescribe la frase «único paso de terminal» de RF18 para
+  nombrar los dos subcomandos de bootstrap documentados —`setup --timezone` de F3 y
+  `setup --create-owner` de F4— sin tocar el resto del RF, y (b) corrige el typo «resuelvable» de
+  la casilla de aceptación. Consecuencia de contrato: en T3 el texto de **S6 se reescribe** citando
+  la versión nueva del PRD (cambio de requisito: se reescribe sólo el `S#` afectado y se reabre
+  sólo su task); este Log conserva la cita vieja en S6 como evidencia de qué cambió, y L1–L7 no se
+  editan porque son evidencia append-only.
+- **L9** — **D1/D2: dos direcciones visuales del panel** — `design/internal-panel/` con cuatro
+  artboards (1440×900) y `design.json`. **A «Operativa densa»**: acceso partido con panel de marca
+  (`01-a-login.html`) y board en tabla densa con filtros de alcance declarado, chips removibles,
+  conteo y paginación (`02-a-board.html`). **B «Columnas de trabajo»**: acceso centrado en tarjeta
+  (`03-b-login.html`) y board kanban con panel de detalle y acciones (`04-b-board.html`). El
+  contenido es el mismo en ambas direcciones (Punto Norte, los mismos cinco tickets, los mismos
+  estados de error y de sesión) para que la comparación sea honesta. **La elección queda pendiente
+  del owner**; cuando llegue, el artboard elegido se entrega con `gentle_design implement`, fija los
+  tokens en `design/system.md` y pasa a ser la referencia de T4–T8.
+  - **Verificación observada**: los cuatro son HTML autocontenidos sin URLs externas, con `lang="es"`,
+    landmarks, foco visible distinto de la selección, estados comunicados por palabra además de color
+    y targets de ~44 px donde el espacio lo permite.
+  - **Defecto real encontrado y corregido**: en las dos direcciones el borde decorativo `--line` daba
+    1.3:1 contra la superficie y no puede ser el único límite de un control (WCAG 1.4.11, 3:1 no
+    textual). Se agregó `--line-strong` para límites de `input`/`select`/`button`: A `#6f7b8a`
+    (4.31:1 sobre blanco), B `#8a837a` (3.74:1). Lo encontró B y se corrigió también en A, que tenía
+    el mismo error.
+  - **Rider declarado**: el detalle lateral de B scrollea ~60–80 px por debajo del pliegue de 900 px
+    (`overflow-y:auto`, intencional); si el owner prefiere que entre completo se recorta una entrada
+    del historial. Los botones de acción y los «+N más» son estáticos: el mock muestra jerarquía y
+    targets, no un flujo inventado sin backend.

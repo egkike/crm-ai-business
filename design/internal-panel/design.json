@@ -1,0 +1,11 @@
+{
+  "title": "Panel interno Punto Norte",
+  "brief": "Panel web interno (F4) para un negocio chico de servicio técnico: acceso con sesión de servidor y board de tickets. Dos direcciones visuales para que el owner elija.",
+  "feature": "odd/tasks/internal-panel.md",
+  "artboards": [
+    {"file":"01-a-login.html","title":"A · Acceso partido con panel de marca","tradeoff":"Da contexto del negocio y se ve sólido; gasta la mitad del ancho en algo que no se opera a diario.","width":1440,"height":900},
+    {"file":"02-a-board.html","title":"A · Board denso en tabla","tradeoff":"Escanea y compara rápido con mucho volumen; menos aire y peor para leer un ticket en profundidad.","width":1440,"height":900},
+    {"file":"03-b-login.html","title":"B · Acceso centrado en tarjeta","tradeoff":"Enfoca toda la atención en entrar y la marca se lee en un vistazo; pierde el contexto del negocio y se siente más genérico que el acceso partido.","width":1440,"height":900},
+    {"file":"04-b-board.html","title":"B · Board en columnas con detalle","tradeoff":"Cada ticket se entiende sin abrirlo y el detalle queda siempre a la vista; ocupa más alto por columna y estorba cuando hay que comparar muchos tickets o trabajar en una pantalla chica.","width":1440,"height":900}
+  ]
+}
