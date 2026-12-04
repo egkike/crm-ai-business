@@ -212,3 +212,45 @@ nunca son claves foráneas.)*
   `design/system.md`. Contrastes medidos de los pares que más se usan: tinta sobre superficie
   15.65:1, `--muted` sobre superficie 5.83:1, blanco sobre `--brand` 13.07:1, `--line-strong` sobre
   superficie 4.31:1.
+- **L12** — **Dos handoffs del canvas, con dueño asignado**: el owner entregó a implementación
+  `01-a-login.html` y `02-a-board.html`. El primero es la spec de **T2** (acceso con sesión, CSRF y
+  backoff) y el segundo la de **T4** (board con filtros, chips, conteo y paginación). Los dos se
+  registraron como `in_progress` sin `previewUrl` porque **no hay app web corriendo**: `web/`,
+  `internal/webassets` y el puerto `:3002` son exactamente T2, y sin T1 no hay sesión que autorice
+  ninguna vista. Se implementan mapeando al sistema de `design/system.md`, nunca copiando el HTML
+  del artboard.
+- **L13** — **T1 entregado** (sesiones: persistencia, dominio, criptografía y gate). Contenido:
+  migración **v9** con `sessions` (hash del token, ventana absoluta e inactividad, revocación) y
+  `login_attempts` (contador por identificador); entidad `Session` con `Validate` y `ActiveAt` como
+  **dueña única** de la regla de inactividad, más `SessionAbsoluteTTL` 12 h y `SessionInactivityTTL`
+  30 min; puertos `SessionStore` y `LoginAttemptStore`; adaptadores con statements preparados —
+  la lectura del request autenticado es **un solo statement** que excluye revocadas y vencidas y
+  hace JOIN con `accounts` exigiendo `is_active = 1`, así el criterio de RF13 («desactivar al
+  usuario revoca sus sesiones en el próximo request») es estructural y no una regla que T2 deba
+  recordar; argon2id en formato PHC (`m=65536`, `t=3`, `p=2`, salt de 16 bytes por hash, clave de
+  32) con comparación en tiempo constante y `VerifyPassword` que distingue contraseña incorrecta de
+  hash ilegible; y gate de backoff persistido en SQLite: **5.º fallo → 30 s, duplicando hasta el
+  tope de 15 min**, sin lock-out permanente, reset con login exitoso y guarda explícita de overflow.
+  - **Dependencia (decisión del padre, autorizada)**: `golang.org/x/crypto v0.59.0` como directa
+    para argon2id, porque el algoritmo lo fija RF13 y el estándar de seguridad del repo —
+    reemplazarlo por PBKDF2 para evitar una dependencia habría sido una desviación de contrato.
+    Arrastra `golang.org/x/sys` a v0.50.0 (indirecta, exigida por x/crypto; verificado con
+    `go mod graph` y `go mod why`). `govulncheck ./...` → sin vulnerabilidades.
+  - **Pipeline observado por el padre, no sólo reportado**: `gofmt -l .` vacío, `go vet ./...` 0,
+    `go build ./...` 0, `go test -race -count=1 ./internal/...` verde en los 7 paquetes con tests
+    (auth 6.2 s y repository 44.6 s: el costo de argon2 y de SQLite real), `golangci-lint run ./...`
+    → «0 issues», `govulncheck ./...` → limpio.
+  - **TDD**: el worker declaró honestamente que en esta unidad el RED clásico no existía para
+    `password.go` (código y test en el mismo turno) y aportó en su lugar evidencia de mutación
+    (parámetros de argon2 alterados → falla; `SessionInactivityTTL` alterado → falla en la frontera
+    al milisegundo), cada mutación revertida con la suite verde después.
+  - **Tamaño**: ~2.1k líneas para una sola entrega, contra la guía de ~≤400 por unidad. Se mantiene
+    como una sola unidad **deliberadamente**: esquema, dominio, adaptador, criptografía y gate son
+    la misma conducta (primitivas de login) y ninguna mitad se puede probar sin la otra; el límite
+    que manda acá es el presupuesto de contexto del reviewer nativo, no una división artificial.
+  - **Lo que T2 no puede olvidar** (lo reporta el worker y lo asumo acá): token CSPRNG de 32 bytes
+    guardando sólo su sha256; instantes siempre en `domain.InstantLayout` —el adaptador **rechaza**
+    otra forma en vez de almacenarla—; largo de email ≤320 antes del gate; `Retry-After` redondeado
+    hacia arriba; un `password_hash` NULL o ilegible es **hash ilegible**, no «contraseña vacía
+    correcta», y no cuenta como intento fallido; y `Check` del gate corre **antes** de verificar la
+    contraseña, para que un identificador throttled no gaste 64 MiB de argon2.

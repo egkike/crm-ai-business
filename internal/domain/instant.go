@@ -32,6 +32,14 @@ import (
 // precision, trailing Z. It mirrors the schema's
 // strftime('%Y-%m-%dT%H:%M:%fZ','now') exactly, so a value formatted with it is a
 // value the columns and the overlap comparison read back unchanged.
+//
+// The shape is ENFORCED at the persistence boundary, not only produced here: the
+// session adapter refuses any other spelling of an instant
+// (internal/repository/sessions.go, requireCanonicalInstant) instead of storing it,
+// because a '+02:00' offset or a fraction-less value would compare as a DIFFERENT
+// moment in a text comparison and silently keep a session alive past its expiry.
+// NormalizeInstant is the single gateway for a value that comes from outside; a writer
+// that formats with any other layout gets an error, never a row.
 const InstantLayout = "2006-01-02T15:04:05.000Z"
 
 // CodeInvalidInstant: the value is not an instant the product can store (empty,

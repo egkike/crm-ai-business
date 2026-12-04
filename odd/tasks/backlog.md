@@ -16,10 +16,14 @@
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (0)
+## Abiertos (4)
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
+| R3-001 (review-2a037ca5bc407acf) | Los artboards de acceso traen credenciales precargadas y el `role="alert"` de «5 intentos fallidos» fijo en el primer render: el mock muestra jerarquía, no comportamiento, y copiar su markup sin cablear estado daría una pantalla con error falso permanente | **T2** — el login real sólo muestra la alerta después de fallas reales, y el contrato de rate-limit/backoff se prueba contra el gate, no contra el mock |
+| R3-002 (review-2a037ca5bc407acf) | Los dos mocks de acceso hard-codean el aviso de backoff, así que no prueban reintento ni espera; el número de intentos y el reloj tienen un solo dueño (`internal/auth/throttle.go`) | **T2** — asertar externamente que la alerta aparece sólo tras fallas reales y con el `Retry-After` que emite el gate |
+| R3-003 (review-2a037ca5bc407acf) | El board no tiene confirmación al pasar a Resuelto, una transición que **notifica al cliente**; la fila de confirmación destructiva de `design/system.md` habla de acciones destructivas, no de transiciones con efecto externo | **T4** — confirmación explícita (nombre de la transición y su consecuencia) en toda transición que emita notificación al cliente, no sólo en las destructivas |
+| R3-001 (review-c678ffaf1e71ea84) | `design/internal-panel/handoffs.json` guarda **un** artboard «chosen» mientras la decisión fue una por pantalla (`01` para el acceso, `02` para el board): un consumidor que lea sólo ese archivo puede tomar la elección de una pantalla como la decisión completa | **T2/T4** — la fuente de verdad es L10 de `odd/tasks/internal-panel.md`; `handoffs.json` es estado de la herramienta y no se lee como decisión |
 
 ## Aceptados (28)
 

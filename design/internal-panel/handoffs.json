@@ -3,20 +3,22 @@
   "chosen": "02-a-board.html",
   "handoffs": {
     "01-a-login.html": {
-      "status": "sent",
+      "status": "in_progress",
       "queued": true,
       "sentAt": "2026-12-04T19:17:14.034Z",
-      "startedAt": null,
+      "startedAt": "2026-12-04T19:20:14.783Z",
       "implementedAt": null,
-      "feature": "odd/tasks/internal-panel.md"
+      "feature": "odd/tasks/internal-panel.md",
+      "note": "Recibido y encolado como spec de T2 (login). Bloqueado por dependencia real: no existe web/ ni internal/web ni go:embed todavía, y T1 (sesiones: migración v9, SessionStore, argon2id, backoff) está en curso en esta misma sesión. Se implementa en cuanto T1 cierre, mapeando el artboard a componentes del proyecto — no copiando el HTML. Sin previewUrl: no hay app web corriendo."
     },
     "02-a-board.html": {
-      "status": "sent",
+      "status": "in_progress",
       "queued": true,
       "sentAt": "2026-12-04T19:17:24.051Z",
-      "startedAt": null,
+      "startedAt": "2026-12-04T19:20:30.890Z",
       "implementedAt": null,
-      "feature": "odd/tasks/internal-panel.md"
+      "feature": "odd/tasks/internal-panel.md",
+      "note": "Recibido y encolado como spec de T4 (board de tickets). Bloqueado por cadena real: T1 (sesiones) en curso, y T2 (web/ Astro + internal/webassets go:embed + :3002 + sesión/CSRF) tiene que existir antes de que haya un board que renderizar. Se implementa mapeando al sistema de design/system.md (tabla, chips, badges, conteo, paginación), no copiando el HTML. Sin previewUrl: no hay app web corriendo."
     }
   }
 }
