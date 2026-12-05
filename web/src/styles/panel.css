@@ -1,0 +1,317 @@
+/* =============================================================================
+   Panel interno — capa de diseño (F4 T2, contrato C1 de odd/tasks/internal-panel.md)
+
+   Go renderiza cada documento; este archivo es TODO el aspecto del panel. Los tokens
+   salen literalmente de `design/system.md` (dirección A «Operativa densa», L10/L11) y
+   son la única fuente de color, tamaño, espaciado y radio: una regla que necesite algo
+   fuera de esta lista es una decisión de sistema —se agrega primero al doc— y no un
+   detalle de pantalla.
+
+   Tailwind compila esta hoja: `@import "tailwindcss"` trae su reset y su motor de
+   utilidades (las islas de T4+ la usan), y `@theme inline` publica los MISMOS tokens como
+   utilidades sin duplicar un solo valor. La geometría de composición del artboard
+   (columnas, anchos máximos, breakpoint) queda en un bloque propio: no es una decisión
+   de sistema, es cómo esta pantalla se reparte.
+   ============================================================================= */
+
+@import "tailwindcss";
+
+/* --- Tokens de design/system.md -------------------------------------------- */
+
+:root {
+  /* Color (contrastes medidos en el doc: tinta 15.65:1, muted 5.83:1,
+     blanco sobre marca 13.07:1, line-strong 4.31:1 sobre superficie). */
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --line: #dde2e8;
+  --line-strong: #6f7b8a;
+  --ink: #1b2430;
+  --muted: #5b6675;
+  --accent: #1f5fd0;
+  --brand: #10305e;
+  --ok: #0f7b4f;
+  --ok-bg: #e7f5ee;
+  --warn: #8a4b06;
+  --warn-bg: #fdf1dc;
+  --danger: #b42318;
+  --danger-bg: #fdeceb;
+  --neutral-bg: #eef1f5;
+
+  /* Tipografía: escala, interlineados y pesos del doc. */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial,
+    sans-serif;
+  --text-title: 16px;
+  --text-login: 26px;
+  --text-h2: 20px;
+  --text-body: 15px;
+  --text-compact: 14px;
+  --text-label: 13px;
+  --text-meta: 12px;
+  --leading-login: 1.2;
+  --leading-title: 1.3;
+  --leading-body: 1.45;
+  --leading-label: 1.4;
+  --weight-normal: 400;
+  --weight-strong: 600;
+
+  /* Espaciado: ritmo de 8 px con los dos medios pasos que el doc nombra. */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 10px;
+  --space-4: 12px;
+  --space-5: 18px;
+  --space-6: 24px;
+  --space-7: 48px;
+
+  /* Radios y bordes: sin sombras, la jerarquía se hace con superficies y bordes. */
+  --radius: 6px;
+  --border-surface: 1px solid var(--line);
+  --border-control: 1px solid var(--line-strong);
+
+  /* Geometría de composición del acceso (01-a-login.html): no son tokens de diseño. */
+  --login-brand-column: minmax(320px, 44%);
+  --login-card-width: 392px;
+  --login-stack-below: 880px;
+  --reading-width: 640px;
+}
+
+/* Los tokens, publicados como utilidades de Tailwind por referencia —un solo valor,
+   dos consumidores— para que las islas de T4+ no inventen colores ni radios. */
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-brand: var(--brand);
+  --color-ok: var(--ok);
+  --color-ok-bg: var(--ok-bg);
+  --color-warn: var(--warn);
+  --color-warn-bg: var(--warn-bg);
+  --color-danger: var(--danger);
+  --color-danger-bg: var(--danger-bg);
+  --color-neutral-bg: var(--neutral-bg);
+  --radius-panel: var(--radius);
+}
+
+/* --- Base ----------------------------------------------------------------- */
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: var(--leading-body);
+}
+
+a {
+  color: var(--accent);
+}
+
+/* El foco es un anillo de acento, distinto de la selección (que usa borde y texto). */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* --- Componentes ---------------------------------------------------------- */
+
+@layer components {
+  /* Acceso: panel de marca a la izquierda, formulario a la derecha (dirección A). */
+  .login {
+    display: grid;
+    grid-template-columns: var(--login-brand-column) 1fr;
+    min-height: 100vh;
+  }
+
+  .login-brand {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: var(--space-5);
+    padding: var(--space-7) var(--space-6);
+    background: var(--brand);
+    /* El doc fija el blanco sobre marca (13.07:1) y no otro color secundario: las
+       líneas de apoyo se distinguen por tamaño y peso, nunca por un tinte nuevo. */
+    color: var(--surface);
+  }
+
+  .login-brand-title {
+    margin: 0;
+    color: var(--surface);
+    font-size: var(--text-login);
+    font-weight: var(--weight-strong);
+    line-height: var(--leading-login);
+  }
+
+  .login-brand-sub {
+    margin: var(--space-2) 0 0;
+    color: var(--surface);
+    font-size: var(--text-compact);
+  }
+
+  .login-brand-meta {
+    margin: 0;
+    color: var(--surface);
+    font-size: var(--text-meta);
+  }
+
+  .login-form {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--space-7) var(--space-6);
+  }
+
+  .login-card {
+    width: 100%;
+    max-width: var(--login-card-width);
+  }
+
+  .login-card-title {
+    margin: 0 0 var(--space-1);
+    font-size: var(--text-h2);
+    font-weight: var(--weight-strong);
+    line-height: var(--leading-title);
+  }
+
+  .login-hint {
+    margin: 0 0 var(--space-6);
+    color: var(--muted);
+    font-size: var(--text-compact);
+  }
+
+  /* Campos: etiqueta 13/600, control con borde --line-strong (WCAG 1.4.11) y ayuda
+     12 px en --muted debajo. */
+  .field {
+    margin-bottom: var(--space-5);
+  }
+
+  .field label {
+    display: block;
+    margin-bottom: var(--space-2);
+    font-size: var(--text-label);
+    font-weight: var(--weight-strong);
+    line-height: var(--leading-label);
+  }
+
+  .field input {
+    width: 100%;
+    padding: var(--space-3) var(--space-4);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+  }
+
+  .field .help {
+    display: block;
+    margin-top: var(--space-1);
+    color: var(--muted);
+    font-size: var(--text-meta);
+  }
+
+  /* Botón primario del acceso: 44 px de alto (el doc fija ese target para el submit). */
+  .button-primary {
+    display: block;
+    width: 100%;
+    min-height: 44px;
+    padding: var(--space-4) var(--space-5);
+    border: var(--border-control);
+    border-color: var(--accent);
+    border-radius: var(--radius);
+    background: var(--accent);
+    color: var(--surface);
+    font: inherit;
+    font-weight: var(--weight-strong);
+    cursor: pointer;
+  }
+
+  .button-primary:hover {
+    background: var(--brand);
+    border-color: var(--brand);
+  }
+
+  .card-meta {
+    margin: var(--space-6) 0 0;
+    padding-top: var(--space-5);
+    border-top: var(--border-surface);
+    color: var(--muted);
+    font-size: var(--text-meta);
+  }
+
+  /* Alerta de formulario del sistema: borde izquierdo en --danger, dos renglones (qué
+     falló y qué puede hacer la persona). Existe desde este slice porque todo POST la
+     necesita; el primer render del acceso NO la emite —un error inventado en el primer
+     paint es contenido falso— y por eso el `<div role="alert">` lo agrega el estado que
+     lo provoca. */
+  .form-error {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-3);
+    margin: 0 0 var(--space-5);
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--danger);
+    border-left: 3px solid var(--danger);
+    border-radius: var(--radius);
+    background: var(--danger-bg);
+    color: var(--ink);
+    font-size: var(--text-label);
+  }
+
+  .form-error p {
+    margin: 0;
+  }
+
+  .form-error p + p {
+    margin-top: var(--space-1);
+    color: var(--muted);
+  }
+
+  /* Página mínima de sesión activa (C2): lo único que prueba que la sesión se sostiene;
+     el board es T4. */
+  .document {
+    max-width: var(--reading-width);
+    margin: 0 auto;
+    padding: var(--space-7) var(--space-6);
+  }
+
+  .document-title {
+    margin: 0 0 var(--space-2);
+    font-size: var(--text-title);
+    font-weight: var(--weight-strong);
+    line-height: var(--leading-title);
+  }
+
+  .document-body {
+    margin: 0;
+    color: var(--muted);
+  }
+
+  .document-status {
+    margin: 0 0 var(--space-2);
+    color: var(--muted);
+    font-size: var(--text-meta);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@media (max-width: 880px) {
+  .login {
+    grid-template-columns: 1fr;
+  }
+
+  .login-brand {
+    order: 2;
+    padding: var(--space-6);
+  }
+
+  .login-form {
+    order: 1;
+    padding: var(--space-6) var(--space-5);
+  }
+}

@@ -33,10 +33,18 @@ import (
 	"github.com/egkike/crm-ai-business/internal/mcp"
 	"github.com/egkike/crm-ai-business/internal/repository"
 	"github.com/egkike/crm-ai-business/internal/scheduler"
+	"github.com/egkike/crm-ai-business/internal/web"
+	"github.com/egkike/crm-ai-business/internal/webassets"
 )
 
 const (
 	defaultPort = 3001
+	mcpPortEnv  = "MCP_PORT"
+
+	// The panel is its own listener (F4 T2, C8 item 7): same loopback invariant, its own
+	// port, default 3002 — the mirror of MCP_PORT above.
+	panelPortEnv     = "PANEL_PORT"
+	defaultPanelPort = 3002
 
 	// registrationLimitEnv bounds anonymous registrations per identifier
 	// (the T5 usecase owns the window semantics; this is only wiring).
@@ -68,7 +76,12 @@ func main() {
 }
 
 func run() error {
-	port, err := resolvePort(os.Getenv("MCP_PORT"))
+	port, err := resolvePort(os.Getenv(mcpPortEnv))
+	if err != nil {
+		return err
+	}
+
+	panelPort, err := resolvePanelPort(os.Getenv(panelPortEnv))
 	if err != nil {
 		return err
 	}
@@ -90,9 +103,13 @@ func run() error {
 	}
 
 	srv := newServer(port, app.handler)
+	panelSrv := newPanelServer(panelPort, app.panel)
 
-	errCh := make(chan error, 1)
+	// Two listeners, one budget: a buffered slot per server, so neither goroutine can block
+	// forever after the select below has already taken the other one's error.
+	errCh := make(chan error, 2)
 	go func() { errCh <- srv.ListenAndServe() }()
+	go func() { errCh <- panelSrv.ListenAndServe() }()
 
 	// The alert scheduler lives exactly as long as the listener: one goroutine
 	// beside errCh, its context cancelled by the same SIGINT/SIGTERM that stops the
@@ -130,13 +147,19 @@ func run() error {
 		stopScheduler()
 		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
-		if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		if err := shutdownServers(ctx, srv, panelSrv); err != nil {
 			return err
 		}
 		// DeadlineExceeded means some connections outlived the window; the
-		// listener is closed either way — exit clean, not as a failure.
+		// listeners are closed either way — exit clean, not as a failure.
 		return nil
 	case err := <-errCh:
+		// One listener failed: stop the other and the tick loop before reporting, so a
+		// single failed bind never leaves half a process accepting requests.
+		stopScheduler()
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		_ = shutdownServers(ctx, srv, panelSrv)
 		// ErrServerClosed only means Shutdown won the race — never a failure.
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
@@ -145,12 +168,29 @@ func run() error {
 	}
 }
 
+// shutdownServers stops every listener within ONE deadline: the MCP surface and the panel
+// share the process lifetime, and draining one while the other keeps accepting would leave
+// half a process running.
+func shutdownServers(ctx context.Context, servers ...*http.Server) error {
+	for _, srv := range servers {
+		if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+	}
+	return nil
+}
+
 // app is the composed process: the MCP handler plus the tick-driven job RF11 runs
-// beside it. They are returned together because they share one lifetime — the
-// listener's — and the composition is the only place that knows how to build either.
+// beside it, and the panel's own handler. They are returned together because they share one
+// lifetime — the process's — and the composition is the only place that knows how to build
+// any of them.
 type app struct {
 	// handler is the /mcp surface.
 	handler http.Handler
+
+	// panel is the internal panel's surface, served on its own loopback listener
+	// (PANEL_PORT).
+	panel http.Handler
 
 	// sweeper is the overdue sweep the scheduler ticks (RF11); never nil when the
 	// composition succeeded.
@@ -160,12 +200,16 @@ type app struct {
 // buildMCPHandler composes the application: SQLite (canonical DDL + migrations), the
 // identity chain (CallerLookup adapter + resolver), the anonymous registration seam
 // (clients repo + rate limiter), the F2 workflow engine and its administration, the
-// RF11 alert queue and its scheduler job, and the MCP transport. Every constructor
-// failure refuses to start the server.
+// RF11 alert queue and its scheduler job, the MCP transport, and the internal panel's
+// handler. Every constructor failure refuses to start the server.
 //
-// It returns the composed process (the handler AND the tick-driven job) because run()
-// hosts both; the handler alone is what the wiring tests reach for, and they read it
-// off the returned value.
+// The name is F1's and is kept on purpose (the wiring tests reach for it, and a rename
+// would touch them without changing a behaviour): what it composes today is the whole
+// process, MCP surface and panel together.
+//
+// It returns the composed process (the MCP handler, the panel handler AND the tick-driven
+// job) because run() hosts all three; a single handler alone would leave the caller
+// guessing which one it got.
 func buildMCPHandler(tick time.Duration) (app, error) {
 	dbPath, err := db.ResolvePath(os.Getenv(db.EnvPath))
 	if err != nil {
@@ -434,6 +478,54 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+
+	// The internal panel (F4 T2, RF13). Its own loopback listener, the session store behind
+	// the cookie, the login gate over the same SQLite file, and the embedded design layer.
+	//
+	// The login and the lockout use cases are wired HERE although only S-C2 calls them
+	// (C8 item 7): a panel composed without them could only fail on the first form
+	// submission, which is exactly the failure a composition root exists to prevent.
+	sessions, err := repository.NewSessionsRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	attempts, err := repository.NewLoginAttemptsRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	credentials, err := repository.NewCredentialsRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	throttle, err := crmauth.NewLoginThrottle(attempts)
+	if err != nil {
+		return app{}, err
+	}
+	lockout, err := usecase.NewLockoutAdmin(attempts)
+	if err != nil {
+		return app{}, err
+	}
+	login, err := usecase.NewLogin(credentials, throttle, sessions, usecase.SystemClock{})
+	if err != nil {
+		return app{}, err
+	}
+	// The compiled design layer, embedded in the binary. A tree without a build is a valid
+	// development state (documents render without a stylesheet); an AMBIGUOUS asset set —
+	// more than one CSS bundle, which is a half-published dist — refuses the start here.
+	assetTree, stylesheet, err := webassets.Embedded()
+	if err != nil {
+		return app{}, err
+	}
+	panel, err := web.NewHandler(web.Dependencies{
+		Sessions: sessions,
+		Login:    login,
+		Lockout:  lockout,
+		Assets:   web.Assets{Files: assetTree, Stylesheet: stylesheet},
+	})
+	if err != nil {
+		return app{}, err
+	}
+
 	// R3-003 (review-d3ae28018c6f28db): prove the scheduler CAN start before the
 	// composition commits — an invalid cadence must refuse the whole start here,
 	// where the deferred !committed branch still closes the handle, instead of a
@@ -442,7 +534,7 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 		return app{}, fmt.Errorf("armar el servidor: %w", err)
 	}
 	committed = true
-	return app{handler: handler, sweeper: sweepAlerts}, nil
+	return app{handler: handler, panel: panel, sweeper: sweepAlerts}, nil
 }
 
 // logBusinessTimezone emits the one startup line of RF10's business timezone
@@ -575,15 +667,38 @@ func newMux(mcpHandler http.Handler) *http.ServeMux {
 	return mux
 }
 
+// newPanelServer builds the panel's own loopback listener. Same binding invariant as the MCP
+// server — the address is a constant, only the port varies (PANEL_PORT, default 3002) — and
+// the panel handler owns its routes, headers and cookies.
+func newPanelServer(port int, panel http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              fmt.Sprintf("127.0.0.1:%d", port),
+		Handler:           panel,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+}
+
 // resolvePort parses MCP_PORT; empty means the default. An invalid value is a
 // fail-closed startup error — the server never guesses a port.
 func resolvePort(raw string) (int, error) {
+	return parsePort(mcpPortEnv, raw, defaultPort)
+}
+
+// resolvePanelPort parses PANEL_PORT with the same rule as MCP_PORT: empty means 3002, and
+// anything outside 1-65535 refuses to start.
+func resolvePanelPort(raw string) (int, error) {
+	return parsePort(panelPortEnv, raw, defaultPanelPort)
+}
+
+// parsePort is the one port rule of the process, shared by both listeners so they cannot
+// diverge: an unset variable is the default, and an unreadable value never becomes a guess.
+func parsePort(envName, raw string, fallback int) (int, error) {
 	if raw == "" {
-		return defaultPort, nil
+		return fallback, nil
 	}
 	port, err := strconv.Atoi(raw)
 	if err != nil || port < 1 || port > 65535 {
-		return 0, fmt.Errorf("MCP_PORT inválido: %q (se espera 1-65535)", raw)
+		return 0, fmt.Errorf("%s inválido: %q (se espera 1-65535)", envName, raw)
 	}
 	return port, nil
 }

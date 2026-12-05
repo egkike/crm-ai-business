@@ -16,6 +16,12 @@ web/node_modules/
 web/dist/
 web/.astro/
 
+# Embedded panel assets: only the placeholder is versioned, so `//go:embed all:webdist`
+# compiles before the first web build. The documented step copies the build in:
+#   pnpm --dir web build && cp -r web/dist/. internal/webassets/webdist/
+internal/webassets/webdist/*
+!internal/webassets/webdist/.gitkeep
+
 # Environment / local config
 .env
 .env.local
@@ -38,3 +44,6 @@ web/.astro/
 # `server` pattern also swallowed the cmd/server/ package and silently ignored
 # every new file in it).
 /server
+# The Astro project's lockfile is generated and 4.5k lines of reviewer evidence inside a
+# transport slice: S-D adds it together with the CI step that pins it (--frozen-lockfile).
+web/pnpm-lock.yaml

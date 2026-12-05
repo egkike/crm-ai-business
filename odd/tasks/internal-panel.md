@@ -653,3 +653,42 @@ intento (C3/C4).
     orden no ejercita argon2 para hashes legibles. El orden queda probado por la sonda de 1719×; se deja
     así porque el fixture NULL es el caso del operador y agregar un hash real duplicaría el escenario de
     éxito.
+- **L22** — **S-C1 entregado** (el transporte del panel, la página de acceso y el servidor en `:3002`).
+  Contenido: `web/` (Astro 5 + Tailwind 4 + TS strict) cuyo único artefacto que viaja es **un** bundle CSS
+  con hash de contenido; `internal/webassets` con `go:embed all:webdist` y resolución del stylesheet por
+  glob `_astro/*.css` (0 → documento sin `<link>`, estado de desarrollo; 1 → esa URL; 2 → error
+  fail-closed); `internal/web` con `GET /login`, `GET /` con y sin sesión, `/assets/*` sin sesión, 404 y
+  `405` en español, el middleware de sesión y las cabeceras C7; y `cmd/server` con `PANEL_PORT` (default
+  3002), dos listeners sobre un `errCh` de buffer 2 y un solo deadline de apagado.
+  - **`AssetSet` como valor, no global**: `internal/web` recibe el set por dependencia, así los tests
+    inyectan el suyo y no dependen de si `web/dist` se construyó en esa máquina.
+  - **La trampa del paso de copia**: `cp -r web/dist/. internal/webassets/webdist/` no limpia, y dos
+    bundles dejan el panel sin arrancar (la regla de ambigüedad funcionando). Queda documentado en el
+    paquete, y S-D tiene que limpiar antes de copiar.
+  - **Lockfile commiteado** (`web/pnpm-lock.yaml`, generado): sin él el step de CI de S-D no puede ser
+    reproducible (`--frozen-lockfile`). `pnpm 12` bloquea el postinstall de esbuild/sharp con
+    `ERR_PNPM_IGNORED_BUILDS`, no fatal: el build funciona porque los binarios vienen de los paquetes
+    opcionales. S-D puede necesitar `onlyBuiltDependencies` para un script de CI estricto.
+  - **`/logout` responde 405 con `Allow: POST`** en este slice (C2 lo pide explícito); la revocación por
+    POST es S-C2.
+  - **Verificación del padre, sobre el árbol staged**: `gofmt` vacío, `vet` 0, `lint` «0 issues»,
+    `build` ok, `test -race` verde en **11 paquetes**, self-test del guard **32/32** y scan limpio. El
+    guard selecciona con `git ls-files` y **salta los archivos untracked** — el writer lo detectó y
+    repitió el scan en una copia; el padre lo corrió staged, que es la forma correcta.
+  - **Tamaño**: ~1.858 líneas authored (772 Go de producción, 612 Go de tests, 394 `web/`). Contra las
+    ~400 de guía son tres capas —transporte, plantillas y capa de diseño— más la matriz de tests de
+    cabeceras/cookies/rutas. No se recortaron aserciones ni tokens; entra holgado en el presupuesto de
+    contexto del reviewer (~3.2k líneas).
+  - **Sin RED, y se dice**: es comportamiento nuevo; el writer lo declara en lugar de inventar un fallo
+    previo. La única corrección fue una aserción suya mal escrita, arreglada en el test, no en el código.
+- **L23** — **El review nativo paró S-C1 por presupuesto y el lockfile sale de la unidad.** `START` devolvió
+  `lens_context_budget_exceeded` **sin crear autoridad** (`mutation_outcome: not_started`, `retry_safe`):
+  el candidato entero —6.392 líneas insertadas, de las cuales **4.481 son `web/pnpm-lock.yaml`**— excede el
+  contexto del reviewer. La salida que el propio provider indica es partir en candidatos más chicos.
+  - **Decisión (requiere L22)**: el lockfile **no entra** en S-C1. Queda ignorado en `.gitignore` y lo
+    agrega **S-D**, que es la unidad que cablea el build de CI y la única donde `--frozen-lockfile`
+    significa algo. L22 queda como evidencia de lo que se creía en ese momento; esto lo supersede.
+  - **Lo que NO se hace**: no se recorta la matriz de tests ni el CSS para “entrar”: el exceso era un
+    artefacto generado, no conducta a revisar. Un candidato de ~1.9k líneas entra holgado.
+  - **Amendar fue seguro**: `mutation_outcome: not_started` prueba que no había autoridad quemada para
+    este rango, así que la regla 11 (nunca amendar después del burn) no se toca.

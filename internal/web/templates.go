@@ -1,0 +1,37 @@
+package web
+
+import (
+	"embed"
+	"fmt"
+	"html/template"
+)
+
+// The panel's documents are html/template files embedded in the binary, next to the
+// handlers that render them (C8 item 4). They are NOT in web/: Astro compiles the design
+// layer, Go renders every document (C1), and keeping the templates here is what lets a
+// template change ship without a Node build.
+//
+// html/template is the reason there is no escaping to review: every interpolated value —
+// the CSRF token, the stylesheet URL, a Spanish message — is contextually escaped for the
+// place it lands in.
+
+//go:embed templates/*.html
+var templateFiles embed.FS
+
+// The three documents of this slice (C2). The rest of the panel's screens add their own
+// template to the same directory and one entry here.
+const (
+	templateLogin   = "login.html"
+	templateSession = "session.html"
+	templateError   = "error.html"
+)
+
+// parseTemplates loads every document once, at composition. A broken template is a
+// fail-closed startup error: the alternative is a panel that answers 200 with half a page.
+func parseTemplates() (*template.Template, error) {
+	templates, err := template.ParseFS(templateFiles, "templates/*.html")
+	if err != nil {
+		return nil, fmt.Errorf("panel web: no se pudieron cargar las plantillas: %w", err)
+	}
+	return templates, nil
+}
