@@ -148,6 +148,16 @@ func clearLoginAttempts(identifier string, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("setup: %w", err)
 	}
+	// Open the file the server would read, but never create one: a mistyped path or an
+	// unset MCP_DB_PATH pointing at nothing must fail closed. Otherwise db.Open migrates a
+	// fresh file and this command reports "nothing to clear" over a database the operator
+	// believes is their own, silently taking them to an empty one.
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("setup: no hay ninguna base en %s; --clear-login-attempts no crea una base vacía (revisá %s)", path, db.EnvPath)
+		}
+		return fmt.Errorf("setup: no se pudo leer %s: %w", path, err)
+	}
 	handle, err := db.Open(context.Background(), path)
 	if err != nil {
 		return fmt.Errorf("setup: %w", err)

@@ -16,7 +16,7 @@
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (18)
+## Abiertos (16)
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
@@ -34,9 +34,7 @@
 | R1-001 (review-a66bc54473160a48) | Divergencia de plegado: el gate pliega con `strings.ToLower` de Go (Unicode) y `accounts` matchea `lower(email)` de SQLite (sólo ASCII). Con un local-part no ASCII, el atacante puede escribir el identificador de forma que SQLite matchee la cuenta mientras el gate clavea otra cosa | **T2** — clavear el gate sobre la cuenta resuelta; hoy la ruta falla cerrada, pero el bypass latente queda abierto para el handler |
 | R1-002 (review-a66bc54473160a48) | `maskIdentifier` no enmascara identificadores de 1 o 2 caracteres sin `@`: devuelve el valor crudo, violando el contrato de masking PII que la propia función declara | **Próxima unidad que toque `throttle.go`** — máscara para longitudes cortas + test; el valor nunca llega a un cliente, por eso es suggestion |
 | R3-loadclearrace (review-a66bc54473160a48) | `LockoutAdmin.Clear` lee el estado y después borra, en dos statements: un `RegisterLoginFailure` concurrente se borra junto con el resto (aceptable en un desbloqueo) pero el conteo reportado puede ser menor al que realmente se borró | **Aceptada como está** — el desbloqueo es del operador y el reporte es informativo; se documenta la ventana en el doc comment |
-| R3-missingclitest (review-a66bc54473160a48) | El wiring de `setup --clear-login-attempts` (exclusión mutua de flags, apertura de DB, cadena hasta el caso de uso, strings de salida) sólo está cubierto por la corrida manual registrada en el feature doc; ningún test automatizado lo fija | **Próxima unidad de código** — `cmd/server/setup_test.go` con los cuatro caminos (borra, no había nada, vacío, combinado rechazado); **deuda real** |
 | R4-001 (review-a66bc54473160a48) | Con la escalera como única regla, un atacante que falla una vez por ventana mantiene al identificador en denegación indefinida (RF13 prohíbe el lock-out permanente); las salidas son un login exitoso o el comando del operador, y hoy no hay handler que llame al gate | **T2** — al conectar el handler: emitir la alerta de `SustainedThrottle` y documentar la receta del operador en el README de instalación. Decisión del owner registrada en L15 |
-| R4-002 (review-a66bc54473160a48) | `--clear-login-attempts` abre la base con `db.Open` sobre el path resuelto **sin verificar que el archivo exista**: un path mal tipeado o un entorno sin DB crea y migra una base vacía, contra la regla que el propio `setup.go` declara | **Próxima unidad de código** — verificar existencia antes de abrir (fail-closed con mensaje en español); **deuda real**, es la que más me molesta de este lote |
 | R4-003 (review-a66bc54473160a48) | `SustainedThrottle` no tiene consumidor: no hay alerta, log ni camino del panel que lo lea, así que la observabilidad en la que se apoya el diseño no se produce en ningún lugar | **T2** — es la razón por la que la señal existe; hasta que el handler la consuma, un ataque sostenido pasa sin reportarse |
 
 ## Aceptados (28)
@@ -72,12 +70,14 @@
 | R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
 | loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | **Aceptado (verificado 2026-11-29)** — el servicio no tiene logger estructurado (no hay slog/zap; `log.Printf` es la convención); la condición del advisory («si el servicio usa uno») es falsa. Se revisita cuando exista una fachada de logging |
 
-## Cerrados (126)
+## Cerrados (128)
 
-### Fixed (114)
+### Fixed (116)
 
 | ID | Evidencia |
 |---|---|
+| R3-missingclitest (review-a66bc54473160a48) | `cmd/server/setup_test.go` fija los cinco caminos de `--clear-login-attempts` (borra 6, sin intentos, identificador vacío, uso combinado, y la grafía `  CLEARED@Example.COM  ` → `cleared@example.com`) más el path sin base |
+| R4-002 (review-a66bc54473160a48) | `cmd/server/setup.go:155-162` verifica la existencia del archivo antes de `db.Open` y falla cerrado nombrando el path y `MCP_DB_PATH`; `TestClearLoginAttemptsRefusesAMissingDatabase` pinnea que no se crea ninguna base |
 | R3-001 (review-15ebf00d81654095) | cmd/server/main.go:145-149 filtra http.ErrServerClosed |
 | R3-002 (review-15ebf00d81654095) | cmd/server/main_test.go:148-158 pinnea 1 y 65535 |
 | R3-004 (review-15ebf00d81654095) | ci.yml:53 golangci-lint-action pinneada por SHA |
