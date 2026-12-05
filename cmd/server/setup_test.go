@@ -3,12 +3,18 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/egkike/crm-ai-business/internal/auth"
 	"github.com/egkike/crm-ai-business/internal/db"
+	"github.com/egkike/crm-ai-business/internal/domain"
+	"github.com/egkike/crm-ai-business/internal/repository"
 )
 
 // This file pins the T4a bootstrap surface (`crm-ai-business setup
@@ -241,4 +247,158 @@ func setupValue(t *testing.T, handle *sql.DB, query string, args ...any) string 
 		t.Fatalf("consulta %q: %v", query, err)
 	}
 	return value
+}
+
+// seedLoginFailures records n failures for identifier through the real adapter, so
+// the fixture is the same write path the gate uses and the counts are the ones the
+// command must report.
+func seedLoginFailures(t *testing.T, handle *sql.DB, identifier string, n int) {
+	t.Helper()
+
+	store, err := repository.NewLoginAttemptsRepo(handle)
+	if err != nil {
+		t.Fatalf("abrir el almacén de intentos: %v", err)
+	}
+	now := time.Now().UTC().Format(domain.InstantLayout)
+	for i := 1; i <= n; i++ {
+		if _, err := store.RegisterLoginFailure(context.Background(), identifier, now, auth.LoginFailureThreshold); err != nil {
+			t.Fatalf("registrar el fallo %d de %q: %v", i, identifier, err)
+		}
+	}
+}
+
+// loginFailures reads the counter the gate keeps for identifier, 0 when the row is
+// gone: the observable effect of a clear is that this number changed.
+func loginFailures(t *testing.T, handle *sql.DB, identifier string) int {
+	t.Helper()
+
+	var count int
+	query := `SELECT COALESCE((SELECT failures FROM login_attempts WHERE identifier = ?), 0)`
+	if err := handle.QueryRow(query, identifier).Scan(&count); err != nil {
+		t.Fatalf("leer los intentos de %q: %v", identifier, err)
+	}
+	return count
+}
+
+// TestClearLoginAttempts pins the operator's exit from a sustained denial
+// (`setup --clear-login-attempts=<identificador>`): the wiring the feature doc only
+// covered with a manual run. It deletes exactly the state of the key the gate uses,
+// reports how many failures it forgot, and refuses every invocation that must not
+// write.
+func TestClearLoginAttempts(t *testing.T) {
+	cases := []struct {
+		name string
+
+		args []string
+		// seed is the number of failures the account carries before the command.
+		seed int
+
+		wantErr    bool
+		wantOutput string
+		// wantRemaining is the counter the row must hold afterwards (0 when the row
+		// must be gone).
+		wantRemaining int
+	}{
+		{
+			name:       "borra los intentos y dice cuántos olvidó",
+			args:       []string{"--clear-login-attempts=cleared@example.com"},
+			seed:       6,
+			wantOutput: "se borraron 6 intentos fallidos",
+		},
+		{
+			name:       "una cuenta sin intentos no es un error",
+			args:       []string{"--clear-login-attempts=cleared@example.com"},
+			wantOutput: "no tenía intentos de login registrados",
+		},
+		{
+			name:          "un identificador vacío se rechaza",
+			args:          []string{"--clear-login-attempts="},
+			seed:          6,
+			wantErr:       true,
+			wantRemaining: 6,
+		},
+		{
+			name:          "el uso combinado con --business-name se rechaza sin tocar la base",
+			args:          []string{"--clear-login-attempts=cleared@example.com", "--business-name", "Taller Kike"},
+			seed:          6,
+			wantErr:       true,
+			wantRemaining: 6,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "crm.db")
+			t.Setenv(db.EnvPath, path)
+			handle := openSetupDB(t, path)
+			if tc.seed > 0 {
+				seedLoginFailures(t, handle, "cleared@example.com", tc.seed)
+			}
+
+			var out strings.Builder
+			err := runSetup(tc.args, &out)
+			if tc.wantErr && err == nil {
+				t.Fatalf("runSetup(%v) = nil error; se esperaba el rechazo", tc.args)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("runSetup(%v) error inesperado: %v", tc.args, err)
+			}
+			if tc.wantOutput != "" && !strings.Contains(out.String(), tc.wantOutput) {
+				t.Fatalf("la salida no contiene %q:\n%s", tc.wantOutput, out.String())
+			}
+			if got := loginFailures(t, handle, "cleared@example.com"); got != tc.wantRemaining {
+				t.Fatalf("intentos restantes de la cuenta = %d, se esperaban %d", got, tc.wantRemaining)
+			}
+		})
+	}
+}
+
+// TestClearLoginAttemptsUsesTheSameSpellingAsTheGate pins the single-key invariant:
+// the unlock folds the submitted spelling exactly like the gate does, clears only
+// that account, and reports the normalized key — the same one the operator must
+// later search for.
+func TestClearLoginAttemptsUsesTheSameSpellingAsTheGate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crm.db")
+	t.Setenv(db.EnvPath, path)
+	handle := openSetupDB(t, path)
+	seedLoginFailures(t, handle, "cleared@example.com", 6)
+	seedLoginFailures(t, handle, "other@example.com", 3)
+
+	var out strings.Builder
+	err := runSetup([]string{"--clear-login-attempts", "  CLEARED@Example.COM  "}, &out)
+	if err != nil {
+		t.Fatalf("runSetup() error inesperado: %v", err)
+	}
+
+	if got := loginFailures(t, handle, "cleared@example.com"); got != 0 {
+		t.Fatalf("intentos de cleared@example.com = %d, se esperaba 0", got)
+	}
+	if got := loginFailures(t, handle, "other@example.com"); got != 3 {
+		t.Fatalf("intentos de other@example.com = %d, se esperaba 3 (no se toca otra cuenta)", got)
+	}
+	if !strings.Contains(out.String(), "cleared@example.com") {
+		t.Fatalf("la confirmación no nombra la clave normalizada:\n%s", out.String())
+	}
+}
+
+// TestClearLoginAttemptsRefusesAMissingDatabase pins R4-002: a mistyped path must
+// not become a brand-new migrated database that reports "nothing to clear". The
+// command fails closed and leaves the filesystem exactly as it found it.
+func TestClearLoginAttemptsRefusesAMissingDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crm.db")
+	t.Setenv(db.EnvPath, path)
+
+	err := runSetup([]string{"--clear-login-attempts=cleared@example.com"}, io.Discard)
+	if err == nil {
+		t.Fatal("runSetup() = nil; un path sin base debe fallar cerrado")
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Fatalf("el error no nombra el path que se intentó usar: %v", err)
+	}
+	if !strings.Contains(err.Error(), db.EnvPath) {
+		t.Fatalf("el error no nombra %s, la variable que resuelve el path: %v", db.EnvPath, err)
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("se creó una base en %q: el flag debía fallar antes de abrirla (stat: %v)", path, statErr)
+	}
 }
