@@ -1,0 +1,23 @@
+---
+// Build-only page of the design layer (odd/tasks/internal-panel.md, C1 and C8 item 5).
+//
+// It declares NO servable route: the panel's routes are Go's (internal/web). Its single
+// job is to make the bundler emit exactly one stylesheet from the tokens of
+// `design/system.md`, which is what `internal/webassets` resolves by glob and what every
+// document links. Delete it only together with that resolution rule.
+import "../styles/panel.css";
+---
+
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Capa de diseño del panel</title>
+  </head>
+  <body>
+    <p>
+      Este documento no se sirve. Astro compila desde acá la hoja de estilos del panel;
+      cada pantalla la renderiza Go.
+    </p>
+  </body>
+</html>
