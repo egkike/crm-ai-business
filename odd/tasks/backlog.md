@@ -36,10 +36,11 @@
 | R4-001 (review-a66bc54473160a48) | Con la escalera como única regla, un atacante que falla una vez por ventana mantiene al identificador en denegación indefinida (RF13 prohíbe el lock-out permanente); las salidas son un login exitoso o el comando del operador, y hoy no hay handler que llame al gate | **T2** — al conectar el handler: emitir la alerta de `SustainedThrottle` y documentar la receta del operador en el README de instalación. Decisión del owner registrada en L15 |
 | R4-003 (review-a66bc54473160a48) | `SustainedThrottle` no tiene consumidor: no hay alerta, log ni camino del panel que lo lea, así que la observabilidad en la que se apoya el diseño no se produce en ningún lugar | **T2** — es la razón por la que la señal existe; hasta que el handler la consuma, un ataque sostenido pasa sin reportarse |
 
-## Aceptados (28)
+## Aceptados (29)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
+| NFD-gate-key (verificador S-B) | Una grafía Unicode no canónica (NFD) de una dirección que existe crea una fila propia en `login_attempts`: la clave del gate pliega con `strings.ToLower` de Go (Unicode, sin normalizar NFC/NFD) mientras `accounts` matchea con `lower()` de SQLite (ASCII). Medido: cuatro grafías de la misma cuenta dieron una sola fila; la NFD dio una segunda | **Aceptada** — inerte para fuerza bruta (la resolución falla antes de argon2) y acotada por el CHECK de 320, misma familia que la tolerancia ya declarada en L13/L14. Se revisa si el panel se expone más allá de loopback con varias cuentas |
 | R1-port-range (review-15ebf00d81654095) | `resolvePort` accepts ports < 1024 | **No action** — loopback dev skeleton; acceptable, revisit if the listener ever binds non-loopback |
 | R3-003 (review-15ebf00d81654095) | `go.mod` pins go 1.27.4 (fine-grained) — CI toolchain resolution dependency | **Monitor** — first CI run green (run 45884152670); no action |
 | R1-001 (review-10f6baa897a67c71) | pr-gate.yml: non-numeric guard now exit 1 — fail-closed accepted, spurious red at worst | **No action** — accepted design (sweep review) |
