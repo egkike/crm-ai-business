@@ -267,3 +267,17 @@ un cambio acá toca la superficie de entrega, por eso el work unit lleva self-te
   test de comentario puro no dispare, así que el valor llega a la extracción quote-aware y se
   testea su contenido `# x`): el advisory es impreciso en la prosa, la detección pinneada es real
   y el doc lo cita verbatim según el canon.
+- **L21** — **Falso positivo del ban estructural §5 sobre código Go (S-B, 2026-12-05).** El guard
+  marca toda línea cuya clave termina en `token` y cuyo valor no es un placeholder, y **no distingue
+  un `.env` de un statement Go**. `token = base64.RawURLEncoding.EncodeToString(raw)` en
+  `sessionToken` de `internal/application/usecase/login.go` hizo fallar el check requerido `ci` del
+  PR #173: la variable local se llamaba `token` y se asignaba a una expresión.
+  - **Resolución: se renombra el local, no se debilita el guard.** `mintSessionToken` devuelve
+    `minted` y el digest se calcula en `sessionTokenHash`; el porqué queda escrito en el código.
+    Enseñarle al guard a excluir `.go` habría abierto el mismo agujero que existe para cerrar (un
+    token literal *puede* vivir en código fuente).
+  - **Regla para el futuro**: un identificador Go que termine en `token` y se asigne a algo que no
+    sea `${VAR}`/`$VAR`/`<...>` va a fallar el scan. Nombrarlo distinto es más barato que cambiar el
+    guard. Si se quisiera excluir el lenguaje, el cambio exige actualizar la matriz de
+    `test-scan-forbidden-identifiers.sh` y no debe hacerse en silencio dentro de una unidad de otra
+    materia.

@@ -142,6 +142,18 @@ var (
 	ErrIdentifierTaken          = domain.ErrIdentifierTaken
 )
 
+// The panel login's SHAPE codes (F4 T2 S-B, RF13). Born here for the reason the alert codes
+// above give: what they reject is the CALL — an empty address, a password over
+// auth.MaxPasswordLen — not an invariant of an entity that could phrase it. There are two
+// instead of one so the form marks the wrong field without parsing the sentence.
+const (
+	// CodeInvalidLoginEmail: the address is empty or over the RFC 5321 maximum.
+	CodeInvalidLoginEmail ErrorCode = "invalid_login_email"
+
+	// CodeInvalidLoginPassword: the password is empty or over auth.MaxPasswordLen.
+	CodeInvalidLoginPassword ErrorCode = "invalid_login_password"
+)
+
 // newSemanticError phrases a rejection whose text depends on the offending
 // input. It delegates to the single constructor the domain owns.
 func newSemanticError(code ErrorCode, message string) error {

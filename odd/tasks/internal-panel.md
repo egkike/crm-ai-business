@@ -195,6 +195,15 @@ declarado: revela que esa cuenta existe, en un panel detrás de loopback y de un
 - **Plural del throttled**: `en 1 segundo` / `en N segundos`, nunca `en 1 segundos`.
 - **`Failures`** se muestra sólo como ayuda del campo (`intento 3 de 5`). `SustainedThrottle`
 **nunca** llega a la pantalla: es señal de log y alerta (C9).
+- **La forma la normaliza el transporte, una sola vez**: el handler recorta espacios del email
+antes de llamar a `Authenticate`, que resuelve exactamente lo que recibe (C4 paso 3). Sin ese
+recorte, ` owner@example.com ` no resuelve, cuesta un intento y responde «credenciales
+incorrectas» por un espacio de más. El caso de uso no trimea: una sola grafía de normalización,
+en el borde.
+- **El intento que llega al umbral todavía responde `rejected`; el que viene responde
+`throttled`**. Es el criterio de RF13 al pie de la letra (`PRD:571-572`: dados 5 fallos, el 6.º
+intento recibe backoff), y evita que la persona vea «esperá 30 s» sobre un intento que el gate
+todavía no negó.
 
 ### C4 — Orden del handler de `POST /login` (una sola secuencia)
 
@@ -604,3 +613,43 @@ intento (C3/C4).
     autenticaba nada (la única sentencia que autentica filtra `expires_at > now`), y el
     whitespace de `revoked_at` no podía guardarse por SQL directo (el `CHECK` del esquema lo
     rechaza). Ambas quedaron igualmente cerradas por contrato, no por suerte.
+- **L20** — **S-B entregado** (`usecase.Login`: el orden de C4, la sesión y el token). Nueve escenarios
+  sobre SQLite real con reloj inyectado, y la prueba que más importa es la del **orden**: con el gate
+  cerrado y un hash ilegible, el resultado es `throttled` y no `hash_unreadable` — si el gate corriera
+  después de argon2, saldría el otro estado. El writer trianguló con tres mutaciones observadas y
+  revertidas: mover el gate después de la verificación, guardar el token en claro en la fila, y
+  quitar el reset del gate tras un login exitoso.
+  - **Desviación deliberada del handoff del padre**: usa la interfaz `Clock` del paquete
+    (`internal/application/usecase/clock.go`, «one clock for the use cases») en lugar de
+    `func() time.Time`, para no introducir una segunda forma de reloj. Misma aridad y mismo
+    fail-closed.
+  - **Decisión: la forma la normaliza el transporte** (ver C3). El caso de uso resuelve exactamente
+    lo que recibe; el handler de S-C recorta el email una sola vez.
+  - **Decisión: el intento umbral responde `rejected`, el siguiente `throttled`** — RF13 al pie de
+    la letra (`PRD:571-572`).
+  - **Códigos de forma al registro**: los dos códigos nuevos viven en `usecase/errors.go`, junto a
+    `CodeInvalidAlert` y por la misma razón (rechazan la LLAMADA, no un invariante de entidad); el
+    padre los movió desde `login.go`, donde el writer los había declarado con una nota cruzada.
+  - **Tamaño**: 837 líneas (326 de implementación + 511 de tests) contra las ~250 que estimaba C10.
+    Son nueve escenarios a ~55 líneas con fixture; el corte honesto sería separar los dos tests de
+    falla de puerto, que igual obligaría a dos PRs del mismo archivo. Se entrega como una unidad y
+    se declara acá, no se recorta borrando aserciones.
+- **L21** — **Verificador independiente de S-B (`Risk: item 2`): PASS**, sin findings que corregir. Probó
+  con sondas propias inyectadas por `go test -overlay` (árbol intacto): el **orden del gate con números**
+  —gate cerrado y contraseña *correcta* responde `throttled` en 46,6 µs contra 76,6 ms del camino con
+  argon2, 1719× y cero sesiones escritas—; token de 43 caracteres que decodifica a 32 bytes, **sólo**
+  sha256 en la fila y ninguna de las siete columnas con el token; una sola clave por cuenta con cuatro
+  grafías, y la inexistente plegada; hash ilegible/NULL sin gastar intento frente a
+  desconocida/incorrecta/inactiva gastando exactamente uno con el mismo estado; sesión con ventana
+  exacta de 12 h y frontera `expires_at == now` rechazada; las cuatro sentencias de C3 con su código de
+  campo y cero filas de gate; y `gopls` confirmando que el único consumidor de `Login`/`NewLogin`/
+  `LoginResult` es la suite del propio paquete.
+  - **Disposición de las dos observaciones**: (1) una grafía **NFD** de una dirección existente crea una
+    fila propia en `login_attempts` — **aceptada** y anotada en el backlog, inerte porque la resolución
+    falla antes de argon2 y acotada por el CHECK de 320; (2) el reset de la escalera ocurre antes de
+    `CreateSession` — **correcto por diseño** (C4 paso 11: sólo se alcanza con contraseña ya
+    verificada), sin cambio.
+  - **Lo que el test commiteado no observa y la sonda sí**: con el fixture de hash NULL, la prueba de
+    orden no ejercita argon2 para hashes legibles. El orden queda probado por la sonda de 1719×; se deja
+    así porque el fixture NULL es el caso del operador y agregar un hash real duplicaría el escenario de
+    éxito.
