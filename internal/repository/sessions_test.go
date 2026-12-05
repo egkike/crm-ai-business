@@ -284,6 +284,64 @@ func TestTouchSession(t *testing.T) {
 	}
 }
 
+// TestTouchSessionDoesNotMoveLastSeenBackwards pins R3-3: the activity stamp is
+// MONOTONIC. Two requests of the same browser can reach the panel out of order, and a
+// stale instant that overwrote last_seen_at would rewind the inactivity window the
+// panel authenticates with (an idle session looking fresh, or a fresh one looking
+// idle). An older — or equal — instant is a no-op.
+//
+// It is a no-op and NOT an unauthenticated request: the port reserves found=false for
+// "there is no active session any more", so a stale clock must still answer true.
+func TestTouchSessionDoesNotMoveLastSeenBackwards(t *testing.T) {
+	handle := openDB(t)
+	sessions := newSessionsOf(t, handle)
+	ctx := context.Background()
+	accountID := uuid(712)
+	seedAccount(t, handle, account{id: accountID, email: "monotonia@example.com", role: "staff", active: true, name: "Staff"})
+
+	stored := "2026-01-01T11:50:00.000Z"
+	if _, err := sessions.CreateSession(ctx, sessionFixture(uuid(713), accountID, "token-monotono",
+		sessionCreated, sessionExpires, stored)); err != nil {
+		t.Fatalf("CreateSession() error inesperado: %v", err)
+	}
+
+	// readSeen answers the stored last_seen_at through the public read.
+	readSeen := func(t *testing.T) string {
+		t.Helper()
+		found, ok, err := sessions.FindSessionByTokenHash(ctx, hashToken("token-monotono"), sessionNow)
+		if err != nil {
+			t.Fatalf("FindSessionByTokenHash() error inesperado: %v", err)
+		}
+		if !ok {
+			t.Fatal("la sesión debía seguir activa")
+		}
+		return found.LastSeenAt
+	}
+
+	for _, earlier := range []string{"2026-01-01T11:45:00.000Z", stored} {
+		ok, err := sessions.TouchSession(ctx, uuid(713), earlier)
+		if err != nil {
+			t.Fatalf("TouchSession(%q) error inesperado: %v", earlier, err)
+		}
+		if !ok {
+			t.Fatalf("TouchSession(%q) respondió que la sesión no está activa: un instante viejo no desautentica", earlier)
+		}
+		if got := readSeen(t); got != stored {
+			t.Fatalf("last_seen_at = %q tras tocar con %q, se esperaba que siguiera en %q", got, earlier, stored)
+		}
+	}
+
+	newer := "2026-01-01T11:59:00.000Z"
+	if ok, err := sessions.TouchSession(ctx, uuid(713), newer); err != nil {
+		t.Fatalf("TouchSession(%q) error inesperado: %v", newer, err)
+	} else if !ok {
+		t.Fatalf("TouchSession(%q) debía tocar la sesión activa", newer)
+	}
+	if got := readSeen(t); got != newer {
+		t.Fatalf("last_seen_at = %q tras tocar con un instante posterior, se esperaba %q", got, newer)
+	}
+}
+
 // TestRevokeAccountSessions pins the RF13 operation the role matrix needs: every
 // active session of ONE account is revoked, the count says how many were, and no
 // other account is touched.
@@ -508,6 +566,44 @@ func TestCreateSessionRefusesANonCanonicalInstant(t *testing.T) {
 	}
 }
 
+// TestCreateSessionRefusesAnAlreadyRevokedSession pins R3-1: a session that arrives with
+// a revocation instant is REJECTED, never inserted. The insert writes no revoked_at, so
+// accepting it would store an active row while the caller believed it had stored a
+// revoked one — a credential the operator thinks is gone and the panel still honours.
+func TestCreateSessionRefusesAnAlreadyRevokedSession(t *testing.T) {
+	handle := openDB(t)
+	sessions := newSessionsOf(t, handle)
+	ctx := context.Background()
+	accountID := uuid(714)
+	seedAccount(t, handle, account{id: accountID, email: "revocada-al-nacer@example.com", role: "admin", active: true, name: "Admin"})
+
+	revokedOnArrival := sessionFixture(uuid(715), accountID, "token-nace-revocado",
+		sessionCreated, sessionExpires, sessionLastSeen)
+	revokedOnArrival.RevokedAt = sessionNow
+	if err := revokedOnArrival.Validate(); err != nil {
+		t.Fatalf("la fixture debe validar (revocada después de crearse): %v", err)
+	}
+
+	if _, err := sessions.CreateSession(ctx, revokedOnArrival); err == nil {
+		t.Fatal("CreateSession() aceptó una sesión con revoked_at no vacío: la fila quedaría activa aunque el llamador la creyó revocada")
+	}
+	if rows := countSessions(t, handle); rows != 0 {
+		t.Fatalf("sessions tiene %d filas tras rechazar la creación, se esperaba 0", rows)
+	}
+}
+
+// countSessions is how many session rows the database holds right now. It reads the
+// table (not the adapter) because the point is what was WRITTEN, not what a read
+// returns.
+func countSessions(t *testing.T, handle *sql.DB) int {
+	t.Helper()
+	var rows int
+	if err := handle.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&rows); err != nil {
+		t.Fatalf("contar las sesiones guardadas: %v", err)
+	}
+	return rows
+}
+
 // TestRegisterLoginFailureAnchorsTheDenialOnce pins the write the gate's sustained-denial
 // report rests on: denied_since stays empty below the threshold, is stamped with the
 // instant of the failure that REACHES it, is never moved afterwards (not later by a new
@@ -604,5 +700,64 @@ func TestRegisterLoginFailureRefusesAThresholdBelowOne(t *testing.T) {
 		t.Fatalf("LoadLoginAttempts() error inesperado: %v", err)
 	} else if found {
 		t.Fatal("un umbral rechazado no puede escribir estado")
+	}
+}
+
+// TestCreateSessionRefusesARevokedAtThatIsNotAnInstant pins the second half of R3-1: the
+// entity trims first, so a whitespace-only value reads as "not revoked". Storing it would
+// leave a session active that the caller may have meant to hand over revoked, and this
+// file gates every other instant it writes.
+func TestCreateSessionRefusesARevokedAtThatIsNotAnInstant(t *testing.T) {
+	for _, spelling := range []string{" ", "   ", "ayer"} {
+		t.Run(spelling, func(t *testing.T) {
+			handle := openDB(t)
+			sessions := newSessionsOf(t, handle)
+			seedAccount(t, handle, account{id: uuid(910), email: "admin@example.com", role: "admin", active: true, name: "Admin"})
+			before := countSessions(t, handle)
+
+			session := sessionFixture(uuid(911), uuid(910), "token-revocado-raro", sessionCreated, sessionExpires, sessionCreated)
+			session.RevokedAt = spelling
+			if _, err := sessions.CreateSession(t.Context(), session); err == nil {
+				t.Fatalf("CreateSession() aceptó revoked_at = %q; debía rechazarlo", spelling)
+			}
+			if after := countSessions(t, handle); after != before {
+				t.Fatalf("sessions tiene %d filas tras el rechazo, se esperaba %d", after, before)
+			}
+		})
+	}
+}
+
+// TestTouchSessionDoesNotReportAnExpiredSessionAsActive pins the other half of the port
+// contract: "found=false means there is no ACTIVE session any more". A session can pass
+// its absolute expiry between the read and the touch, and the panel must not answer that
+// request as live nor keep writing usage onto a dead row.
+func TestTouchSessionDoesNotReportAnExpiredSessionAsActive(t *testing.T) {
+	handle := openDB(t)
+	sessions := newSessionsOf(t, handle)
+	seedAccount(t, handle, account{id: uuid(920), email: "admin@example.com", role: "admin", active: true, name: "Admin"})
+
+	const (
+		created  = "2026-01-01T10:00:00.000Z"
+		expires  = "2026-01-01T11:00:00.000Z"
+		lastSeen = "2026-01-01T10:30:00.000Z"
+	)
+	if _, err := sessions.CreateSession(t.Context(), sessionFixture(uuid(921), uuid(920), "token-vencido", created, expires, lastSeen)); err != nil {
+		t.Fatalf("CreateSession() error inesperado: %v", err)
+	}
+
+	// Exactly at expiry: excluded, like the read that authenticates requests.
+	found, err := sessions.TouchSession(t.Context(), uuid(921), expires)
+	if err != nil {
+		t.Fatalf("TouchSession() error inesperado: %v", err)
+	}
+	if found {
+		t.Fatal("TouchSession() informó viva una sesión vencida")
+	}
+	var stored string
+	if err := handle.QueryRow(`SELECT last_seen_at FROM sessions WHERE id = ?`, uuid(921)).Scan(&stored); err != nil {
+		t.Fatalf("leer last_seen_at de la sesión vencida: %v", err)
+	}
+	if stored != lastSeen {
+		t.Fatalf("se escribió actividad en una sesión vencida: last_seen_at = %q, se esperaba %q", stored, lastSeen)
 	}
 }

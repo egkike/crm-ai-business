@@ -561,3 +561,46 @@ intento (C3/C4).
     S-C `web/` + `internal/web` + embed + wiring (~400), S-D CI web → embed (~120).
   - **Dependencia declarada**: sin T3 no hay cuenta con contraseña real; T2 se ejercita con
     fixtures sembradas (S6) y el flujo end-to-end espera a T3.
+- **L18** — **S-A entregado** (el puerto de credenciales que C4/C8 exigen, más dos deudas de sesión).
+  Contenido: `domain.CredentialStore` + `AccountCredentials` con la regla de plegado escrita en el
+  contrato (`lower(email)`, ASCII; lo que no matchea así falla cerrado) y `ErrAmbiguousCredentials`
+  como centinela, para que el login trate la ambigüedad como credenciales fallidas sin comparar
+  texto; adaptador con statement preparado y `LIMIT 2`; `CreateSession` rechaza una sesión ya
+  revocada en vez de guardarla activa; `TouchSession` escribe con predicado de monotonía y el probe
+  `activeSessionExists`, así un instante viejo es un no-op y no un deslogueo; la convención queda
+  documentada en el puerto (`R3-4`).
+  - **RED observado**: el worker lo registró (`CreateSession` aceptaba `revoked_at` no vacío;
+    `TouchSession` retrocedía `last_seen_at`) y el padre lo re-verificó en la suite, no en el reporte.
+  - **Lo que el worker no podía probar**: la rama de ambigüedad era inalcanzable con un fixture
+    normal porque el esquema tiene doble protección (`email UNIQUE` en `schema.go:351` **e** índice
+    único sobre `lower(email)` en `:369`). El padre agrega el test que la ejercita **dropeando el
+    índice** en una base de scratch: antes estaba justificada leyendo, que no es prueba.
+  - **Slice deliberado de 607 líneas** (guía ~400): puerto, adaptador y las dos deudas son la misma
+    conducta y comparten `sessions.go`, así que partirlas obligaría a dos PRs del mismo archivo. Entra
+    holgado en el presupuesto de contexto del reviewer (~3.2k líneas).
+  - **No es de este slice**: la simetría de instantes de `ExpiredAt`/`InactiveAt` (`R3-4`) queda en
+    S-B, donde se usan; acá se documentó la de `TouchSession`.
+- **L19** — **Verificador independiente de S-A (`Risk: item 2`): PASS con dos PARTIALs, y los dos
+  arreglados antes del review** (regla 8: el veredicto se espera y se dispone, no se corre el review
+  en paralelo). Probó lo que importa con sondas propias, no leyendo los tests: el statement usa un
+  placeholder y el plegado `lower(email)` coincide con el índice único del esquema (probó
+  `Owner@Example.com`, `owner@example.com`, `OWNER@EXAMPLE.COM` y una variante no ASCII que **no**
+  matchea); un `password_hash` NULL produce `auth.ErrPasswordHashUnreadable` en `VerifyPassword`, así
+  que una contraseña vacía nunca vale; la ambigüedad devuelve `ErrAmbiguousCredentials` y ninguna
+  cuenta, y confirmó que el test **ejercita la rama de verdad** (dropea el índice), no que disfraza
+  una propiedad del esquema; y que ningún consumidor se rompe porque todavía **no hay ninguno**
+  (`TouchSession`, `CreateSession` y el puerto nuevo no aparecen fuera del adaptador y sus tests).
+  - **PARTIAL 1 (arreglado)**: un `revoked_at` con contenido pero sin forma canónica —`" "`
+    incluido— pasaba porque la entidad lo trimea y lo lee como «no revocada». Ahora un valor **no
+    vacío** que no es un instante canónico se rechaza: leer como vacío algo que el llamador escribió
+    es adivinar sobre una revocación. Test: `TestCreateSessionRefusesARevokedAtThatIsNotAnInstant`
+    (tres grafías, sin fila escrita).
+  - **PARTIAL 2 (arreglado)**: `TouchSession` informaba viva una sesión **vencida pero no revocada**
+    y le escribía actividad encima, porque el predicado y el probe miraban sólo `revoked_at`. Ahora
+    ambos exigen `expires_at > seenAt`, que es la misma condición que la lectura autenticada aplica
+    (frontera `expires_at == seenAt` excluida, fail-closed): el puerto vuelve a significar lo que
+    dice. Test: `TestTouchSessionDoesNotReportAnExpiredSessionAsActive`.
+  - **Lo que el verificador juzgó y no es defecto**: escribir uso sobre una fila vencida no
+    autenticaba nada (la única sentencia que autentica filtra `expires_at > now`), y el
+    whitespace de `revoked_at` no podía guardarse por SQL directo (el `CHECK` del esquema lo
+    rechaza). Ambas quedaron igualmente cerradas por contrato, no por suerte.

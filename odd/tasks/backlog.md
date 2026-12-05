@@ -16,19 +16,18 @@
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (16)
+## Abiertos (15)
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
+| R3-001 (review-f9a5e302836219c6) | La verificación de existencia con `os.Stat` corre antes de `db.Open`: una base borrada entre el stat y el open todavía produce una base vacía migrada, y el conteo informado bajo `RegisterLoginFailure` concurrente (familia `R3-loadclearrace`) sigue sin verificarse | **Unidad que toque `clearLoginAttempts`** — el impacto observable se limita a una ventana rara iniciada por el operador, y `R3-loadclearrace` ya está aceptada como documentación de la ventana |
 | R3-001 (review-2a037ca5bc407acf) | Los artboards de acceso traen credenciales precargadas y el `role="alert"` de «5 intentos fallidos» fijo en el primer render: el mock muestra jerarquía, no comportamiento, y copiar su markup sin cablear estado daría una pantalla con error falso permanente | **T2** — el login real sólo muestra la alerta después de fallas reales, y el contrato de rate-limit/backoff se prueba contra el gate, no contra el mock |
 | R3-002 (review-2a037ca5bc407acf) | Los dos mocks de acceso hard-codean el aviso de backoff, así que no prueban reintento ni espera; el número de intentos y el reloj tienen un solo dueño (`internal/auth/throttle.go`) | **T2** — asertar externamente que la alerta aparece sólo tras fallas reales y con el `Retry-After` que emite el gate |
 | R3-003 (review-2a037ca5bc407acf) | El board no tiene confirmación al pasar a Resuelto, una transición que **notifica al cliente**; la fila de confirmación destructiva de `design/system.md` habla de acciones destructivas, no de transiciones con efecto externo | **T4** — confirmación explícita (nombre de la transición y su consecuencia) en toda transición que emita notificación al cliente, no sólo en las destructivas |
 | R3-001 (review-c678ffaf1e71ea84) | `design/internal-panel/handoffs.json` guarda **un** artboard «chosen» mientras la decisión fue una por pantalla (`01` para el acceso, `02` para el board): un consumidor que lea sólo ese archivo puede tomar la elección de una pantalla como la decisión completa | **T2/T4** — la fuente de verdad es L10 de `odd/tasks/internal-panel.md`; `handoffs.json` es estado de la herramienta y no se lee como decisión |
 | R1-throttle-identifier-normalization (review-68f3ef68636ecdaa) | El backoff se clavea por el identificador crudo que recibe; el adaptador no normaliza (el port dice que lo hace el gate). Un llamador futuro que pase la grafía cruda partiría el estado de una misma cuenta entre variantes de mayúsculas y debilitaría el gate | **T2** — el handler de login clavea el gate **sobre la cuenta resuelta**, no sobre una segunda grafía (misma familia que `R1-001` de T1b) |
 | R1-token-hash-unsalted (review-68f3ef68636ecdaa) | El token de sesión se guarda como sha256 hex sin sal; es correcto **sólo** si el token es de alta entropía, y el CHECK `length 32..128` del esquema no la exige | **T2** — mintar el token con CSPRNG de 32 bytes y guardar sólo su sha256; el test tiene que fijar el largo del digest |
-| R3-1 (review-68f3ef68636ecdaa) | `CreateSession` descarta en silencio un `RevokedAt` no vacío: el INSERT no incluye `revoked_at`, así que una entidad revocada se guarda como **activa**. El daño está acotado porque la función devuelve la fila como quedó guardada, pero contradice al llamador que validó | **Próxima unidad de código** — rechazar la escritura (o incluir la columna) y pinneado con test; es deuda real, no cosmética |
 | R3-2 (review-68f3ef68636ecdaa) | La tabla `login_attempts` se clavea por el identificador crudo: el índice único crearía una fila por grafía y el throttle se saltaría cambiando mayúsculas, mientras `accounts` matchea por `lower(email)` | **T2** — la normalización tiene que ser una sola, en un solo lugar, y el gate debe recibir la clave ya resuelta |
-| R3-3 (review-68f3ef68636ecdaa) | `TouchSession` acepta cualquier instante canónico, incluso uno **anterior** al `last_seen_at` actual (el UPDATE no tiene predicado de monotonía), así que un sello viejo o replicado puede retroceder el ancla de inactividad y estirar la ventana | **T2** — predicado `AND last_seen_at < ?` en el UPDATE (o SET condicionado) y su test; se decide junto con el throttle de escritura por request |
 | R3-4 (review-68f3ef68636ecdaa) | Asimetría de convenciones: `ExpiredAt`/`InactiveAt` aceptan un `now` tolerante mientras el almacenamiento exige la forma canónica; la comparación sigue siendo correcta en tiempo, pero el mismo tipo de parámetro se pasa de dos maneras | **T2** — documentar una vez la convención en la firma del puerto, no en cada implementación |
 | R3-5 (review-68f3ef68636ecdaa) | La tabla de hashes ilegibles duplica dos casos de `TestVerifyRejectsForeignParameters`; con dos suites separadas los bordes (vacío, campos de más, base64 roto, largos, cola truncada) pueden derivar | **Próxima unidad que toque `password_test.go`** — consolidar en una sola tabla sin perder ningún borde |
 | R1-001 (review-a66bc54473160a48) | Divergencia de plegado: el gate pliega con `strings.ToLower` de Go (Unicode) y `accounts` matchea `lower(email)` de SQLite (sólo ASCII). Con un local-part no ASCII, el atacante puede escribir el identificador de forma que SQLite matchee la cuenta mientras el gate clavea otra cosa | **T2** — clavear el gate sobre la cuenta resuelta; hoy la ruta falla cerrada, pero el bypass latente queda abierto para el handler |
@@ -70,12 +69,14 @@
 | R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
 | loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | **Aceptado (verificado 2026-11-29)** — el servicio no tiene logger estructurado (no hay slog/zap; `log.Printf` es la convención); la condición del advisory («si el servicio usa uno») es falsa. Se revisita cuando exista una fachada de logging |
 
-## Cerrados (128)
+## Cerrados (130)
 
-### Fixed (116)
+### Fixed (118)
 
 | ID | Evidencia |
 |---|---|
+| R3-1 (review-68f3ef68636ecdaa) | `internal/repository/sessions.go:160-166` rechaza una `Session` ya revocada en vez de insertarla activa (no escribe fila: `TestCreateSessionRefusesAnAlreadyRevokedSession` cuenta `sessions`) |
+| R3-3 (review-68f3ef68636ecdaa) | `internal/repository/sessions.go:75-84,233-256` escribe con predicado `last_seen_at < ?` y distingue por el probe `activeSessionExists` entre instante viejo (no-op, `found=true`) y sesión inactiva (`found=false`); convención documentada en el puerto (`domain/ports_session.go`) |
 | R3-missingclitest (review-a66bc54473160a48) | `cmd/server/setup_test.go` fija los cinco caminos de `--clear-login-attempts` (borra 6, sin intentos, identificador vacío, uso combinado, y la grafía `  CLEARED@Example.COM  ` → `cleared@example.com`) más el path sin base |
 | R4-002 (review-a66bc54473160a48) | `cmd/server/setup.go:155-162` verifica la existencia del archivo antes de `db.Open` y falla cerrado nombrando el path y `MCP_DB_PATH`; `TestClearLoginAttemptsRefusesAMissingDatabase` pinnea que no se crea ninguna base |
 | R3-001 (review-15ebf00d81654095) | cmd/server/main.go:145-149 filtra http.ErrServerClosed |
