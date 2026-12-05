@@ -44,6 +44,12 @@ type SessionStore interface {
 	// TouchSession records activity at seenAt. found=false means there is no active
 	// session with that id any more (revoked between the read and the write), which
 	// the caller must treat as an unauthenticated request rather than as a warning.
+	//
+	// The write is MONOTONIC: last_seen_at never moves backwards, so an instant that is
+	// not later than the stored one is a successful no-op and found stays true. Two
+	// requests of the same browser can arrive out of order, and an older stamp applied on
+	// top of a newer one would rewind the inactivity window — the panel would log a
+	// person out in the middle of a session, which is what found=false must never mean.
 	TouchSession(ctx context.Context, sessionID, seenAt string) (bool, error)
 
 	// RevokeSession revokes one session at revokedAt. found=false means it was

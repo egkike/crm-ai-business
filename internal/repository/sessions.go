@@ -65,9 +65,23 @@ VALUES (?, ?, ?, ?, ?, ?)`
 	// is stored (a column default can never disagree with what the caller gets).
 	selectSessionByID = `SELECT ` + sessionColumns + ` FROM sessions WHERE id = ?`
 
-	// touchSession records activity. Only an active session is touched: a request
-	// that arrives after a revocation must not look like usage.
-	touchSession = `UPDATE sessions SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL`
+	// touchSession records activity at seenAt. Only an active session is touched: a
+	// request that arrives after a revocation must not look like usage.
+	//
+	// The stamp is MONOTONIC (`last_seen_at < ?`): two requests of the same browser can
+	// reach the panel out of order, and an instant older than the stored one would REWIND
+	// the inactivity window — an idle session would look fresh, or a fresh one idle —
+	// while the value the panel authenticates with moves backwards. A stale instant is
+	// therefore a no-op, and the session keeps the later stamp it already had.
+	touchSession = `UPDATE sessions SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL AND last_seen_at < ?`
+
+	// activeSessionExists answers whether the session still authenticates activity at
+	// all. It is the second half of TouchSession: zero rows affected by the monotonic
+	// UPDATE means EITHER a stale instant (the session is fine and unchanged) OR a
+	// session that is no longer active, and the caller's contract distinguishes them —
+	// found=false means "this request is unauthenticated". Without this probe a clock
+	// that ran backwards by a millisecond would log the user out.
+	activeSessionExists = `SELECT 1 FROM sessions WHERE id = ? AND revoked_at IS NULL`
 
 	// revokeSession revokes one session. Revoking twice is not an error and not a
 	// second timestamp: the row keeps the instant it stopped being valid.
@@ -143,6 +157,14 @@ func (r *SessionsRepo) CreateSession(ctx context.Context, session domain.Session
 	if strings.TrimSpace(session.TokenHash) == "" {
 		return domain.Session{}, errors.New("repositorio de sesiones: la sesión no guarda el hash del token")
 	}
+	// A session that arrives already revoked is REJECTED, not inserted: the insert
+	// writes no revoked_at, so accepting it would store an active row while the caller
+	// believed it had stored a revoked one — a credential the operator thinks is gone
+	// and the panel still honours. Revoking is RevokeSession's operation, on a row that
+	// exists.
+	if session.Revoked() {
+		return domain.Session{}, fmt.Errorf("repositorio de sesiones: no se crea una sesión ya revocada (revoked_at = %q)", session.RevokedAt)
+	}
 	// The three instants are gated here like on every other write path of this file.
 	// The insert compares them as text, so a non-canonical spelling (an offset, a
 	// missing fraction, an empty string) would be stored as a different moment than
@@ -193,8 +215,10 @@ func (r *SessionsRepo) FindSessionByTokenHash(ctx context.Context, tokenHash, no
 	return session, true, nil
 }
 
-// TouchSession records activity at seenAt on an active session. found=false means
-// the session is no longer active (revoked in between, or never existed).
+// TouchSession records activity at seenAt on an active session, and never moves
+// last_seen_at backwards. found=false means the session is no longer active (revoked
+// in between, or never existed); an instant that is not later than the stored one is a
+// successful no-op, because the session still authenticates the request.
 func (r *SessionsRepo) TouchSession(ctx context.Context, sessionID, seenAt string) (bool, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return false, errors.New("repositorio de sesiones: tocar una sesión requiere su id")
@@ -203,7 +227,7 @@ func (r *SessionsRepo) TouchSession(ctx context.Context, sessionID, seenAt strin
 		return false, err
 	}
 
-	result, err := r.db.ExecContext(ctx, touchSession, seenAt, sessionID)
+	result, err := r.db.ExecContext(ctx, touchSession, seenAt, sessionID, seenAt)
 	if err != nil {
 		return false, fmt.Errorf("repositorio de sesiones: registrar la actividad de la sesión: %w", err)
 	}
@@ -211,7 +235,22 @@ func (r *SessionsRepo) TouchSession(ctx context.Context, sessionID, seenAt strin
 	if err != nil {
 		return false, fmt.Errorf("repositorio de sesiones: confirmar la actividad de la sesión: %w", err)
 	}
-	return affected > 0, nil
+	if affected > 0 {
+		return true, nil
+	}
+
+	// No row changed: the session is gone, or the instant was not later than the stored
+	// one. The probe decides which — the caller must not log a user out because two of
+	// its requests raced.
+	var active int
+	err = r.db.QueryRowContext(ctx, activeSessionExists, sessionID).Scan(&active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("repositorio de sesiones: confirmar la actividad de la sesión: %w", err)
+	}
+	return true, nil
 }
 
 // RevokeSession revokes one session at revokedAt. found=false means it was already
