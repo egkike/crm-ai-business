@@ -580,3 +580,27 @@ intento (C3/C4).
     holgado en el presupuesto de contexto del reviewer (~3.2k líneas).
   - **No es de este slice**: la simetría de instantes de `ExpiredAt`/`InactiveAt` (`R3-4`) queda en
     S-B, donde se usan; acá se documentó la de `TouchSession`.
+- **L19** — **Verificador independiente de S-A (`Risk: item 2`): PASS con dos PARTIALs, y los dos
+  arreglados antes del review** (regla 8: el veredicto se espera y se dispone, no se corre el review
+  en paralelo). Probó lo que importa con sondas propias, no leyendo los tests: el statement usa un
+  placeholder y el plegado `lower(email)` coincide con el índice único del esquema (probó
+  `Owner@Example.com`, `owner@example.com`, `OWNER@EXAMPLE.COM` y una variante no ASCII que **no**
+  matchea); un `password_hash` NULL produce `auth.ErrPasswordHashUnreadable` en `VerifyPassword`, así
+  que una contraseña vacía nunca vale; la ambigüedad devuelve `ErrAmbiguousCredentials` y ninguna
+  cuenta, y confirmó que el test **ejercita la rama de verdad** (dropea el índice), no que disfraza
+  una propiedad del esquema; y que ningún consumidor se rompe porque todavía **no hay ninguno**
+  (`TouchSession`, `CreateSession` y el puerto nuevo no aparecen fuera del adaptador y sus tests).
+  - **PARTIAL 1 (arreglado)**: un `revoked_at` con contenido pero sin forma canónica —`" "`
+    incluido— pasaba porque la entidad lo trimea y lo lee como «no revocada». Ahora un valor **no
+    vacío** que no es un instante canónico se rechaza: leer como vacío algo que el llamador escribió
+    es adivinar sobre una revocación. Test: `TestCreateSessionRefusesARevokedAtThatIsNotAnInstant`
+    (tres grafías, sin fila escrita).
+  - **PARTIAL 2 (arreglado)**: `TouchSession` informaba viva una sesión **vencida pero no revocada**
+    y le escribía actividad encima, porque el predicado y el probe miraban sólo `revoked_at`. Ahora
+    ambos exigen `expires_at > seenAt`, que es la misma condición que la lectura autenticada aplica
+    (frontera `expires_at == seenAt` excluida, fail-closed): el puerto vuelve a significar lo que
+    dice. Test: `TestTouchSessionDoesNotReportAnExpiredSessionAsActive`.
+  - **Lo que el verificador juzgó y no es defecto**: escribir uso sobre una fila vencida no
+    autenticaba nada (la única sentencia que autentica filtra `expires_at > now`), y el
+    whitespace de `revoked_at` no podía guardarse por SQL directo (el `CHECK` del esquema lo
+    rechaza). Ambas quedaron igualmente cerradas por contrato, no por suerte.

@@ -702,3 +702,62 @@ func TestRegisterLoginFailureRefusesAThresholdBelowOne(t *testing.T) {
 		t.Fatal("un umbral rechazado no puede escribir estado")
 	}
 }
+
+// TestCreateSessionRefusesARevokedAtThatIsNotAnInstant pins the second half of R3-1: the
+// entity trims first, so a whitespace-only value reads as "not revoked". Storing it would
+// leave a session active that the caller may have meant to hand over revoked, and this
+// file gates every other instant it writes.
+func TestCreateSessionRefusesARevokedAtThatIsNotAnInstant(t *testing.T) {
+	for _, spelling := range []string{" ", "   ", "ayer"} {
+		t.Run(spelling, func(t *testing.T) {
+			handle := openDB(t)
+			sessions := newSessionsOf(t, handle)
+			seedAccount(t, handle, account{id: uuid(910), email: "admin@example.com", role: "admin", active: true, name: "Admin"})
+			before := countSessions(t, handle)
+
+			session := sessionFixture(uuid(911), uuid(910), "token-revocado-raro", sessionCreated, sessionExpires, sessionCreated)
+			session.RevokedAt = spelling
+			if _, err := sessions.CreateSession(t.Context(), session); err == nil {
+				t.Fatalf("CreateSession() aceptó revoked_at = %q; debía rechazarlo", spelling)
+			}
+			if after := countSessions(t, handle); after != before {
+				t.Fatalf("sessions tiene %d filas tras el rechazo, se esperaba %d", after, before)
+			}
+		})
+	}
+}
+
+// TestTouchSessionDoesNotReportAnExpiredSessionAsActive pins the other half of the port
+// contract: "found=false means there is no ACTIVE session any more". A session can pass
+// its absolute expiry between the read and the touch, and the panel must not answer that
+// request as live nor keep writing usage onto a dead row.
+func TestTouchSessionDoesNotReportAnExpiredSessionAsActive(t *testing.T) {
+	handle := openDB(t)
+	sessions := newSessionsOf(t, handle)
+	seedAccount(t, handle, account{id: uuid(920), email: "admin@example.com", role: "admin", active: true, name: "Admin"})
+
+	const (
+		created  = "2026-01-01T10:00:00.000Z"
+		expires  = "2026-01-01T11:00:00.000Z"
+		lastSeen = "2026-01-01T10:30:00.000Z"
+	)
+	if _, err := sessions.CreateSession(t.Context(), sessionFixture(uuid(921), uuid(920), "token-vencido", created, expires, lastSeen)); err != nil {
+		t.Fatalf("CreateSession() error inesperado: %v", err)
+	}
+
+	// Exactly at expiry: excluded, like the read that authenticates requests.
+	found, err := sessions.TouchSession(t.Context(), uuid(921), expires)
+	if err != nil {
+		t.Fatalf("TouchSession() error inesperado: %v", err)
+	}
+	if found {
+		t.Fatal("TouchSession() informó viva una sesión vencida")
+	}
+	var stored string
+	if err := handle.QueryRow(`SELECT last_seen_at FROM sessions WHERE id = ?`, uuid(921)).Scan(&stored); err != nil {
+		t.Fatalf("leer last_seen_at de la sesión vencida: %v", err)
+	}
+	if stored != lastSeen {
+		t.Fatalf("se escribió actividad en una sesión vencida: last_seen_at = %q, se esperaba %q", stored, lastSeen)
+	}
+}

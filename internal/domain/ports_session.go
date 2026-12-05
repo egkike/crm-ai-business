@@ -42,8 +42,9 @@ type SessionStore interface {
 	FindSessionByTokenHash(ctx context.Context, tokenHash, now string) (Session, bool, error)
 
 	// TouchSession records activity at seenAt. found=false means there is no active
-	// session with that id any more (revoked between the read and the write), which
-	// the caller must treat as an unauthenticated request rather than as a warning.
+	// session with that id any more — revoked, or expired between the read and the write,
+	// the same two conditions the authenticated read enforces — which the caller must
+	// treat as an unauthenticated request rather than as a warning.
 	//
 	// The write is MONOTONIC: last_seen_at never moves backwards, so an instant that is
 	// not later than the stored one is a successful no-op and found stays true. Two

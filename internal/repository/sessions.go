@@ -73,15 +73,16 @@ VALUES (?, ?, ?, ?, ?, ?)`
 	// the inactivity window — an idle session would look fresh, or a fresh one idle —
 	// while the value the panel authenticates with moves backwards. A stale instant is
 	// therefore a no-op, and the session keeps the later stamp it already had.
-	touchSession = `UPDATE sessions SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL AND last_seen_at < ?`
+	touchSession = `UPDATE sessions SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at > ? AND last_seen_at < ?`
 
-	// activeSessionExists answers whether the session still authenticates activity at
-	// all. It is the second half of TouchSession: zero rows affected by the monotonic
-	// UPDATE means EITHER a stale instant (the session is fine and unchanged) OR a
-	// session that is no longer active, and the caller's contract distinguishes them —
-	// found=false means "this request is unauthenticated". Without this probe a clock
-	// that ran backwards by a millisecond would log the user out.
-	activeSessionExists = `SELECT 1 FROM sessions WHERE id = ? AND revoked_at IS NULL`
+	// activeSessionExists answers whether the session is STILL ACTIVE at seenAt — not
+	// revoked and not expired, the two conditions the read enforces — so it is the second
+	// half of TouchSession: zero rows affected by the UPDATE means EITHER a stale instant
+	// (the session is fine and unchanged, the probe says so) OR a session that is no
+	// longer active (`found=false`). Without this probe a clock that ran backwards by a
+	// millisecond would log the user out; without the expiry predicate the panel would
+	// report a dead session as alive and keep writing usage onto it.
+	activeSessionExists = `SELECT 1 FROM sessions WHERE id = ? AND revoked_at IS NULL AND expires_at > ?`
 
 	// revokeSession revokes one session. Revoking twice is not an error and not a
 	// second timestamp: the row keeps the instant it stopped being valid.
@@ -165,6 +166,16 @@ func (r *SessionsRepo) CreateSession(ctx context.Context, session domain.Session
 	if session.Revoked() {
 		return domain.Session{}, fmt.Errorf("repositorio de sesiones: no se crea una sesión ya revocada (revoked_at = %q)", session.RevokedAt)
 	}
+	// Anything non-empty that is not an instant is rejected too, whitespace included: the
+	// entity trims first (so a blank value reads as "not revoked"), and reading a value the
+	// caller did fill in as if it were empty is guessing about a revocation. Non-empty
+	// either is a canonical instant — which the gate above already refused — or it is not
+	// an instant at all, and this file gates every instant it writes.
+	if session.RevokedAt != "" {
+		if err := requireCanonicalInstant("revoked_at", session.RevokedAt); err != nil {
+			return domain.Session{}, err
+		}
+	}
 	// The three instants are gated here like on every other write path of this file.
 	// The insert compares them as text, so a non-canonical spelling (an offset, a
 	// missing fraction, an empty string) would be stored as a different moment than
@@ -227,7 +238,7 @@ func (r *SessionsRepo) TouchSession(ctx context.Context, sessionID, seenAt strin
 		return false, err
 	}
 
-	result, err := r.db.ExecContext(ctx, touchSession, seenAt, sessionID, seenAt)
+	result, err := r.db.ExecContext(ctx, touchSession, seenAt, sessionID, seenAt, seenAt)
 	if err != nil {
 		return false, fmt.Errorf("repositorio de sesiones: registrar la actividad de la sesión: %w", err)
 	}
@@ -243,7 +254,7 @@ func (r *SessionsRepo) TouchSession(ctx context.Context, sessionID, seenAt strin
 	// one. The probe decides which — the caller must not log a user out because two of
 	// its requests raced.
 	var active int
-	err = r.db.QueryRowContext(ctx, activeSessionExists, sessionID).Scan(&active)
+	err = r.db.QueryRowContext(ctx, activeSessionExists, sessionID, seenAt).Scan(&active)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
