@@ -109,9 +109,9 @@ nunca son claves foráneas.)*
 |---|---|---|---|---|
 | D1 | S1–S7 (transversal) | sistema de diseño mínimo: tokens (color, tipografía, espaciado, radios), shell con navegación y componentes base (tabla, formulario con error en español, badge de estado, vacío, carga, confirmación destructiva) en `design/internal-panel/` y fijado en este doc | inline | `design/system.md` + `design/system.html` (L11) |
 | D2 | S1–S7 (transversal) | dos direcciones visuales HTML de login y board; el owner elige una y queda como referencia de implementación | inline | `ceacc18` (#156) — **elegida por el owner: 01 + 02** (L10). 906 líneas en un solo slice, **deliberado**: A y B son alternativas que se comparan juntas, y separarlas en dos PRs obligaría a juzgar una dirección sin su contraparte |
-| T1 | S1 | esquema y dominio de sesiones: migración v9 `sessions` (hash del token, cuenta, expiración, inactividad), port + adaptador, argon2id (hash/verify) y gate de rate-limit/backoff con sus números documentados | inline | — |
-| T1b | S1 | **desbloqueo del operador** (L15): tool MCP `clear_login_attempts` Owner-only que borra el estado del gate de un identificador, porque un lock-out sostenido se resuelve con una acción del operador y el chat sigue funcionando cuando el panel está trabado. Es requisito de RF13 ("no lock-out permanente"), no un extra | inline | — |
-| T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`) | inline | — |
+| T1 (T1a) | S1 | esquema y dominio de sesiones: migración v9 `sessions` (hash del token, cuenta, expiración, inactividad), port + adaptador, argon2id (hash/verify) y el primitivo del gate con sus números documentados | inline | `49cf41f` (#161) |
+| T1b | S1 | gate de login completo (escalera como única regla, sin fail-open), `SustainedThrottle` como observabilidad y la **salida real del operador**: `usecase.LockoutAdmin` + `setup --clear-login-attempts` con la misma normalización que el gate (L16). El tool MCP `clear_login_attempts` **sale de F4**: queda como mejora de canal opcional, porque la salida del operador ya existe sin panel ni chat | inline | `2b1c84e` (#163) |
+| T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`). **Contrato fijado en `## Contrato — C1–C12`** (render, estados con sus mensajes exactos, orden del handler, cookie, CSRF, sliceo) | inline | — |
 | T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) y la **revisión PRD 1.15** (reescribe la frase de «único paso de terminal» de RF18 y corrige el typo «resuelvable», L8) | inline | — |
 | T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | — |
 | T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | — |
@@ -119,6 +119,208 @@ nunca son claves foráneas.)*
 | T7 | S8 | `merge_clients` desde el panel (Owner/Admin) con re-point transaccional de FKs, más el aviso de transferencia de identificadores que pide el advisory aceptado `R1-enabled-shadow` (`odd/tasks/backlog.md:39`) | inline | — |
 | T8 | S5 | reportes base de F4: dashboard operativo y tendencia semanal según L6; el export CSV/JSON queda en F5 como declara la prioridad del RF | inline | — |
 | T9 | S7 | docs (`docs/demo.md` §F4, `docs/pairing.md` con el `setup --create-owner` real) + DoD de F4 verificado end-to-end + cierre de la fase | inline | — |
+
+## Contrato — pantalla de acceso y handler (T2)
+
+Fijado **antes** de escribir Astro o Go: la lección de T1 fue que un contrato sin números se
+rechaza dos veces (L15–L16). Lo que no esté acá no entra en la unidad sin una línea nueva de Log.
+
+### C1 — Quién renderiza cada documento (decisión)
+
+**El documento HTML lo renderiza Go** (`html/template` desde `internal/web`). **Astro compila la
+capa de diseño**: `web/` produce `web/dist` con el CSS de Tailwind sobre los tokens de
+`design/system.md` y las islas TypeScript que cada pantalla necesite; ese `dist` se embebe con
+`go:embed` en `internal/webassets` y se sirve junto al HTML en `127.0.0.1:3002`.
+
+Por qué, con el costo medido y no como preferencia:
+
+1. Un build **estático** no puede emitir el campo oculto de CSRF ni el mensaje de error en
+español: el token lo emite el servidor por request, y completarlo desde JS rompería «cero JS
+donde no hace falta» (`AGENTS.md`), dejaría el campo de seguridad a merced del cliente y pondría
+el error de formulario —lo único que le dice a la persona qué hacer— dentro de una isla.
+2. La sesión y la inactividad se deciden **por request** (`Session.ActiveAt` es del dominio): una
+página estática no puede elegir entre servir el formulario o redirigir.
+3. Sin runtime Node en producción no hay SSR de Astro: las únicas salidas son render en Go o
+cirugía de strings sobre HTML ya construido, y la segunda es el código «clever» que el repo
+prohíbe.
+
+**Alternativa rechazada y registrada**: Astro como dueño del markup, con islas que rellenan CSRF
+y errores desde JSON. Vuelve sobre la mesa sólo si el owner prefiere el markup en Astro y acepta
+el costo en JS y en CSP.
+
+Consecuencia: `web/` **no define rutas servibles**; define estilos, tokens e islas. Cada pantalla
+nueva (T4–T8) suma plantillas en `internal/web/templates/` y, si necesita interacción, una isla en
+`web/src/islands/`.
+
+### C2 — Rutas, métodos y códigos (alcance de T2)
+
+| Ruta | Método | Sin sesión | Con sesión |
+|---|---|---|---|
+| `/login` | GET | 200 formulario (emite cookie CSRF si falta) | 303 `/` |
+| `/login` | POST | 200 re-render con alerta (credenciales) · 429 + `Retry-After` (throttled) · 403 (CSRF inválido) · 303 `/` + cookie (éxito) | 303 `/` |
+| `/logout` | POST | 303 `/login` (idempotente) | revoca la sesión → 303 `/login` |
+| `/` | GET | 303 `/login` | 200 página mínima de sesión activa; el board es T4 y esta ruta es lo que prueba que la sesión se sostiene |
+| `/assets/*` | GET | 200 desde `internal/webassets` (los tokens y la isla del login no llevan sesión) | igual |
+| cualquier otra | GET | 404 en español | 404 |
+
+`/logout` es **POST siempre**: un cambio de estado que un enlace o un prefetch pueden disparar es
+un defecto. `GET /logout` responde 405.
+
+### C3 — Estados y mensajes (texto exacto, español, voseo)
+
+| Estado | Disparador | HTTP | Mensaje visible | ¿Consume intento? |
+|---|---|---|---|---|
+| formulario limpio | `GET /login` | 200 | — | no |
+| email vacío | campo vacío | 200 | `el email no puede estar vacío.` | no |
+| email demasiado largo | > 320 caracteres, antes del gate (L13) | 200 | `el email es demasiado largo.` | no |
+| contraseña vacía | campo vacío | 200 | `la contraseña no puede estar vacía.` | no |
+| contraseña demasiado larga | `ErrPasswordTooLong` | 200 | `la contraseña es demasiado larga.` | no |
+| credenciales incorrectas | cuenta inexistente, contraseña incorrecta o cuenta desactivada | 200 | `el email o la contraseña no son correctos.` | sí |
+| throttled | `LoginGate.Allowed == false` | 429 + `Retry-After` redondeado hacia arriba (L13) | `demasiados intentos seguidos. volvé a intentar en N segundos.` | no (no se verifica nada) |
+| hash ilegible | `password_hash` NULL o `ErrPasswordHashUnreadable` | 200 | `no pudimos validar la contraseña guardada. avisá al dueño del negocio.` | **no** (falla de operador, L14) + línea de log |
+| CSRF inválido | campo ≠ cookie | 403 | `la página venció. recargá e intentá de nuevo.` | no |
+| sesión vencida o revocada | la lectura activa no devuelve fila | 303 `/login` | en el formulario: `tu sesión venció. volvé a iniciar sesión.` | no |
+| éxito | credenciales correctas y cuenta activa | 303 `/` | — | resetea la escalera |
+
+Lo que el contrato fija y no se negocia por comodidad:
+
+- **Un solo mensaje para credenciales**: cuenta inexistente, contraseña incorrecta y cuenta
+desactivada son indistinguibles en pantalla — no hay enumeración de cuentas desde el panel. El
+gate sí distingue: consume un intento en los tres casos.
+- **Hash ilegible no es credencial incorrecta** (L13/L14): se registra, se rechaza el login y **no**
+consume un intento, así el operador que rompió el hash no se bloquea a sí mismo reintentando. El
+mensaje es distinto porque quien puede arreglarlo es el dueño, y decir «credenciales incorrectas»
+sobre una cuenta que existe manda al operador a buscar el problema donde no está. Costo aceptado y
+declarado: revela que esa cuenta existe, en un panel detrás de loopback y de un único negocio.
+- **Plural del throttled**: `en 1 segundo` / `en N segundos`, nunca `en 1 segundos`.
+- **`Failures`** se muestra sólo como ayuda del campo (`intento 3 de 5`). `SustainedThrottle`
+**nunca** llega a la pantalla: es señal de log y alerta (C9).
+
+### C4 — Orden del handler de `POST /login` (una sola secuencia)
+
+1. Verificar CSRF (cookie vs campo oculto) → 403 si difiere, sin ningún efecto posterior.
+2. Validar forma: email no vacío y ≤ 320; contraseña no vacía y no demasiado larga.
+3. **Resolver la cuenta** por email (`lower(email) = lower(?)`, plegado ASCII de SQLite).
+4. **Clave del gate = `accounts.email` resuelto**; sin cuenta, `auth.NormalizeLoginIdentifier(submitted)`.
+Una sola grafía por cuenta: la del registro. Cierra `R1-001`, `R1-throttle-identifier-normalization`
+y `R3-2` de un golpe.
+5. `LoginThrottle.Check(clave, now)` **antes** de tocar argon2: un identificador throttled no gasta
+64 MiB (L13).
+6. `!Allowed` → 429 + `Retry-After` + alerta; **no** se verifica la contraseña y **no** se registra
+un intento nuevo (el fallo ya está contado y re-anclarlo es lo que producía el lock-out de L15).
+7. Cuenta con `password_hash` NULL o ilegible → log + mensaje de hash ilegible, sin `RecordFailure`.
+8. Cuenta inexistente → `RecordFailure` + mensaje genérico, sin ejecutar verificación (no hay hash
+contra el cual comparar).
+9. Cuenta inactiva → `RecordFailure` + mensaje genérico, sin argon2.
+10. `VerifyPassword(hash, contraseña)`; `ErrPasswordMismatch` → `RecordFailure` + mensaje genérico.
+11. Éxito → `RecordSuccess`, mintear la sesión, `Set-Cookie`, rotar el CSRF, 303 `/`.
+
+La secuencia vive en un caso de uso (`usecase.Login`); el handler sólo traduce forma → caso de uso
+→ estado HTTP. RBAC no aplica en T2 (todavía no hay rol autenticado); la matriz de L4 entra en T4.
+
+### C5 — Sesión, token y cookie
+
+- Token: **32 bytes de `crypto/rand`**, base64url sin padding (43 caracteres) para la cookie; en la
+DB sólo su **sha256 hex** (64 caracteres, dentro del `CHECK (length BETWEEN 32 AND 128)` de la
+migración v9). El token en claro vive entre el minteo y el `Set-Cookie` y no se guarda en ningún
+otro lado (L13, `R1-token-hash-unsalted`).
+- Cookie `crm_panel_session`: `HttpOnly`, `SameSite=Strict`, `Path=/`, `Max-Age =
+SessionAbsoluteTTL` (12 h), `Secure` salvo `Host` `127.0.0.1`/`localhost` (L3).
+- Por request de documento: leer cookie → `FindSessionByTokenHash(sha256hex, now)` (un solo
+statement que ya exige cuenta activa) → si está activa, `TouchSession` **con predicado de
+monotonía** (`AND last_seen_at < ?`, paga `R3-3`) y sólo en documentos, nunca en `/assets/*`.
+- Logout: `RevokeSession(id, now)`; la cookie se vence en la misma respuesta.
+- Instantes: siempre `domain.InstantLayout`; el adaptador rechaza otra forma en vez de almacenarla
+(L13).
+
+### C6 — CSRF double-submit
+
+- Cookie `crm_panel_csrf`: 32 bytes base64url, `HttpOnly` (el campo lo escribe Go, así que no hace
+falta que JS lo lea), `SameSite=Strict`, `Path=/`, `Secure` salvo loopback, `Max-Age` 12 h. Se emite
+en el `GET /login` que no la trae.
+- Todo `POST` de cambio de estado compara el campo oculto `csrf` con la cookie en tiempo constante;
+si difiere: 403 y **ningún** efecto (ni gate, ni sesión, ni lectura de almacén).
+- Se **rota en el login exitoso**: sin rotación, un token viejo filtrado vale para la sesión nueva.
+- Alcance honesto: un XSS derrota el double-submit; por eso el CSP de C7 es la primera línea, no un
+adorno.
+
+### C7 — Middleware y cabeceras
+
+- `internal/web/middleware.go`: `withSession` (documento sin sesión → 303 `/login`; endpoints de API
+futuros → 401), `withCSRF`, `withSecurityHeaders`.
+- Cabeceras en toda respuesta del panel: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: no-referrer`, `Cache-Control: no-store` en documentos, y
+`Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self';
+script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`.
+- Los assets llevan cache larga e inmutable (nombre con hash de Astro): son estáticos y no
+transportan estado.
+
+### C8 — Piezas que hoy no existen (T2 las crea)
+
+Verificado sobre el árbol, no supuesto: no hay `internal/web`, `internal/webassets`, `web/` ni un
+solo `go:embed`; tampoco caso de uso de login, ni lectura de `accounts` con `password_hash`
+(`CallerLookup` es el camino de canal y nunca lo selecciona); y `SessionsRepo` /
+`LoginAttemptsRepo` existen y están testeados pero **inalcanzables** desde el composition root.
+
+1. `internal/domain/ports_credentials.go`: puerto `CredentialStore` con
+`FindCredentialsByEmail(ctx, email) (AccountCredentials, bool, error)` y su entidad (`AccountID`,
+`Email`, `DisplayName`, `Role`, `IsActive`, `PasswordHash`). Es una lectura de credenciales, no un
+segundo camino de identidad: `X-Caller-Id` sigue resolviendo por canal con `CallerLookup`.
+2. `internal/repository/credentials.go`: un statement preparado con `LIMIT 2` para poder
+**rechazar la ambigüedad** en vez de elegir una fila.
+3. `internal/application/usecase/login.go`: `usecase.Login` con `Authenticate(ctx, email, password)
+(LoginResult, error)`; `LoginResult` lleva el estado (`authenticated` / `rejected` / `throttled` /
+`hash_unreadable`), el token minteado, `RetryAfter` y `Failures`. Los errores quedan para fallas de
+infraestructura; los estados son negocio y no se comunican como error.
+4. `internal/web`: handlers, plantillas `html/template` embebidas desde `internal/web/templates/`,
+middleware de C7 y helpers de cookie. Tests con `httptest` siguiendo
+`internal/mcp/helpers_test.go:289` y las tablas de `internal/mcp/register_client_test.go:124`.
+5. `web/`: Astro + Tailwind + TS strict, con `design/system.md` como única fuente de tokens, un
+`panel.css` que los declare, y `web/src/islands/` vacío hasta que una pantalla lo pida.
+6. `internal/webassets`: `//go:embed all:webdist` con un `webdist/.gitkeep` **versionado** (el
+contenido generado sigue ignorado) para que el paquete compile antes del primer build de web.
+7. Composition root: `PANEL_PORT` con default **3002** (espejo de `MCP_PORT`), segundo servidor
+siempre en `127.0.0.1`, compartiendo `errCh` y el apagado ordenado de `cmd/server/main.go:81`; más el
+wiring real de `SessionsRepo`, `LoginAttemptsRepo`, `auth.NewLoginThrottle`,
+`usecase.NewLockoutAdmin` y `usecase.NewLogin`.
+
+### C9 — Observabilidad del throttle sostenido
+
+`SustainedThrottle` **no** cambia ningún permiso (L15): se registra con `log.Printf` —prefijo
+distinguible, identificador enmascarado con la convención de PII y minutos de denegación— porque no
+hay logger estructurado (L6). Eso es la parte de código de `R4-001` y `R4-003`; la alerta de negocio
+y la receta del operador quedan documentadas en T9, y hasta entonces la salida es
+`setup --clear-login-attempts` (L16).
+
+### C10 — Corte en slices (presupuesto del reviewer, no comodidad)
+
+| Slice | Contenido | Líneas estimadas |
+|---|---|---|
+| **S-A** | Puerto `CredentialStore` + adaptador + tests; `R3-1` (`CreateSession` rechaza `RevokedAt` no vacío) y `R3-3` (monotonía de `TouchSession`) con sus tests | ~180 |
+| **S-B** | `usecase.Login` con el orden de C4, token CSPRNG + sha256, y tests de la secuencia: throttled no toca argon2, hash ilegible no consume intento, cuenta desactivada no autentica, clave sobre la cuenta resuelta | ~250 |
+| **S-C** | `web/` (Astro + Tailwind + TS strict), `internal/web` (handlers, plantillas, middleware, cabeceras), `internal/webassets`, segundo servidor y wiring; tests `httptest` de C2 y C3 | ~400 |
+| **S-D** | Step de CI `pnpm --dir web build` → embed → `go build` (R5, `PRD:900`), `.gitignore` de `web/dist`, documentación de la convención | ~120 |
+
+Cada slice es una unidad de review con su receipt. S-C es el techo: si crece, se parte por
+preocupación (middleware+cabeceras / login+logout) **antes** de mandarlo, no después.
+
+### C11 — Obligaciones heredadas de T1 (checklist de esta unidad)
+
+- [ ] Token CSPRNG de 32 bytes; sólo sha256 en la base (C5).
+- [ ] Instantes siempre en `domain.InstantLayout`, en todo camino nuevo (C5).
+- [ ] Email ≤ 320 **antes** del gate (C3/C4).
+- [ ] `Retry-After` redondeado hacia arriba (C3).
+- [ ] `password_hash` NULL o ilegible = falla de operador, no credencial incorrecta, y no consume
+intento (C3/C4).
+- [ ] `Check` del gate **antes** de `VerifyPassword` (C4).
+- [ ] Gate claveado sobre la cuenta resuelta (C4).
+- [ ] `R3-4`: documentar una vez la convención de instantes en la firma del puerto.
+
+### C12 — Lo que T2 **no** hace
+
+- No `setup --create-owner` (T3): el login se ejercita con fixtures sembradas (S6).
+- No el tool MCP `clear_login_attempts` (opcional, L16).
+- No board ni settings (T4–T8); no TOTP (Could); no export ni gráficos (T8).
 
 ## Log
 
@@ -340,3 +542,22 @@ nunca son claves foráneas.)*
     `owner@example.com`), el mensaje «no tenía intentos de login registrados», el **exit 1** para un
     identificador vacío y el **rechazo del uso combinado** con `--business-name` antes de abrir la
     base.
+- **L17** — **T2 abierto con el contrato primero, y el bookkeeping de T1 cerrado.** El hand-off de
+  cierre (obs `1886`) pedía fijar el contrato antes de tocar Astro; queda en `## Contrato — C1–C12`,
+  escrito sobre evidencia leída y no supuesta: el árbol **no tiene** `internal/web`,
+  `internal/webassets`, `web/` ni un solo `go:embed`; no existe caso de uso de login, ni lectura de
+  `accounts` que traiga `password_hash` (`CallerLookup` lo omite por diseño), y `SessionsRepo` /
+  `LoginAttemptsRepo` sólo aparecen en tests, fuera del composition root.
+  - **Decisión C1 (quién renderiza)**: el documento HTML lo renderiza **Go**; Astro compila la capa
+    de diseño. La razón es dura y medible, no de gusto: un build estático no puede emitir el campo
+    oculto de CSRF ni el mensaje de error server-side, y la sesión se decide por request. La
+    alternativa (Astro dueño del markup, islas rellenando CSRF y errores) queda registrada como
+    rechazada y es reversible por el owner antes del primer slice de código.
+  - **Bookkeeping pagado en esta unidad**: celdas `Commit` de **T1 = `49cf41f` (#161)** y **T1b =
+    `2b1c84e` (#163)**; y la fila de T1b deja de declararse «requisito de RF13», porque L16 degradó
+    el tool MCP `clear_login_attempts` a mejora de canal opcional: la salida del operador ya existe
+    como `setup --clear-login-attempts`.
+  - **Sliceo**: S-A puerto + adaptador + dos deudas del backlog (~180), S-B `usecase.Login` (~250),
+    S-C `web/` + `internal/web` + embed + wiring (~400), S-D CI web → embed (~120).
+  - **Dependencia declarada**: sin T3 no hay cuenta con contraseña real; T2 se ejercita con
+    fixtures sembradas (S6) y el flujo end-to-end espera a T3.
