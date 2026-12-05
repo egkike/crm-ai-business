@@ -195,6 +195,15 @@ declarado: revela que esa cuenta existe, en un panel detrás de loopback y de un
 - **Plural del throttled**: `en 1 segundo` / `en N segundos`, nunca `en 1 segundos`.
 - **`Failures`** se muestra sólo como ayuda del campo (`intento 3 de 5`). `SustainedThrottle`
 **nunca** llega a la pantalla: es señal de log y alerta (C9).
+- **La forma la normaliza el transporte, una sola vez**: el handler recorta espacios del email
+antes de llamar a `Authenticate`, que resuelve exactamente lo que recibe (C4 paso 3). Sin ese
+recorte, ` owner@example.com ` no resuelve, cuesta un intento y responde «credenciales
+incorrectas» por un espacio de más. El caso de uso no trimea: una sola grafía de normalización,
+en el borde.
+- **El intento que llega al umbral todavía responde `rejected`; el que viene responde
+`throttled`**. Es el criterio de RF13 al pie de la letra (`PRD:571-572`: dados 5 fallos, el 6.º
+intento recibe backoff), y evita que la persona vea «esperá 30 s» sobre un intento que el gate
+todavía no negó.
 
 ### C4 — Orden del handler de `POST /login` (una sola secuencia)
 
@@ -604,3 +613,24 @@ intento (C3/C4).
     autenticaba nada (la única sentencia que autentica filtra `expires_at > now`), y el
     whitespace de `revoked_at` no podía guardarse por SQL directo (el `CHECK` del esquema lo
     rechaza). Ambas quedaron igualmente cerradas por contrato, no por suerte.
+- **L20** — **S-B entregado** (`usecase.Login`: el orden de C4, la sesión y el token). Nueve escenarios
+  sobre SQLite real con reloj inyectado, y la prueba que más importa es la del **orden**: con el gate
+  cerrado y un hash ilegible, el resultado es `throttled` y no `hash_unreadable` — si el gate corriera
+  después de argon2, saldría el otro estado. El writer trianguló con tres mutaciones observadas y
+  revertidas: mover el gate después de la verificación, guardar el token en claro en la fila, y
+  quitar el reset del gate tras un login exitoso.
+  - **Desviación deliberada del handoff del padre**: usa la interfaz `Clock` del paquete
+    (`internal/application/usecase/clock.go`, «one clock for the use cases») en lugar de
+    `func() time.Time`, para no introducir una segunda forma de reloj. Misma aridad y mismo
+    fail-closed.
+  - **Decisión: la forma la normaliza el transporte** (ver C3). El caso de uso resuelve exactamente
+    lo que recibe; el handler de S-C recorta el email una sola vez.
+  - **Decisión: el intento umbral responde `rejected`, el siguiente `throttled`** — RF13 al pie de
+    la letra (`PRD:571-572`).
+  - **Códigos de forma al registro**: los dos códigos nuevos viven en `usecase/errors.go`, junto a
+    `CodeInvalidAlert` y por la misma razón (rechazan la LLAMADA, no un invariante de entidad); el
+    padre los movió desde `login.go`, donde el writer los había declarado con una nota cruzada.
+  - **Tamaño**: 837 líneas (326 de implementación + 511 de tests) contra las ~250 que estimaba C10.
+    Son nueve escenarios a ~55 líneas con fixture; el corte honesto sería separar los dos tests de
+    falla de puerto, que igual obligaría a dos PRs del mismo archivo. Se entrega como una unidad y
+    se declara acá, no se recorta borrando aserciones.
