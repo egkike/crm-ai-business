@@ -566,6 +566,60 @@ func TestRunSetupCreateOwnerValidatesBeforeCreatingTheDatabase(t *testing.T) {
 	}
 }
 
+// TestRunSetupCreateOwnerFalseCreatesNothing pins R3-001: `--create-owner=false` used to be
+// indistinguishable from `--create-owner`, because the path was chosen by the presence of the
+// flag and not by its value — an operator writing `=false` got an Owner anyway, and the
+// --password-stdin requirement with it. The value now decides, so the Owner flags that
+// accompany a false flag are refused as strays and nothing reaches the filesystem.
+func TestRunSetupCreateOwnerFalseCreatesNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crm.db")
+	t.Setenv(db.EnvPath, path)
+
+	args := []string{
+		"--create-owner=false",
+		"--phone=+5491155500001",
+		"--email=dueno@example.com",
+		"--password-stdin",
+	}
+	err := runSetup(args, strings.NewReader(ownerFixturePassword+"\n"), io.Discard)
+	if err == nil {
+		t.Fatal("runSetup(--create-owner=false ...) = nil error; =false no pide el alta del Owner")
+	}
+	// The refusal has to name the rule, not fall through to "falta --timezone": a silent
+	// acceptance of the Owner flags is what would turn the typo into an account.
+	if !strings.Contains(err.Error(), "solo tiene sentido junto con --create-owner") {
+		t.Fatalf("el rechazo no dice que los flags del Owner sobran sin el alta: %v", err)
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("se creó una base en %q: --create-owner=false no debe escribir nada (stat: %v)", path, statErr)
+	}
+}
+
+// TestRunSetupCreateOwnerRejectsAPasswordWithALineBreak pins R3-002: readPassword kept only the
+// first line of stdin, so a secret the operator pasted with an embedded newline was truncated in
+// silence, passed validation, and the account was created with a prefix of what was typed. The
+// stream must now prove it carried nothing else, and the refusal happens before the database is
+// resolved, so no file appears.
+func TestRunSetupCreateOwnerRejectsAPasswordWithALineBreak(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crm.db")
+	t.Setenv(db.EnvPath, path)
+
+	stdin := strings.NewReader(ownerFixturePassword + "\nresto-de-la-clave\n")
+	err := runSetup(createOwnerArgs(), stdin, io.Discard)
+	if err == nil {
+		t.Fatal("runSetup() con dos líneas en la entrada estándar = nil error; la contraseña se truncaría")
+	}
+	if !strings.Contains(err.Error(), "salto") {
+		t.Fatalf("el rechazo no explica que la contraseña no puede tener saltos de línea: %v", err)
+	}
+	if !strings.Contains(err.Error(), "nada") {
+		t.Fatalf("el rechazo no dice que no se escribió nada: %v", err)
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("se creó una base en %q: la entrada inválida se rechaza antes de abrirla (stat: %v)", path, statErr)
+	}
+}
+
 // TestRunSetupCreateOwnerRunsAlone pins the subcommand exclusivity: --create-owner with the
 // timezone flags is a typo, not a two-in-one, and it writes neither a file nor output.
 func TestRunSetupCreateOwnerRunsAlone(t *testing.T) {

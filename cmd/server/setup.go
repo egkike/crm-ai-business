@@ -94,9 +94,11 @@ func runSetup(args []string, stdin io.Reader, out io.Writer) error {
 	timezone := flags.String("timezone", "", "zona horaria IANA del negocio")
 	businessName := flags.String("business-name", "", "nombre del negocio, solo al crear el perfil")
 	clearTarget := flags.String("clear-login-attempts", "", "identificador del login cuyo estado del gate se borra")
-	// The Bool flag is registered but its value is not read: the subcommand's presence is
-	// what selects the path, and `flags.Visit` below is where that presence is decided.
-	flags.Bool("create-owner", false, "crea la cuenta Owner del producto")
+	// The flag is bound, not just registered: the Owner path is selected by the VALUE the
+	// operator wrote and never by the flag's presence. `--create-owner=false` asks for
+	// something else than the Owner bootstrap, and treating the bare spelling of a flag as
+	// its meaning is how a `=false` creates the account it was told not to create.
+	createOwner := flags.Bool("create-owner", false, "crea la cuenta Owner del producto")
 	ownerPhone := flags.String("phone", "", "teléfono del Owner, identidad de los canales")
 	ownerEmail := flags.String("email", "", "email del Owner, identificador del login del panel")
 	ownerName := flags.String("display-name", "", "nombre visible del Owner; opcional")
@@ -122,7 +124,7 @@ func runSetup(args []string, stdin io.Reader, out io.Writer) error {
 	// The three subcommands are exclusive, and the Owner's four flags belong to
 	// --create-owner alone: a stray `--phone` on the timezone path would be silently
 	// ignored, which is the kind of typo that costs an installation.
-	if used["create-owner"] {
+	if *createOwner {
 		for _, name := range []string{"timezone", "business-name", "clear-login-attempts"} {
 			if used[name] {
 				return errors.New("setup: --create-owner se ejecuta solo, sin --timezone, --business-name ni --clear-login-attempts (no se escribió nada)")
@@ -254,6 +256,11 @@ func createOwnerAccount(phone, email, displayName string, passwordStdin bool, st
 
 // readPassword reads the Owner's password from stdin, bounded by the length the hasher
 // accepts. The command only reads: it never prompts and never echoes the credential.
+//
+// One line, and the whole stream must be that line: a password with an embedded newline used
+// to keep only its first line, so the account was created with a silent prefix of the secret
+// the operator typed. A stream that carries more is refused instead of truncated — the
+// credential is either what was written or nothing at all.
 func readPassword(stdin io.Reader) (string, error) {
 	// The limit is MaxPasswordLen+2 — the longest password the hasher accepts plus a CRLF line
 	// ending — so a stream that goes past it can only be one the use case rejects anyway;
@@ -270,6 +277,14 @@ func readPassword(stdin io.Reader) (string, error) {
 	password := strings.TrimRight(line, "\r\n")
 	if password == "" {
 		return "", errors.New("setup: la entrada estándar no trae ninguna contraseña; escribila por stdin con --password-stdin y terminá con un salto de línea (no se escribió nada)")
+	}
+	// Prove the stream ends here. One more read must answer io.EOF: a byte means the operator
+	// (or a paste) wrote another line, and keeping the first would store a prefix of the
+	// secret. Reported before the database is resolved, so nothing was written.
+	if _, err := reader.ReadByte(); err == nil {
+		return "", errors.New("setup: la contraseña no puede tener saltos de línea: la entrada estándar trae más de una línea, y guardar sólo la primera crearía la cuenta con un prefijo de lo que se escribió (no se escribió nada)")
+	} else if !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("setup: leer la contraseña de la entrada estándar: %w", err)
 	}
 	return password, nil
 }

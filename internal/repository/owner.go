@@ -60,16 +60,23 @@ func (r *OwnerRepo) CreateOwner(ctx context.Context, owner domain.OwnerRegistrat
 // mapOwnerConstraint classifies a SQLite UNIQUE violation by the constraint the message
 // names, or answers nil when err is not a UNIQUE violation.
 //
-// Matching on the message is deliberate and narrow: SQLite reports the column for a column
-// constraint (`accounts.role`, `accounts.phone`, `accounts.email`) and the index name for an
-// index over an expression (`accounts_email_lower_uniq`). Both spellings are accepted so a
-// future schema change from one to the other does not silently degrade a person-readable
-// rejection into an internal error.
+// Matching on the message is deliberate and narrow, and it needs both halves: SQLite phrases a
+// uniqueness failure as `UNIQUE constraint failed` and then names the column for a column
+// constraint (`accounts.role`, `accounts.phone`, `accounts.email`) or the index for an index
+// over an expression (`accounts_email_lower_uniq`). Both spellings are accepted so a future
+// schema change from one to the other does not silently degrade a person-readable rejection
+// into an internal error. The phrasing is required first because a column token on its own is
+// not evidence of a collision: a wrapper, a CHECK, or any other driver message that happens to
+// mention the token would otherwise be reported to the operator as one — the leak the
+// sanitization boundary this file documents exists to prevent.
 func mapOwnerConstraint(err error) error {
 	if err == nil {
 		return nil
 	}
 	text := err.Error()
+	if !strings.Contains(text, "UNIQUE constraint failed") {
+		return nil
+	}
 	switch {
 	case strings.Contains(text, "accounts_single_owner_uniq"),
 		strings.Contains(text, "accounts.role"):
