@@ -3,10 +3,13 @@
 // assets of the compiled design layer, and the middleware that decides C7's headers and
 // the session of every document.
 //
-// Scope of this slice: the transport skeleton and the GET routes of C2. The login POST,
-// logout, the CSRF verification and the forms' error states are S-C2. The use cases those
-// verbs need are wired NOW anyway (C8 item 7): a missing dependency must refuse to start
-// with a Spanish message, never panic on the first form submission.
+// Scope of this slice: the transport of C2 — the login page and its POST (C3's states, C4's
+// order), logout, the CSRF verification of C6, the Spanish refusals and the middleware that
+// decides C7's headers and the session of every document. The board and the settings screens
+// (T4-T8) add their own handlers and templates here.
+//
+// The use cases those verbs need are wired at composition (C8 item 7): a missing dependency
+// must refuse to start with a Spanish message, never panic on the first form submission.
 //
 // Boundary (AGENTS.md): handlers map the request to a use case and choose an HTTP status;
 // no business rule lives here. Two rules that look like transport and are not: the
@@ -56,7 +59,13 @@ type LoginAuthenticator interface {
 }
 
 // LockoutClearer is the operator's exit from the login gate (RF13: no permanent lock-out).
-// *usecase.LockoutAdmin satisfies it; S-C2's login state is its caller.
+// *usecase.LockoutAdmin satisfies it, and C8 item 7 wires it together with the login.
+//
+// This slice does not CALL it: L16 gave the operator a working exit without the panel
+// (`crm-ai-business setup --clear-login-attempts`), which is the one that still works when
+// the panel is the thing that is blocked, and C9's sustained-denial line only REPORTS the
+// episode. It stays wired because the composition root stops serving a panel it cannot
+// complete, and because the unlock from inside the panel is the natural next caller.
 type LockoutClearer interface {
 	Clear(ctx context.Context, identifier string) (usecase.LockoutCleared, error)
 }
@@ -85,10 +94,11 @@ type Dependencies struct {
 	// Sessions resolves the cookie of a document request (C5/C7).
 	Sessions domain.SessionStore
 
-	// Login is the authentication use case (C4). S-C2 is its caller.
+	// Login is the authentication use case (C4): C2's POST /login is its only caller.
 	Login LoginAuthenticator
 
-	// Lockout is the operator's exit from the gate (C9/L16). S-C2 is its caller.
+	// Lockout is the operator's exit from the gate (C9/L16), wired here and not yet called by
+	// a route of this slice — see LockoutClearer.
 	Lockout LockoutClearer
 
 	// Assets is the embedded design layer, plus the stylesheet resolved for it.
@@ -129,46 +139,18 @@ func NewHandler(deps Dependencies) (*Handler, error) {
 	return handler, nil
 }
 
-// routes mounts the GET surface of C2.
+// routes mounts the surface of C2.
 //
 // The method is checked INSIDE each handler instead of in the pattern (ServeMux's
 // `GET /login`): a refusal must be a Spanish document, and the mux's own 405 is a bare
 // English line with no body to style.
 func (h *Handler) routes() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.Handle("/login", h.withSession(h.handleLoginPage))
-	mux.Handle("/logout", http.HandlerFunc(h.handleLogout))
+	mux.Handle("/login", h.withSession(h.handleLogin))
+	mux.Handle("/logout", h.withSession(h.handleLogout))
 	mux.Handle(AssetsPrefix, http.HandlerFunc(h.handleAssets))
 	mux.Handle("/", h.withSession(h.handleDocument))
 	return mux
-}
-
-// handleLoginPage is GET /login (C2): the form, with a CSRF cookie minted when the request
-// arrives without one; or a 303 to / when it already carries an active session.
-//
-// It renders NO error alert on first paint (advisory R3-001): a message about a failure
-// that did not happen is false content, and the state that produces one is S-C2's.
-func (h *Handler) handleLoginPage(w http.ResponseWriter, r *http.Request, session sessionState) {
-	if !h.requireMethod(w, r, http.MethodGet) {
-		return
-	}
-	if session.Active {
-		seeOther(w, r, "/")
-		return
-	}
-
-	csrfValue, err := h.ensureCSRF(w, r)
-	if err != nil {
-		// The token is the form's security field: without it the page is not renderable.
-		log.Printf("panel: no se pudo emitir el token CSRF: %v", err)
-		h.renderError(w, http.StatusInternalServerError, msgInternal)
-		return
-	}
-
-	h.render(w, http.StatusOK, templateLogin, pageData{
-		Stylesheet: h.stylesheetURL(),
-		CSRF:       csrfValue,
-	})
 }
 
 // handleDocument is the document catch-all of C2: "/" is the session page, every other path
@@ -187,15 +169,6 @@ func (h *Handler) handleDocument(w http.ResponseWriter, r *http.Request, session
 	}
 
 	h.render(w, http.StatusOK, templateSession, pageData{Stylesheet: h.stylesheetURL()})
-}
-
-// handleLogout answers 405 to every method in this slice. C2 fixes that answer for GET
-// ("`/logout` es POST siempre: un cambio de estado que un enlace o un prefetch pueden
-// disparar es un defecto"), and the POST that revokes the session is S-C2 — the state
-// changing verbs are deliberately not in this unit.
-func (h *Handler) handleLogout(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Allow", http.MethodPost)
-	h.renderError(w, http.StatusMethodNotAllowed, msgMethodNotAllowed)
 }
 
 // handleAssets serves the compiled design layer (C2). It requires NO session: the tokens
@@ -228,20 +201,26 @@ func (h *Handler) assetNotFound(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "no encontramos ese recurso.", http.StatusNotFound)
 }
 
-// requireMethod enforces the method of a route. A mismatch is a Spanish 405 with the
+// requireMethod enforces the single method of a route. A mismatch is a Spanish 405 with the
 // allowed method declared, never an English default.
 func (h *Handler) requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 	if r.Method == method {
 		return true
 	}
-	w.Header().Set("Allow", method)
-	h.renderError(w, http.StatusMethodNotAllowed, msgMethodNotAllowed)
+	h.methodNotAllowed(w, method)
 	return false
+}
+
+// methodNotAllowed answers the Spanish 405 of C2, declaring every method the route accepts:
+// /login takes GET and POST, and a refusal that named only one of them would be wrong.
+func (h *Handler) methodNotAllowed(w http.ResponseWriter, allowed ...string) {
+	w.Header().Set("Allow", strings.Join(allowed, ", "))
+	h.renderError(w, http.StatusMethodNotAllowed, msgMethodNotAllowed)
 }
 
 // pageData is the single render carrier of the panel's documents. One struct, because the
 // templates share the head (the stylesheet link) and each one reads the fields its state
-// has: the login its CSRF field, an error its status and message.
+// has: the login its CSRF field and its refusals, an error its status and message.
 type pageData struct {
 	// Stylesheet is the URL of the compiled design layer, or empty when none was built.
 	Stylesheet string
@@ -253,6 +232,23 @@ type pageData struct {
 	// sentence the person reads.
 	Status  int
 	Message string
+
+	// Alert is the STATE-level sentence of C3, rendered with role="alert" above the form:
+	// the credentials are wrong, the panel is throttled, or the stored hash cannot be read.
+	// Empty on the first paint, because a message about a failure that did not happen is
+	// false content (advisory R3-001).
+	Alert string
+
+	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
+	// rendered next to the input that produced it, so the person knows which one to fix
+	// without parsing the sentence.
+	EmailError    string
+	PasswordError string
+
+	// EmailHelp replaces the email field's standing help when a state has something better
+	// to say there. C3 uses it for the gate's counter after a rejection ("intento 3 de 5");
+	// the password field keeps its own help, which is never replaced by an internal signal.
+	EmailHelp string
 }
 
 // render writes one document. The status is flushed before the template runs, so a

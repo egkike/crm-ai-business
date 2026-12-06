@@ -3,6 +3,7 @@ package web
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -65,8 +66,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		header.Set("Cache-Control", documentsCacheControl)
 	}
 
+	if r.Method == http.MethodHead {
+		h.serveHead(w, r)
+		return
+	}
+
 	h.mux.ServeHTTP(w, r)
 }
+
+// serveHead answers a HEAD exactly like the GET of the same URL — same status, same
+// headers, including the session and CSRF cookies — and discards the body (advisory
+// R3-001: a HEAD of a document used to be the Spanish 405).
+//
+// It normalizes the method ONCE here and discards the body, instead of teaching every
+// handler a second verb: a per-route HEAD twin would duplicate the state mapping of C3 and
+// the two copies would drift the first time a sentence changes. RFC 9110 gives HEAD the
+// same answer as GET with no body, which is exactly this alias.
+func (h *Handler) serveHead(w http.ResponseWriter, r *http.Request) {
+	get := r.Clone(r.Context())
+	get.Method = http.MethodGet
+	h.mux.ServeHTTP(&discardedBody{ResponseWriter: w}, get)
+}
+
+// discardedBody is a ResponseWriter that drops the body and keeps everything else: the
+// status and the headers the handler set are the ones the browser receives.
+type discardedBody struct {
+	http.ResponseWriter
+}
+
+// Write accepts the bytes without storing them. Answering len(p) is honest for HEAD: the
+// handler wrote them, there is simply no body on the wire.
+func (d *discardedBody) Write(p []byte) (int, error) { return len(p), nil }
 
 // documentHandler is a handler that already knows whether the request carries an active
 // session — the state withSession resolves once per document request.
@@ -78,23 +108,39 @@ type documentHandler func(w http.ResponseWriter, r *http.Request, session sessio
 // It is deliberately NOT mounted on /assets/: a stylesheet load is not a person being
 // active, and counting it would keep a session alive for a tab someone left open on a login
 // page that polls nothing.
+//
+// A store that cannot answer is NOT a logout (advisory R3-002): it renders the panel's own
+// internal-error document with a 500, because a 303 to /login would tell a person whose
+// session is perfectly valid that it expired, and would hide a broken database behind the
+// sentence of an ordinary sign-out.
 func (h *Handler) withSession(next documentHandler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next(w, r, h.resolveSession(r))
+		session, err := h.resolveSession(r)
+		if err != nil {
+			log.Printf("panel: no se pudo resolver la sesión del documento: %v", err)
+			h.renderError(w, http.StatusInternalServerError, msgInternal)
+			return
+		}
+		next(w, r, session)
 	})
 }
 
 // resolveSession answers the session of one document request.
 //
-// Every failure — no cookie, unknown token, revoked, expired, idle, a store that cannot
-// answer, a session that died between the read and the activity write — is the SAME
-// answer: not authenticated. The panel must not tell a stranger which of them happened (C5:
-// "las tres reclusiones son indistinguibles a propósito"), and the documents that need a
-// session already answer 303 to /login for all of them.
-func (h *Handler) resolveSession(r *http.Request) sessionState {
+// It separates the two families of outcome C7 and C5 need apart:
+//
+//   - a session that does not authenticate — no cookie, unknown token, revoked, expired,
+//     idle, or one that died between the read and the activity write — is sessionState{},
+//     with NO error. The panel must not tell a stranger which of them happened (C5: "las
+//     tres reclusiones son indistinguibles a propósito"), and the documents that need a
+//     session answer 303 to /login for all of them.
+//   - the store could not be read or written: that is an ERROR, not a verdict. It is an
+//     operator problem (advisory R3-002), so withSession answers 500 instead of inventing a
+//     logout.
+func (h *Handler) resolveSession(r *http.Request) (sessionState, error) {
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
-		return sessionState{}
+		return sessionState{}, nil
 	}
 
 	// One clock read for the whole request: the read and the activity write must judge and
@@ -103,11 +149,10 @@ func (h *Handler) resolveSession(r *http.Request) sessionState {
 
 	session, found, err := h.deps.Sessions.FindSessionByTokenHash(r.Context(), digestToken(cookie.Value), now)
 	if err != nil {
-		log.Printf("panel: no se pudo resolver la sesión presentada: %v", err)
-		return sessionState{}
+		return sessionState{}, fmt.Errorf("resolver la sesión presentada: %w", err)
 	}
 	if !found || !session.ActiveAt(now) {
-		return sessionState{}
+		return sessionState{}, nil
 	}
 
 	// The activity write is monotonic (TouchSession never moves last_seen_at backwards) and
@@ -115,14 +160,13 @@ func (h *Handler) resolveSession(r *http.Request) sessionState {
 	// the request is unauthenticated, not a warning.
 	alive, err := h.deps.Sessions.TouchSession(r.Context(), session.ID, now)
 	if err != nil {
-		log.Printf("panel: no se pudo registrar la actividad de la sesión: %v", err)
-		return sessionState{}
+		return sessionState{}, fmt.Errorf("registrar la actividad de la sesión: %w", err)
 	}
 	if !alive {
-		return sessionState{}
+		return sessionState{}, nil
 	}
 
-	return sessionState{Active: true, Session: session}
+	return sessionState{Active: true, Session: session}, nil
 }
 
 // digestToken is the stored form of the session token: sha256 in lowercase hex, the only
