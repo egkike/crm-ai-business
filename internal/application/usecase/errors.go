@@ -154,6 +154,18 @@ const (
 	CodeInvalidLoginPassword ErrorCode = "invalid_login_password"
 )
 
+// The owner bootstrap's codes (F4 T3, RF18). Two instead of one because the failures have
+// different exits: a shape rejection is fixed by retyping a field, while an existing owner
+// is not a mistake — it means the bootstrap already ran and the panel owns the account from
+// then on.
+const (
+	// CodeInvalidOwner: a bootstrap field is empty, out of range or of the wrong shape.
+	CodeInvalidOwner ErrorCode = "invalid_owner_bootstrap"
+
+	// CodeOwnerAlreadyExists: the installation already has its Owner (RF18's invariant).
+	CodeOwnerAlreadyExists ErrorCode = "owner_already_exists"
+)
+
 // newSemanticError phrases a rejection whose text depends on the offending
 // input. It delegates to the single constructor the domain owns.
 func newSemanticError(code ErrorCode, message string) error {
