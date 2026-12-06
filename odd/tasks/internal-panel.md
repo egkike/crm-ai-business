@@ -49,20 +49,22 @@ las decisiones de producto de apertura están en L2–L5 y las disposiciones del
 >   gráficos simples de tendencia semanal.
 > - **Prioridad**: Must (F4 base / F5 fidelización + export)
 
-**S6 — RF18: bootstrap por CLI mínimo**
+**S6 — RF18: bootstrap por CLI mínimo** *(revisado en T3: cita el PRD v1.15, ver L29)*
 
 > **RF18: Bootstrap por CLI mínimo**
-> - **Descripción**: `crm-ai-business setup --create-owner` crea la cuenta Owner (único paso
->   de terminal del producto); el resto del setup se hace en el panel. Hasta F4 (panel), las
->   fases de desarrollo usan fixtures documentadas.
+> - **Descripción**: `crm-ai-business setup --create-owner` crea la cuenta Owner; junto con
+>   `setup --timezone` (RF10) son los dos pasos de bootstrap por terminal del producto, y el
+>   resto del setup se hace en el panel. Hasta F4 (panel), las fases de desarrollo usan
+>   fixtures documentadas.
 > - **Prioridad**: Must (F4)
 > - **Criterios de Aceptación**:
->   - [ ] Dada una DB vacía, cuando corre `setup --create-owner`, entonces la cuenta queda
->     resuelvable como `owner` por teléfono y no se puede crear un segundo owner (invariante
+>   - [ ] Dada una DB vacía, cuando corre `setup --create-owner`, entonces la cuenta se
+>     resuelve como `owner` por teléfono y no se puede crear un segundo owner (invariante
 >     single-owner heredada).
 
-*(El PRD escribe literalmente "resuelvable": se cita verbatim y el typo viaja al rider de la
-revisión 1.15 junto con la frase de "único paso de terminal" de L6.)*
+*(Citado verbatim del PRD **v1.15**. La cita anterior de este mismo `S6` decía «único paso de
+terminal del producto» y «resuelvable»: L8 ordenó la revisión 1.15 dentro de T3, y la cita vieja
+queda registrada en L29 como evidencia de qué cambió.)*
 
 **S7 — F4: entregables y Definition of Done**
 
@@ -112,7 +114,7 @@ nunca son claves foráneas.)*
 | T1 (T1a) | S1 | esquema y dominio de sesiones: migración v9 `sessions` (hash del token, cuenta, expiración, inactividad), port + adaptador, argon2id (hash/verify) y el primitivo del gate con sus números documentados | inline | `49cf41f` (#161) |
 | T1b | S1 | gate de login completo (escalera como única regla, sin fail-open), `SustainedThrottle` como observabilidad y la **salida real del operador**: `usecase.LockoutAdmin` + `setup --clear-login-attempts` con la misma normalización que el gate (L16). El tool MCP `clear_login_attempts` **sale de F4**: queda como mejora de canal opcional, porque la salida del operador ya existe sin panel ni chat | inline | `2b1c84e` (#163) |
 | T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`). **Contrato fijado en `## Contrato — C1–C12`** (render, estados con sus mensajes exactos, orden del handler, cookie, CSRF, sliceo) | inline | `S-C1` `780d5b4` (#175), `S-C2` `495f641` (#177), `S-D` ver L26 — **cerrada** |
-| T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) y la **revisión PRD 1.15** (reescribe la frase de «único paso de terminal» de RF18 y corrige el typo «resuelvable», L8) | inline | — |
+| T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) y la **revisión PRD 1.15** (reescribe la frase de «único paso de terminal» de RF18 y corrige el typo «resuelvable», L8) | inline | **cerrada** — S1 `2face09`, S2 `1eb569a`, S3 `6ccd606`, S4 `817a909`, cierre L29 (#183) |
 | T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | — |
 | T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | — |
 | T6 | S4 | settings del negocio: perfil y canales, catálogo, staff (roles, `is_bookable`, horarios), áreas y umbral de fidelización; incluye la retry-safety de `CreateArea` (backlog `R4-002`, `odd/tasks/backlog.md:47`) | inline | — |
@@ -838,3 +840,34 @@ intento (C3/C4).
     de sesión vencida a través del 303 (fila `flash-caducidad`, dueño T4).
   - **Siguiente**: **T3**, `setup --create-owner` con la revisión **PRD 1.15** dentro del mismo slice (L8):
     RF18 todavía dice «único paso de terminal» cuando ya hay dos subcomandos.
+
+**L29 — T3 entregada: `setup --create-owner` y la revisión PRD 1.15** (issue #182, PR #183, 2026-12-06)
+
+  - **La invariante single-owner vive en el esquema, no en el adaptador.** `BeginTx` de este proyecto
+    es *deferred*, así que «contar owners y después insertar» es una carrera perdible: dos bootstraps
+    concurrentes pueden leer cero y escribir dos. La migración 10 agrega
+    `CREATE UNIQUE INDEX accounts_single_owner_uniq ON accounts (role) WHERE role = 'owner'`, que
+    decide dentro de SQLite con cualquier intercalado, y ningún escritor futuro lo puede olvidar.
+    Verificado en rojo: con el predicado apuntando a `admin`, `TestSingleOwnerInvariant` falla.
+  - **`gopls` confirmó el punto de partida, no el grep**: `implementation` sobre
+    `domain.AccountDirectory` y `domain.CredentialStore` devolvió sólo `repository/callerlookup.go:55`
+    y `repository/credentials.go:36` (más sus dobles de test). Ningún `INSERT INTO accounts` existía
+    en código de producción, así que T3 abrió el primer camino de escritura de la tabla.
+  - **La contraseña entra por `--password-stdin`, nunca por argv** (un argumento queda en el historial
+    del shell y a la vista de `ps`), con `runSetup` recibiendo stdin como parámetro justamente para
+    poder probarlo. Mínimo de 12 caracteres: el login no puede imponer política sobre un campo que
+    verifica, así que la fuerza de la única credencial de la instalación se decide en el bootstrap.
+    El PRD no fija un mínimo; si el owner prefiere otro número, se cambia `ownerMinPasswordLen` y su
+    mensaje, y nada más.
+  - **El teléfono se valida con la forma que un canal puede enviar** (`^\+?[0-9]{8,15}$`) porque el
+    resolver compara `accounts.phone` byte-exacto: un número con separadores sería un Owner que ningún
+    mensaje del canal alcanza.
+  - **PRD 1.15 en el mismo slice** (L8): RF18 nombra los dos subcomandos de bootstrap documentados en
+    vez de «único paso de terminal», la casilla deja de decir «resuelvable», y el encabezado se
+    normaliza de `1.13` a `1.15` — declaraba `1.13` / `2026-11-30` mientras el historial ya tenía la
+    fila `1.14` del `2026-12-02`.
+  - **Slices**: S1 `2face09` (puerto + migración 10 + adaptador), S2 `1eb569a` (caso de uso), S3
+    `6ccd606` (CLI), S4 `817a909` (PRD + S6), y este cierre documental.
+  - **Pipeline**: `gofmt -l .` sin salida · `go vet ./...` · `go build -o /dev/null ./...` ·
+    `go test -race ./...` **ok** en los diez paquetes · guard de identificadores `clean` con el árbol
+    stageado · `pnpm --dir web build` completa.

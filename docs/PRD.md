@@ -1,9 +1,9 @@
 # PRD: CRM-AI-Business
 
-> **Estado**: Aprobado (owner, 2026-11-26) — revisión v1.13 en curso
+> **Estado**: Aprobado (owner, 2026-11-26) — revisión v1.15 en curso
 > **Owner**: Kike
-> **Versión**: 1.13
-> **Última actualización**: 2026-11-30
+> **Versión**: 1.15
+> **Última actualización**: 2026-12-06
 
 ---
 
@@ -596,13 +596,14 @@ de referencia):
 - **Prioridad**: Must (F4 base / F5 fidelización + export)
 
 **RF18: Bootstrap por CLI mínimo**
-- **Descripción**: `crm-ai-business setup --create-owner` crea la cuenta Owner (único paso
-  de terminal del producto); el resto del setup se hace en el panel. Hasta F4 (panel), las
-  fases de desarrollo usan fixtures documentadas.
+- **Descripción**: `crm-ai-business setup --create-owner` crea la cuenta Owner; junto con
+  `setup --timezone` (RF10) son los dos pasos de bootstrap por terminal del producto, y el
+  resto del setup se hace en el panel. Hasta F4 (panel), las fases de desarrollo usan
+  fixtures documentadas.
 - **Prioridad**: Must (F4)
 - **Criterios de Aceptación**:
-  - [ ] Dada una DB vacía, cuando corre `setup --create-owner`, entonces la cuenta queda
-    resuelvable como `owner` por teléfono y no se puede crear un segundo owner (invariante
+  - [ ] Dada una DB vacía, cuando corre `setup --create-owner`, entonces la cuenta se
+    resuelve como `owner` por teléfono y no se puede crear un segundo owner (invariante
     single-owner heredada).
 
 **RF19: Canales — bot interno único de Telegram**
@@ -983,4 +984,5 @@ conversacional.
 | 2026-11-26 | 1.11 | Kike (con el Gentleman) | Conocimiento de catálogo orientado al agente (pre-T4, para que el schema nazca con los campos): `catalog_items` gana `use_cases` (qué problemas resuelve — alimenta el [RESULTADO] de RF23 y el FTS) y `limitations` (qué NO cubre — honestidad pre-venta, menos reclamos); RF4 aclara que el FTS indexa description+use_cases+limitations y anota el `get_catalog_item` opcional de detalle para T7. |
 | 2026-11-27 | 1.12 | Kike (con el Gentleman) | Acceso remoto al panel: Tailcat (`github.com/tailscale/tailcat` — túneles WireGuard userspace de Tailscale, sin cuentas, root ni puertos entrantes) agregada como receta opt-in **recomendada para staff sin SSH** (§3.2, §3.3, RF21, F6, R6, §9.1); la dirección es bearer capability → la receta obliga `--allow` de claves de cliente y canal privado; evolución futura documentada: embeber la librería Go como modo de túnel del panel, condicionada al vencimiento de la asunción §3.3. |
 | 2026-11-30 | 1.13 | Kike (con el Gentleman) | **Revisión de la definición de canales (D2 corregida).** El contrato per-sender de §3.8 sigue siendo la arquitectura objetivo, pero la verificación del proyecto de referencia no la respalda: lo probado fue un `X-Caller-Id` **estático** escrito por su propia TUI en la config de Hermes (`internal/admin/hermes.go`), indistinguible del per-sender con un único emisor (self-chat). Hermes v0.23.4 no inyecta identidad por emisor en su cliente MCP (headers solo desde config + `_bearer_auth_headers`); las evoluciones upstream son `NousResearch/hermes-agent#91427` (`params._meta` con el user id de sesión) y `#136010` (metadata de transporte confiable de Telegram). Decisiones del owner (verbatim): «Inicialmente yo había pedido que usemos solo el canal de Whatsapp con el X-Caller-Id que es el que si funciona, el canal de Telegram es opcional y solo funcionaría con el Bot como el proyecto anterior. A este también agregamos el canal email» / «En el proyecto anterior mcp Si conectamos Whatsapp y lo probamos y SI funcinaba correctamente con X-Caller-Id. Luego lo desconectamos porque es mi nro personal y no queria dejarlo ahi. Detente y revisemos la definicion de canales en el PRD». Registrado: (a) **interino para F2** — el bot interno de Telegram del equipo se opera con header estático y operador único (el dueño), verificado end-to-end el 2026-11-30 (20 tools descubiertas, captura de tráfico real con `X-Caller-Id`, conversación de catálogo, allowlist endurecida); receta completa en `docs/pairing.md` §4; (b) **evolución documentada** — inyección per-sender con `request_contact` y binding por `telegram_user_id` con aprobación del Owner/Admin (D6 + Q33b); (c) **canales de clientes (WhatsApp/e-mail) condicionados al inyector per-sender** — no operables hasta entonces. Los RF no cambian: RF19 sigue siendo el objetivo y la corrección vive en la dependencia y en `docs/pairing.md`. |
+| 2026-12-06 | 1.15 | Kike (con el Gentleman) | **Bootstrap del producto corregido (F4 T3, `odd/tasks/internal-panel.md` L8).** RF18 afirmaba que `setup --create-owner` era el «único paso de terminal del producto», falso desde F3: el bootstrap documentado son **dos** subcomandos, `setup --timezone` (RF10) y `setup --create-owner` (F4). La descripción de RF18 los nombra a los dos y no cambia nada más del RF; la casilla de aceptación deja de decir «resuelvable» (no es español: la cuenta *se resuelve* por teléfono). Además se normaliza el encabezado del documento, que declaraba `1.13` / `2026-11-30` mientras este historial ya tenía la fila `1.14` del `2026-12-02`. |
 | 2026-12-02 | 1.14 | Kike (con el Gentleman) | Decisiones de producto de F3 antes de abrir la feature (RF10): (1) **duración configurable por clase de cita** con **override por ítem** — `service_min`/`onsite_min`/`delivery_min` en `business_profile` son el default y `catalog_items.duration_min` sobrescribe cuando está cargado; (2) **sin overbooking** — dos reservas activas no pueden solaparse para el mismo staff agendable, rechazo semántico y sin escritura; (3) **excepciones en ambas direcciones** — `hours_exceptions` con bloqueos y ventanas extra, disponible = `semanal ∪ extra − bloqueos` y el bloqueo gana. Criterios de RF10 ampliados de 6 a 9; §3 actualizado (business_profile, catalog_items, bookings). |
