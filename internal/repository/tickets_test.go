@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
 	"github.com/egkike/crm-ai-business/internal/db"
 	"github.com/egkike/crm-ai-business/internal/domain"
 	"github.com/egkike/crm-ai-business/internal/repository"
@@ -1543,3 +1545,262 @@ func hasString(values []string, want string) bool {
 	}
 	return false
 }
+
+// --- The two assignment writes of the board (F4 T4, internal-panel B2/B8) ---
+
+// assignmentOf reads a ticket's assignee straight from the row, so the assertions do
+// not go through the code under test.
+func assignmentOf(t *testing.T, handle *sql.DB, ticketID string) string {
+	t.Helper()
+	return queryScalar(t, handle, `SELECT COALESCE(assigned_to, '') FROM tickets WHERE id = ?`, ticketID)
+}
+
+// eventCountOf reads how many history rows a ticket has.
+func eventCountOf(t *testing.T, handle *sql.DB, ticketID string) string {
+	t.Helper()
+	return queryScalar(t, handle, `SELECT COUNT(*) FROM ticket_events WHERE ticket_id = ?`, ticketID)
+}
+
+// assignmentCommand builds the carrier the adapter writes, with the fixture instant
+// and the audited event of an assignment.
+func assignmentCommand(ticketID, assigneeID string) dto.TicketAssignment {
+	return dto.TicketAssignment{
+		TicketID:   ticketID,
+		AssigneeID: assigneeID,
+		At:         fixtureInstant,
+		Event: dto.NewTicketEvent{
+			TicketID: ticketID,
+			Actor:    assigneeID,
+			Kind:     dto.TicketEventKindAssigned,
+			Payload:  `{"assigned_to":"` + assigneeID + `"}`,
+		},
+	}
+}
+
+// TestTakeTicketWritesTheAssignmentAndItsEvent pins the take as the adapter applies
+// it: the row's assignee moves to the caller, its activity stamp is the instant the
+// use case read (never SQL's own clock) and the change is audited in the same
+// transaction (RF5).
+func TestTakeTicketWritesTheAssignmentAndItsEvent(t *testing.T) {
+	fixture := newTicketFixture(t)
+	staff := uuid(50)
+	seedStaff(t, fixture, staff, "ana")
+	ticketID := uuid(900)
+	fixture.createTicket(t, openTicket{id: ticketID, clientID: fixture.client})
+
+	applied, err := fixture.repo.TakeTicket(context.Background(), assignmentCommand(ticketID, staff))
+	if err != nil {
+		t.Fatalf("TakeTicket() error inesperado: %v", err)
+	}
+	if !applied {
+		t.Fatal("TakeTicket() = no aplicada, se esperaba la toma del ticket libre")
+	}
+
+	if got := assignmentOf(t, fixture.handle, ticketID); got != staff {
+		t.Fatalf("assigned_to = %q, se esperaba %q", got, staff)
+	}
+	if got := queryScalar(t, fixture.handle, `SELECT updated_at FROM tickets WHERE id = ?`, ticketID); got != fixtureInstant {
+		t.Fatalf("updated_at = %q, se esperaba el instante de la operación %q", got, fixtureInstant)
+	}
+	if got := eventCountOf(t, fixture.handle, ticketID); got != "2" {
+		t.Fatalf("eventos = %s, se esperaban la creación y la asignación", got)
+	}
+	record, found, err := fixture.repo.GetTicket(context.Background(), ticketID)
+	if err != nil || !found {
+		t.Fatalf("GetTicket() = (%v, %v)", found, err)
+	}
+	if record.AssignedTo != staff {
+		t.Fatalf("el ticket leído tiene assigned_to = %q, se esperaba %q", record.AssignedTo, staff)
+	}
+}
+
+// TestTakeTicketRefusesATicketAlreadyAssigned pins B8's invariant at the statement
+// level: the `assigned_to IS NULL` guard refuses the second take, nothing is written
+// (no assignee change and no event) and the adapter reports it instead of overwriting
+// the winner.
+func TestTakeTicketRefusesATicketAlreadyAssigned(t *testing.T) {
+	fixture := newTicketFixture(t)
+	first, second := uuid(50), uuid(51)
+	seedStaff(t, fixture, first, "ana")
+	seedStaff(t, fixture, second, "bruno")
+	ticketID := uuid(900)
+	fixture.createTicket(t, openTicket{id: ticketID, clientID: fixture.client})
+
+	if applied, err := fixture.repo.TakeTicket(context.Background(), assignmentCommand(ticketID, first)); err != nil || !applied {
+		t.Fatalf("primera toma = (%v, %v), se esperaba aplicada", applied, err)
+	}
+	applied, err := fixture.repo.TakeTicket(context.Background(), assignmentCommand(ticketID, second))
+	if err != nil {
+		t.Fatalf("segunda toma: error inesperado %v", err)
+	}
+	if applied {
+		t.Fatal("segunda toma aplicada: el guard assigned_to IS NULL no se respetó")
+	}
+
+	if got := assignmentOf(t, fixture.handle, ticketID); got != first {
+		t.Fatalf("assigned_to = %q, se esperaba el primero %q", got, first)
+	}
+	if got := eventCountOf(t, fixture.handle, ticketID); got != "2" {
+		t.Fatalf("eventos = %s, la toma rechazada no debe auditar nada", got)
+	}
+}
+
+// TestAssignTicketWritesTheAssignmentAndItsEvent pins the owner/admin write: the row
+// takes the chosen assignee — including a reassignment of a ticket somebody already
+// held, which is legitimate for the role — and each change is audited.
+func TestAssignTicketWritesTheAssignmentAndItsEvent(t *testing.T) {
+	fixture := newTicketFixture(t)
+	first, second := uuid(50), uuid(51)
+	seedStaff(t, fixture, first, "ana")
+	seedStaff(t, fixture, second, "bruno")
+	ticketID := uuid(900)
+	fixture.createTicket(t, openTicket{id: ticketID, clientID: fixture.client})
+
+	for index, assignee := range []string{first, second} {
+		applied, err := fixture.repo.AssignTicket(context.Background(), assignmentCommand(ticketID, assignee))
+		if err != nil {
+			t.Fatalf("AssignTicket() error inesperado: %v", err)
+		}
+		if !applied {
+			t.Fatalf("AssignTicket() paso %d = no aplicada", index)
+		}
+		if got := assignmentOf(t, fixture.handle, ticketID); got != assignee {
+			t.Fatalf("assigned_to = %q, se esperaba %q", got, assignee)
+		}
+	}
+
+	if got := eventCountOf(t, fixture.handle, ticketID); got != "3" {
+		t.Fatalf("eventos = %s, se esperaban la creación y las dos asignaciones", got)
+	}
+}
+
+// TestAssignTicketRefusesAMissingTicket pins B8's "empty assignment of a ticket that
+// does not exist is not-found, not a silent success" at the write: the statement
+// matches no row, the adapter reports it and no event is written.
+func TestAssignTicketRefusesAMissingTicket(t *testing.T) {
+	fixture := newTicketFixture(t)
+	staff := uuid(50)
+	seedStaff(t, fixture, staff, "ana")
+	missing := uuid(901)
+
+	applied, err := fixture.repo.AssignTicket(context.Background(), assignmentCommand(missing, staff))
+	if err != nil {
+		t.Fatalf("AssignTicket() error inesperado: %v", err)
+	}
+	if applied {
+		t.Fatal("AssignTicket() = aplicada para un ticket inexistente")
+	}
+	if got := eventCountOf(t, fixture.handle, missing); got != "0" {
+		t.Fatalf("eventos del ticket inexistente = %s, no se debe auditar nada", got)
+	}
+}
+
+// TestTakeTicketHasExactlyOneWinner drives the concurrent take with two goroutines
+// against the real migrated database, which is the case the guard exists for: exactly
+// one take applies, the other reports that it did not, and the stored assignee is the
+// winner's.
+//
+// The race is exercised as goroutines instead of as a statement-level test because the
+// guard's job IS the interleaving: a direct `UPDATE` would only restate the SQL. The
+// outcome is deterministic (one winner) even though the ORDER is not, and the
+// database's own busy_timeout serializes the two writes, so the test does not depend on
+// timing to pass.
+func TestTakeTicketHasExactlyOneWinner(t *testing.T) {
+	fixture := newTicketFixture(t)
+	first, second := uuid(50), uuid(51)
+	seedStaff(t, fixture, first, "ana")
+	seedStaff(t, fixture, second, "bruno")
+	ticketID := uuid(900)
+	fixture.createTicket(t, openTicket{id: ticketID, clientID: fixture.client})
+
+	commands := []dto.TicketAssignment{
+		assignmentCommand(ticketID, first),
+		assignmentCommand(ticketID, second),
+	}
+
+	type outcome struct {
+		assigneeID string
+		applied    bool
+		err        error
+	}
+	results := make(chan outcome, len(commands))
+	start := make(chan struct{})
+	var wait sync.WaitGroup
+	for _, command := range commands {
+		wait.Add(1)
+		go func(command dto.TicketAssignment) {
+			defer wait.Done()
+			<-start
+			applied, err := fixture.repo.TakeTicket(context.Background(), command)
+			results <- outcome{assigneeID: command.AssigneeID, applied: applied, err: err}
+		}(command)
+	}
+	close(start)
+	wait.Wait()
+	close(results)
+
+	winners := make([]string, 0, 1)
+	for result := range results {
+		if result.err != nil {
+			t.Fatalf("toma concurrente: error inesperado %v", result.err)
+		}
+		if result.applied {
+			winners = append(winners, result.assigneeID)
+		}
+	}
+	if len(winners) != 1 {
+		t.Fatalf("ganadores = %v, se esperaba exactamente uno", winners)
+	}
+	if got := assignmentOf(t, fixture.handle, ticketID); got != winners[0] {
+		t.Fatalf("assigned_to = %q, se esperaba el ganador %q", got, winners[0])
+	}
+	if got := eventCountOf(t, fixture.handle, ticketID); got != "2" {
+		t.Fatalf("eventos = %s, se esperaban exactamente una asignación auditada", got)
+	}
+}
+
+// TestAccountEligibility pins the read the assignment precondition is decided on: the
+// role travels verbatim, is_active is mapped strictly (only 1 means enabled) and an id
+// no row carries answers "does not exist" instead of an error.
+func TestAccountEligibility(t *testing.T) {
+	fixture := newTicketFixture(t)
+	active, inactive, clientRole := uuid(50), uuid(51), uuid(52)
+	seedAccount(t, fixture.handle, account{id: active, email: "ana@negocio.example", role: "staff", active: true, name: "ana"})
+	seedAccount(t, fixture.handle, account{id: inactive, email: "bruno@negocio.example", role: "staff", active: false, name: "bruno"})
+	seedAccount(t, fixture.handle, account{id: clientRole, email: "cliente@negocio.example", role: "client", active: true, name: "cliente"})
+
+	cases := []struct {
+		name string
+		id   string
+		want dto.AccountEligibility
+	}{
+		{name: "cuenta interna activa", id: active, want: dto.AccountEligibility{Exists: true, Role: "staff", Enabled: true}},
+		{name: "cuenta desactivada", id: inactive, want: dto.AccountEligibility{Exists: true, Role: "staff", Enabled: false}},
+		{name: "cuenta con rol cliente", id: clientRole, want: dto.AccountEligibility{Exists: true, Role: "client", Enabled: true}},
+		{name: "id inexistente", id: uuid(999), want: dto.AccountEligibility{}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got, err := fixture.repo.AccountEligibility(context.Background(), testCase.id)
+			if err != nil {
+				t.Fatalf("AccountEligibility() error inesperado: %v", err)
+			}
+			if got != testCase.want {
+				t.Fatalf("AccountEligibility(%s) = %+v, se esperaba %+v", testCase.id, got, testCase.want)
+			}
+		})
+	}
+
+	if _, err := fixture.repo.AccountEligibility(context.Background(), ""); err == nil {
+		t.Fatal("AccountEligibility(\"\") debía fallar")
+	}
+}
+
+// The adapters that serve the two ports the assignment use cases consume. The
+// composition root (cmd/server) is where this wiring lands, and it is not part of this
+// unit: the assertions keep the pair honest in the meantime, because a signature that
+// drifts here would otherwise surface as a build failure in a file nobody was editing.
+var (
+	_ usecase.TicketAreaMembership    = (*repository.AreasRepo)(nil)
+	_ usecase.TicketAssigneeDirectory = (*repository.TicketsRepo)(nil)
+)

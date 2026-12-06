@@ -58,7 +58,10 @@ import (
 //
 // It exposes the operations the use cases need and nothing else: no delete (the
 // history is append-only and a ticket is the audit anchor of everything that
-// references it) and no assignment write (taking a ticket is F2's RF9 flow).
+// references it). The two assignment writes (TakeTicket, AssignTicket) joined it in
+// F4: the panel's board takes and assigns tickets (RF9:486,
+// odd/tasks/internal-panel.md B2), and both writes are guarded statements over the
+// same row, which is what keeps them from being a read-then-write race.
 type TicketStore interface {
 	// CreateTicket inserts the ticket and its opening event in one transaction.
 	CreateTicket(ctx context.Context, ticket dto.NewTicket) error
@@ -111,6 +114,27 @@ type TicketStore interface {
 	// reopens a closed conversation.
 	AddTicketNote(ctx context.Context, note dto.TicketNoteAppend) (dto.TicketRecord, bool, error)
 
+	// TakeTicket applies the self-assignment of RF9 and appends its event in one
+	// transaction, guarded by the ticket STILL BEING UNASSIGNED.
+	//
+	// The guard is the whole point of this method: `assigned_to IS NULL` is
+	// decided inside the database, so two people pressing "tomar" on the same
+	// ticket produce exactly one winner and one applied=false — never two
+	// assignments, and never a read-then-write that could interleave. applied=false
+	// writes nothing at all (no assignment and no event) and the use case phrases
+	// it as "ya está tomado".
+	TakeTicket(ctx context.Context, assignment dto.TicketAssignment) (bool, error)
+
+	// AssignTicket applies the assignment an owner/admin chose and appends its
+	// event in one transaction, guarded by the ticket still EXISTING.
+	//
+	// found=false means no ticket carries the id, in which case nothing was
+	// written. There is no assignment-related predicate on purpose: reassigning a
+	// ticket somebody already holds is a legitimate owner/admin action (B2), and
+	// assigning it to the account that already holds it is a no-op that still
+	// audits the call instead of an error.
+	AssignTicket(ctx context.Context, assignment dto.TicketAssignment) (bool, error)
+
 	// ListTicketEvents returns a ticket's history, oldest first.
 	ListTicketEvents(ctx context.Context, ticketID string) ([]dto.TicketEventRecord, error)
 }
@@ -142,6 +166,39 @@ type AreaRotator interface {
 type ClientDirectory interface {
 	// ClientExistsByID reports whether a clients row carries this internal UUID.
 	ClientExistsByID(ctx context.Context, id string) (bool, error)
+}
+
+// TicketAreaMembership is the one question the take use case asks about areas:
+// which ones does this account belong to (RF9:486 — the staff takes "un ticket no
+// asignado de su área").
+//
+// It is the EXISTING membership read of the area surface (domain.AreaStore.
+// ListAreasByAccount), declared here as the narrow, one-method port this use case
+// actually consumes instead of the whole area store: a ticket use case that could
+// create, rename or delete an area would hold an authority it never uses. The
+// adapter that already serves the question (repository.AreasRepo) satisfies it
+// without a new statement and without a second dialect of the membership read.
+type TicketAreaMembership interface {
+	// ListAreasByAccount returns the areas accountID is a member of. An account
+	// that belongs to none answers an empty list, never an error: "you are in no
+	// area" is a business answer.
+	ListAreasByAccount(ctx context.Context, accountID string) ([]domain.Area, error)
+}
+
+// TicketAssigneeDirectory answers "may this account receive a ticket?", the
+// precondition the assignment enforces (odd/tasks/internal-panel.md B2: "asignar
+// valida que la cuenta destino sea interna y esté activa ... nunca un cliente").
+//
+// It is a port of its own instead of a method of domain.AccountDirectory because
+// the question is not existence but ASSIGNABILITY: the area assignment asks "is
+// this account real?" and an answer of "yes, but it is deactivated, or it is a
+// client role" would be a question it does not have, forced on every implementer
+// of that port. It is the same reasoning ClientDirectory documents one port above.
+type TicketAssigneeDirectory interface {
+	// AccountEligibility reports the standing of the accounts row accountID for an
+	// assignment. A row nobody carries answers dto.AccountEligibility{} (Exists
+	// false), never an error: "no such account" is a business answer.
+	AccountEligibility(ctx context.Context, accountID string) (dto.AccountEligibility, error)
 }
 
 // AlertWriter is the notification seam of the engine: the single write that turns a
@@ -310,6 +367,14 @@ var (
 	errTicketClosed error = newSemanticError(CodeTicketClosed,
 		"el ticket está cerrado: una conversación cerrada no se reabre con una nota. "+
 			"Si el cliente vuelve, se abre un ticket nuevo.")
+
+	// errTicketTaken rejects a take whose ticket somebody else already holds. It
+	// is the same rejection for the ticket the read found assigned and for the one
+	// another actor took between the read and the guarded write: in both cases the
+	// next step is the same (read the board again), so one code and one sentence
+	// serve both.
+	errTicketTaken error = newSemanticError(CodeTicketAlreadyAssigned,
+		"el ticket ya está asignado a otra persona: volvé a leer el board y elegí otro.")
 )
 
 // requireTicketReader re-asserts the permission of the ticket surface every
@@ -344,6 +409,38 @@ func requireTicketOperator(caller auth.Caller) error {
 		return nil
 	}
 	return newSemanticError(CodeRoleNotAllowed, "tu rol no permite cambiar el estado de un ticket.")
+}
+
+// The assignment classes of the ticket surface (F4 T4, odd/tasks/internal-panel.md
+// B2/B8). They are BORN beside the use cases that phrase them instead of in
+// internal/domain/errors.go, and the difference is the one the alert classes state
+// there: what they reject is a CALL about a row (a ticket somebody already took, an
+// account that may not receive one), not an invariant of an entity that could
+// validate itself. The two are separate codes because the panel fixes them
+// differently: the first sends the reader back to the board, the second sends the
+// operator back to the account it picked.
+// requireTicketTaker re-asserts the permission of taking a ticket: RF9:486 gives
+// "tomar un ticket no asignado de su área" to the internal team, so a client — and
+// a caller whose identity did not resolve, which cannot be written as the audit
+// actor of the assignment — is refused with the same rejection (fail-closed).
+func requireTicketTaker(caller auth.Caller) error {
+	if caller.Role.IsInternal() && strings.TrimSpace(caller.ID) != "" {
+		return nil
+	}
+	return newSemanticError(CodeRoleNotAllowed,
+		"tu rol no permite tomar tickets: sólo el equipo interno toma tickets del pool.")
+}
+
+// requireTicketAssigner re-asserts the permission of assigning a ticket to somebody
+// else: odd/tasks/internal-panel.md B2 reserves `asignar` to owner and admin, because
+// choosing WHO works is people management (L4: the staff's board is "de su
+// visibilidad", not gestión de personas).
+func requireTicketAssigner(caller auth.Caller) error {
+	if caller.Role.CanManageWorkflows() && strings.TrimSpace(caller.ID) != "" {
+		return nil
+	}
+	return newSemanticError(CodeRoleNotAllowed,
+		"tu rol no permite asignar el ticket a otra persona: pedíselo a un owner o a un admin.")
 }
 
 // ticketActor is the audit actor of a resolved caller: the internal UUID of its
@@ -1049,6 +1146,294 @@ func (uc *TransitionTicket) Execute(ctx context.Context, caller auth.Caller, cmd
 	return dto.TransitionTicketResult{Ticket: updated, Events: events}, nil
 }
 
+// TakeTicket is the self-assignment of RF9:486 behind the panel's `tomar`:
+// "tomar un ticket no asignado de su área".
+//
+// It is a SELF-assignment and never an assignment to a third party: RF9 gives the
+// staff the ticket it takes for itself, and L4 gives it a board "de su
+// visibilidad", not people management. That is why the carrier names no account and
+// the assignee is always ticketActor(caller).
+//
+// The preconditions, in the order they are decided (odd/tasks/internal-panel.md B2
+// "toda acción resuelve primero el ticket con la misma regla de visibilidad del
+// listado"):
+//
+//   - the caller is internal (client and unresolved roles are refused);
+//   - the ticket exists AND is inside the caller's view — a ticket assigned to
+//     somebody else is invisible to a staff caller and answers exactly like a
+//     ticket that does not exist, so the refusal never confirms it (no oracle);
+//   - the ticket is UNASSIGNED (taking one that somebody else holds is the
+//     semantic "ya está asignado" rejection);
+//   - for a staff caller, the ticket's area is one of its areas (owner/admin are
+//     not bound by membership: L4 makes them responsible for the whole business).
+//     An area-less ticket has no membership to check and is the shared pool RF8
+//     already treats as everybody's — the 'consulta' template declares no default
+//     area, and refusing it would strand those tickets forever.
+//
+// The atomicity belongs to the repository: the assignment and its event are one
+// transaction guarded by `assigned_to IS NULL`, so two people taking the same
+// ticket at the same time produce exactly one winner. The read above is what
+// phrases the rejections a person reads; the guard is what still holds when
+// somebody else takes the ticket between that read and the write.
+type TakeTicket struct {
+	tickets TicketStore
+	areas   TicketAreaMembership
+	wiring  *ticketOptions
+}
+
+// NewTakeTicket wires the use case. Both ports are fail-closed: without the store
+// there is nothing to assign, and without the membership read the RF9 area rule
+// could not be decided for a staff caller (the alternative — trusting the ticket's
+// area because it was visible — would let a staff take any unassigned ticket of any
+// area, which is exactly what the rule restricts). The clock arrives as an option
+// (see WithClock).
+func NewTakeTicket(tickets TicketStore, areas TicketAreaMembership, options ...TicketOption) (*TakeTicket, error) {
+	if tickets == nil {
+		return nil, errors.New("tickets: se requiere un TicketStore para tomar tickets")
+	}
+	if areas == nil {
+		return nil, errors.New("tickets: se requiere la pertenencia a áreas para tomar tickets")
+	}
+	wiring, err := applyTicketOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	return &TakeTicket{tickets: tickets, areas: areas, wiring: wiring}, nil
+}
+
+// Execute assigns the ticket to the caller and returns it with its history.
+func (uc *TakeTicket) Execute(ctx context.Context, caller auth.Caller, cmd dto.TakeCommand) (dto.TicketAssignmentResult, error) {
+	if err := requireTicketTaker(caller); err != nil {
+		return dto.TicketAssignmentResult{}, err
+	}
+
+	ticketID := strings.TrimSpace(cmd.TicketID)
+	if ticketID == "" {
+		return dto.TicketAssignmentResult{}, errTicketIDRequired
+	}
+
+	ticket, found, err := uc.tickets.GetTicket(ctx, ticketID)
+	if err != nil {
+		return dto.TicketAssignmentResult{}, fmt.Errorf("tickets: leer el ticket: %w", err)
+	}
+	if !found {
+		return dto.TicketAssignmentResult{}, errTicketNotFound
+	}
+
+	// B2: the action resolves the ticket with the SAME rule the board lists with, and
+	// an invisible ticket answers like an inexistent one. For a staff caller that rule
+	// is "the unassigned pool plus my own assignments", so a ticket somebody else
+	// already holds is refused here — with the not-found rejection, which is what keeps
+	// the answer from confirming that the id is a real ticket of this business.
+	visibility, err := visibilityFor(caller)
+	if err != nil {
+		return dto.TicketAssignmentResult{}, err
+	}
+	if !ticketVisibleTo(visibility, ticket) {
+		return dto.TicketAssignmentResult{}, errTicketNotFound
+	}
+
+	if ticket.AssignedTo == ticketActor(caller) {
+		// Taking what is already mine is a no-op, not an error — the same rule the
+		// assignment follows when it names the account that already holds the ticket.
+		// Reporting "ya está tomado" here would be false: nobody else took it.
+		return ticketAssignmentResult(ctx, uc.tickets, ticket.ID)
+	}
+	if ticket.AssignedTo != "" {
+		// Only an owner/admin reaches this branch (a staff's view excluded the ticket
+		// above), so the message can state the fact instead of hiding it.
+		return dto.TicketAssignmentResult{}, errTicketTaken
+	}
+
+	if err := uc.requireAreaMembership(ctx, caller, ticket); err != nil {
+		return dto.TicketAssignmentResult{}, err
+	}
+
+	payload, err := encodeTicketEventPayload(ticketAssignmentPayload{AssignedTo: ticketActor(caller)})
+	if err != nil {
+		return dto.TicketAssignmentResult{}, fmt.Errorf("tickets: tomar el ticket: %w", err)
+	}
+
+	// One clock read for the whole operation (clock.go): the activity stamp the
+	// adapter writes comes from THIS instant, never from SQL's own clock.
+	now := uc.wiring.clock.Now()
+
+	applied, err := uc.tickets.TakeTicket(ctx, dto.TicketAssignment{
+		TicketID:   ticket.ID,
+		AssigneeID: ticketActor(caller),
+		At:         canonicalInstant(now),
+		Event: dto.NewTicketEvent{
+			TicketID: ticket.ID,
+			Actor:    ticketActor(caller),
+			Kind:     dto.TicketEventKindAssigned,
+			Payload:  payload,
+		},
+	})
+	if err != nil {
+		return dto.TicketAssignmentResult{}, fmt.Errorf("tickets: tomar el ticket: %w", err)
+	}
+	if !applied {
+		// The `assigned_to IS NULL` guard refused: another actor took the ticket
+		// between the read and the write. Nothing was written.
+		return dto.TicketAssignmentResult{}, errTicketTaken
+	}
+
+	return ticketAssignmentResult(ctx, uc.tickets, ticket.ID)
+}
+
+// requireAreaMembership enforces the area half of RF9's take precondition.
+func (uc *TakeTicket) requireAreaMembership(ctx context.Context, caller auth.Caller, ticket dto.TicketRecord) error {
+	if caller.Role.CanManageWorkflows() || ticket.AreaID == "" {
+		// See the type comment: L4 leaves owner/admin responsible for the whole
+		// business ("Owner todo"), and an area-less ticket belongs to no area a
+		// membership could be checked against.
+		return nil
+	}
+
+	areas, err := uc.areas.ListAreasByAccount(ctx, ticketActor(caller))
+	if err != nil {
+		return fmt.Errorf("tickets: leer las áreas del staff: %w", err)
+	}
+	for _, area := range areas {
+		if area.ID == ticket.AreaID {
+			return nil
+		}
+	}
+	return newSemanticError(CodeRoleNotAllowed,
+		"ese ticket es de un área de la que no sos miembro: pedile a un admin que te sume al área o que lo asigne.")
+}
+
+// AssignTicket is the assignment of odd/tasks/internal-panel.md B2 behind the
+// panel's `asignar`: an owner/admin hands a ticket to any internal active account.
+//
+// The two preconditions B2 names are decided here, before anything is written: the
+// caller manages the business (staff is refused with the semantic role rejection),
+// and the target account exists, is internal and is active — a clients row, a
+// client-role account or a deactivated one is refused instead of being stored as an
+// assignee nobody can act as.
+//
+// Reassignment is allowed: an owner/admin may move a ticket from one account to
+// another, and assigning it to the account that already holds it is a no-op that
+// still audits the call (see TicketStore.AssignTicket).
+type AssignTicket struct {
+	tickets  TicketStore
+	accounts TicketAssigneeDirectory
+	wiring   *ticketOptions
+}
+
+// NewAssignTicket wires the use case. Both ports are fail-closed: without the store
+// there is nothing to assign, and without the directory the target account could only
+// be trusted by believing the caller, which is the one thing this product never does
+// (PRD §3.8). The clock arrives as an option (see WithClock).
+func NewAssignTicket(tickets TicketStore, accounts TicketAssigneeDirectory, options ...TicketOption) (*AssignTicket, error) {
+	if tickets == nil {
+		return nil, errors.New("tickets: se requiere un TicketStore para asignar tickets")
+	}
+	if accounts == nil {
+		return nil, errors.New("tickets: se requiere un directorio de cuentas para asignar tickets")
+	}
+	wiring, err := applyTicketOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	return &AssignTicket{tickets: tickets, accounts: accounts, wiring: wiring}, nil
+}
+
+// Execute assigns the ticket to the chosen account and returns it with its history.
+func (uc *AssignTicket) Execute(ctx context.Context, caller auth.Caller, cmd dto.AssignCommand) (dto.TicketAssignmentResult, error) {
+	if err := requireTicketAssigner(caller); err != nil {
+		return dto.TicketAssignmentResult{}, err
+	}
+
+	ticketID := strings.TrimSpace(cmd.TicketID)
+	if ticketID == "" {
+		return dto.TicketAssignmentResult{}, errTicketIDRequired
+	}
+
+	accountID := strings.TrimSpace(cmd.AccountID)
+	if accountID == "" {
+		return dto.TicketAssignmentResult{}, newSemanticError(CodeInvalidTicket,
+			"indicá la cuenta del equipo que va a recibir el ticket.")
+	}
+
+	eligibility, err := uc.accounts.AccountEligibility(ctx, accountID)
+	if err != nil {
+		return dto.TicketAssignmentResult{}, fmt.Errorf("tickets: verificar la cuenta destino: %w", err)
+	}
+	if !eligibility.Exists {
+		return dto.TicketAssignmentResult{}, newSemanticError(CodeAccountNotFound,
+			"no existe una cuenta con ese identificador.")
+	}
+	// The role is mapped here, at the boundary that knows auth: an unrecognized
+	// stored value is not internal (fail-closed), and 'client' is refused with the
+	// rest — a clients row can never be an assignee of the team's queue.
+	if !auth.Role(eligibility.Role).IsInternal() || !eligibility.Enabled {
+		return dto.TicketAssignmentResult{}, newSemanticError(CodeAccountNotAssignable,
+			"esa cuenta no puede recibir el ticket: la cuenta destino tiene que ser interna y estar activa. Elegí otra de la lista.")
+	}
+
+	payload, err := encodeTicketEventPayload(ticketAssignmentPayload{AssignedTo: accountID})
+	if err != nil {
+		return dto.TicketAssignmentResult{}, fmt.Errorf("tickets: asignar el ticket: %w", err)
+	}
+
+	// One clock read for the whole operation (clock.go).
+	now := uc.wiring.clock.Now()
+
+	applied, err := uc.tickets.AssignTicket(ctx, dto.TicketAssignment{
+		TicketID:   ticketID,
+		AssigneeID: accountID,
+		At:         canonicalInstant(now),
+		Event: dto.NewTicketEvent{
+			TicketID: ticketID,
+			Actor:    ticketActor(caller),
+			Kind:     dto.TicketEventKindAssigned,
+			Payload:  payload,
+		},
+	})
+	if err != nil {
+		return dto.TicketAssignmentResult{}, fmt.Errorf("tickets: asignar el ticket: %w", err)
+	}
+	if !applied {
+		// The write matched no row: no ticket carries the id. Nothing was written.
+		return dto.TicketAssignmentResult{}, errTicketNotFound
+	}
+
+	return ticketAssignmentResult(ctx, uc.tickets, ticketID)
+}
+
+// ticketVisibleTo reports whether the caller's RF8 view includes one ticket. It is
+// the use-case mirror of the predicate every ticket read binds
+// (`? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?`): an unrestricted caller
+// reads the whole business, a bound one reads the unassigned pool plus its own
+// assignments. It exists so an action can resolve a ticket with the SAME rule the
+// board listed it with (B2) without a second read that a concurrent write could
+// make disagree.
+func ticketVisibleTo(visibility dto.TicketVisibility, ticket dto.TicketRecord) bool {
+	if visibility.Unrestricted {
+		return true
+	}
+	return ticket.AssignedTo == "" || ticket.AssignedTo == visibility.ViewerID
+}
+
+// ticketAssignmentResult reads the ticket back after an assignment and attaches its
+// history, which is the shape both assignment use cases answer with.
+func ticketAssignmentResult(ctx context.Context, store TicketStore, ticketID string) (dto.TicketAssignmentResult, error) {
+	updated, found, err := store.GetTicket(ctx, ticketID)
+	if err != nil {
+		return dto.TicketAssignmentResult{}, fmt.Errorf("tickets: leer el ticket asignado: %w", err)
+	}
+	if !found {
+		return dto.TicketAssignmentResult{}, fmt.Errorf("tickets: el ticket %s no se encontró después de asignarlo", ticketID)
+	}
+
+	events, err := store.ListTicketEvents(ctx, ticketID)
+	if err != nil {
+		return dto.TicketAssignmentResult{}, fmt.Errorf("tickets: leer el historial del ticket: %w", err)
+	}
+	return dto.TicketAssignmentResult{Ticket: updated, Events: events}, nil
+}
+
 // The event payload documents. They are typed structs instead of maps so a
 // payload key cannot be invented at a call site, and so the audit of a kind always
 // has the same shape.
@@ -1074,6 +1459,14 @@ type (
 		From       dto.TicketState `json:"from"`
 		To         dto.TicketState `json:"to"`
 		AssignedTo string          `json:"assigned_to,omitempty"`
+	}
+
+	// ticketAssignmentPayload is an assignment outside a transition (the staff's
+	// "tomar" and the owner/admin's "asignar"). It names the account the ticket now
+	// belongs to; who held it before is already in the earlier events of the same
+	// history, so the audit does not restate it.
+	ticketAssignmentPayload struct {
+		AssignedTo string `json:"assigned_to"`
 	}
 )
 

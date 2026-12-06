@@ -67,6 +67,15 @@ const (
 	// and to states, so the history reads "who, when and from/to which state"
 	// (RF5 acceptance criterion).
 	TicketEventKindTransition = "transicion"
+
+	// TicketEventKindAssigned is an assignment change outside a transition: the
+	// staff member who took an unassigned ticket (RF9: "tomar un ticket no
+	// asignado de su área"), or the owner/admin who assigned one to somebody
+	// (odd/tasks/internal-panel.md B2). Its payload carries the account the ticket
+	// now belongs to. RF5 requires every assignment change to be audited, and the
+	// round-robin case is already audited by the transition event it happens
+	// inside (TicketEventKindTransition).
+	TicketEventKindAssigned = "asignacion"
 )
 
 // TicketRecord is one stored ticket as every consumer reads it.
@@ -250,6 +259,67 @@ type TicketTransition struct {
 
 	// Event is the audited transition event.
 	Event NewTicketEvent
+}
+
+// TicketAssignment is one assignment of a ticket to an account, audited by the
+// event it carries.
+//
+// It is the carrier of BOTH assignment writes the panel performs (the staff's
+// "tomar" and the owner/admin's "asignar"), because the row they write is the
+// same one — only the GUARD differs, and the guard belongs to the operation, not
+// to the data: `TakeTicket` applies it only while the ticket is unassigned, and
+// `AssignTicket` applies it unconditionally. A second identical carrier would be
+// two names for one row.
+//
+// The event travels with the assignment for the reason the transition's does: an
+// assignment without its audit row is an unaudited change of who owns a
+// conversation, and an audit row without the assignment is a lie about the
+// history.
+type TicketAssignment struct {
+	// TicketID is the internal UUID of the ticket.
+	TicketID string
+
+	// AssigneeID is the internal UUID of the accounts row that now owns the
+	// ticket. For the take it is the caller; for the assignment it is the account
+	// the owner/admin chose. It is never a clients row: the use cases reject a
+	// target that is not an internal account before this carrier exists.
+	AssigneeID string
+
+	// At is the instant the use case read ONCE for this operation, in the
+	// canonical stored form. The adapter binds it instead of asking SQL for its
+	// own now, so the assignment's activity stamp is the instant the use case
+	// computed from.
+	At string
+
+	// Event is the audited assignment event.
+	Event NewTicketEvent
+}
+
+// AccountEligibility is what an assignment needs to know about the account it
+// points at (odd/tasks/internal-panel.md B2: "asignar valida que la cuenta
+// destino sea interna y esté activa, y rechaza con error semántico en español si
+// no lo es").
+//
+// It is three facts instead of one boolean because the use case phrases two
+// different rejections from them: an account nobody carries is "no existe una
+// cuenta con ese identificador" (a typo, or a clients row), while an account that
+// exists and may not receive a ticket names the requirement it fails. Answering
+// both with one "no" would send the operator hunting for a typo in a row that is
+// simply deactivated.
+type AccountEligibility struct {
+	// Exists reports whether an accounts row carries the id. False means the id
+	// belongs to no internal account — a clients row is not one.
+	Exists bool
+
+	// Role is `accounts.role` verbatim. It is NOT an authorization type here (the
+	// dto layer names no role): the consumer maps it with auth.Role and asks
+	// IsInternal, so an unrecognized value fails closed into "not an internal
+	// account" instead of granting anything.
+	Role string
+
+	// Enabled mirrors `accounts.is_active`, and only the stored 1 means enabled:
+	// any other value is a deactivated account (fail-closed).
+	Enabled bool
 }
 
 // TicketNoteAppend is one note to append to a ticket's history, guarded by the
@@ -457,6 +527,42 @@ type TransitionTicketResult struct {
 	Ticket TicketRecord
 
 	// Events is the ticket's history, oldest first (the transition is the last
+	// one).
+	Events []TicketEventRecord
+}
+
+// TakeCommand is the input of the take use case (RF9:486, "tomar un ticket no
+// asignado de su área").
+//
+// It carries no account on purpose: taking a ticket is a SELF-assignment, so the
+// assignee is the caller's resolved identity and never a field of the request
+// (the same rule the creation follows with the client of a client-role caller).
+type TakeCommand struct {
+	// TicketID is the internal UUID of the ticket to take.
+	TicketID string
+}
+
+// AssignCommand is the input of the assignment use case (odd/tasks/
+// internal-panel.md B2: "asignar | owner, admin | cuenta interna activa; nunca
+// un cliente").
+type AssignCommand struct {
+	// TicketID is the internal UUID of the ticket.
+	TicketID string
+
+	// AccountID is the internal UUID of the accounts row that receives the
+	// ticket. It is validated: a clients row, an inactive account or an id nobody
+	// carries is a semantic rejection, and nothing is written.
+	AccountID string
+}
+
+// TicketAssignmentResult is the answer of an assignment (take or assign): the
+// ticket as it is stored after the write plus its full history, which is where
+// the audited assignment is readable.
+type TicketAssignmentResult struct {
+	// Ticket is the ticket after the assignment.
+	Ticket TicketRecord
+
+	// Events is the ticket's history, oldest first (the assignment is the last
 	// one).
 	Events []TicketEventRecord
 }

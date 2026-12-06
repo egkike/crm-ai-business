@@ -254,6 +254,19 @@ func (f *fakeTicketStore) ListTicketEvents(_ context.Context, ticketID string) (
 	return append([]dto.TicketEventRecord(nil), f.events[ticketID]...), nil
 }
 
+// TakeTicket and AssignTicket are the panel's assignment writes (F4 T4). They are
+// refused loudly instead of imitated because NO MCP tool performs them: the internal
+// panel is the only surface that takes or assigns a ticket, and a fake that answered
+// them here would suggest the tool contract has a write it does not have. The day a
+// tool does, this double fails and forces a faithful implementation.
+func (f *fakeTicketStore) TakeTicket(context.Context, dto.TicketAssignment) (bool, error) {
+	return false, errors.New("fakeTicketStore: tomar tickets no es una operación del transporte MCP")
+}
+
+func (f *fakeTicketStore) AssignTicket(context.Context, dto.TicketAssignment) (bool, error) {
+	return false, errors.New("fakeTicketStore: asignar tickets no es una operación del transporte MCP")
+}
+
 // fakeWorkflows is the domain.WorkflowConfigStore double of this package: the
 // seeded templates plus whatever a test registers.
 type fakeWorkflows struct {

@@ -33,6 +33,8 @@ type fakeTickets struct {
 	created     []dto.NewTicket
 	appended    []dto.NewTicketEvent
 	transitions []dto.TicketTransition
+	takes       []dto.TicketAssignment
+	assigns     []dto.TicketAssignment
 	touched     []string
 
 	listQueries   []dto.TicketQuery
@@ -48,6 +50,10 @@ type fakeTickets struct {
 	// refuseTransition makes the guarded write report "the ticket moved", which is
 	// how the use case sees a concurrent actor.
 	refuseTransition bool
+
+	// refuseTake makes the guarded take report "the guard refused", which is how the
+	// take use case sees the person who pressed "tomar" first.
+	refuseTake bool
 
 	// closeOnNote makes the guarded note write lose the race against a concurrent
 	// close: the store closes the ticket and reports "not open", so the use case
@@ -265,6 +271,99 @@ func (f *fakeTickets) AddTicketNote(_ context.Context, note dto.TicketNoteAppend
 
 func (f *fakeTickets) ListTicketEvents(_ context.Context, ticketID string) ([]dto.TicketEventRecord, error) {
 	return append([]dto.TicketEventRecord(nil), f.events[ticketID]...), nil
+}
+
+// TakeTicket is the guarded self-assignment: it refuses a ticket that is not in the
+// unassigned pool (exactly what `assigned_to IS NULL` decides in the adapter) and
+// otherwise stores the assignment AND its event, like the repository transaction.
+func (f *fakeTickets) TakeTicket(_ context.Context, assignment dto.TicketAssignment) (bool, error) {
+	f.takes = append(f.takes, assignment)
+	if f.refuseTake {
+		return false, nil
+	}
+
+	current, ok := f.tickets[assignment.TicketID]
+	if !ok || current.AssignedTo != "" {
+		return false, nil
+	}
+	current.AssignedTo = assignment.AssigneeID
+	_, updatedAt := f.stamp()
+	current.UpdatedAt = updatedAt
+	f.tickets[assignment.TicketID] = current
+	f.append(assignment.TicketID, assignment.Event.Actor, assignment.Event.Kind, assignment.Event.Payload)
+	return true, nil
+}
+
+// AssignTicket is the assignment to a chosen account: it is guarded only by the
+// ticket existing, and it reports whether a row was written.
+func (f *fakeTickets) AssignTicket(_ context.Context, assignment dto.TicketAssignment) (bool, error) {
+	f.assigns = append(f.assigns, assignment)
+
+	current, ok := f.tickets[assignment.TicketID]
+	if !ok {
+		return false, nil
+	}
+	current.AssignedTo = assignment.AssigneeID
+	_, updatedAt := f.stamp()
+	current.UpdatedAt = updatedAt
+	f.tickets[assignment.TicketID] = current
+	f.append(assignment.TicketID, assignment.Event.Actor, assignment.Event.Kind, assignment.Event.Payload)
+	return true, nil
+}
+
+// fakeAreaMembership is the usecase.TicketAreaMembership double: which areas each
+// account is a member of.
+type fakeAreaMembership struct {
+	members map[string][]string
+	err     error
+	asked   []string
+}
+
+// newFakeAreaMembership builds the double from account → area ids.
+func newFakeAreaMembership(members map[string][]string) *fakeAreaMembership {
+	if members == nil {
+		members = map[string][]string{}
+	}
+	return &fakeAreaMembership{members: members}
+}
+
+func (f *fakeAreaMembership) ListAreasByAccount(_ context.Context, accountID string) ([]domain.Area, error) {
+	f.asked = append(f.asked, accountID)
+	if f.err != nil {
+		return nil, f.err
+	}
+
+	areas := make([]domain.Area, 0, len(f.members[accountID]))
+	for _, id := range f.members[accountID] {
+		areas = append(areas, domain.Area{ID: id, Name: id})
+	}
+	return areas, nil
+}
+
+// fakeAssigneeDirectory is the usecase.TicketAssigneeDirectory double: the standing
+// of each known accounts row.
+type fakeAssigneeDirectory struct {
+	accounts map[string]dto.AccountEligibility
+	err      error
+	asked    []string
+}
+
+// newFakeAssigneeDirectory builds the double from account id → eligibility.
+func newFakeAssigneeDirectory(accounts map[string]dto.AccountEligibility) *fakeAssigneeDirectory {
+	if accounts == nil {
+		accounts = map[string]dto.AccountEligibility{}
+	}
+	return &fakeAssigneeDirectory{accounts: accounts}
+}
+
+func (f *fakeAssigneeDirectory) AccountEligibility(_ context.Context, accountID string) (dto.AccountEligibility, error) {
+	f.asked = append(f.asked, accountID)
+	if f.err != nil {
+		return dto.AccountEligibility{}, f.err
+	}
+	// An id nobody registered answers the zero value, which is "no such account":
+	// the double mirrors the adapter's found=false instead of inventing a row.
+	return f.accounts[accountID], nil
 }
 
 // fakeWorkflows is the domain.WorkflowConfigStore double: an in-memory registry
@@ -1342,4 +1441,433 @@ func TestListTicketsReportsTheTotalOfThePredicate(t *testing.T) {
 	if counted.AreaID != "area-ventas" || counted.Visibility != (dto.TicketVisibility{ViewerID: staffID}) {
 		t.Fatalf("la consulta del conteo = %+v, se esperaban el filtro y la vista de la página", counted)
 	}
+}
+
+// --- The two assignment use cases (F4 T4, odd/tasks/internal-panel.md B2/B8) ---
+
+// The identities and areas the assignment tests use. staffID, clientA and clientB
+// come from the fixture above.
+const (
+	otherStaffID = "eeeeeeee-eeee-4eee-8eee-00000000000e"
+	ownerID      = "dddddddd-dddd-4ddd-8ddd-00000000000d"
+	adminID      = "ffffffff-ffff-4fff-8fff-00000000000f"
+
+	areaVentas  = "00000000-0000-4000-8000-000000000101"
+	areaSoporte = "00000000-0000-4000-8000-000000000102"
+)
+
+// takeUC wires the take use case over the doubles.
+func takeUC(t *testing.T, store *fakeTickets, areas usecase.TicketAreaMembership) *usecase.TakeTicket {
+	t.Helper()
+	uc, err := usecase.NewTakeTicket(store, areas)
+	if err != nil {
+		t.Fatalf("NewTakeTicket() error inesperado: %v", err)
+	}
+	return uc
+}
+
+// assignUC wires the assignment use case over the doubles.
+func assignUC(t *testing.T, store *fakeTickets, accounts usecase.TicketAssigneeDirectory) *usecase.AssignTicket {
+	t.Helper()
+	uc, err := usecase.NewAssignTicket(store, accounts)
+	if err != nil {
+		t.Fatalf("NewAssignTicket() error inesperado: %v", err)
+	}
+	return uc
+}
+
+// assigneeOf answers what the store holds as the ticket's assignee.
+func assigneeOf(t *testing.T, store *fakeTickets, ticketID string) string {
+	t.Helper()
+	record, found := store.tickets[ticketID]
+	if !found {
+		t.Fatalf("el ticket %s no está en el doble", ticketID)
+	}
+	return record.AssignedTo
+}
+
+// mustNotWriteAssignment pins the "nothing is written when a rule fails" invariant:
+// the store received no assignment command at all.
+func mustNotWriteAssignment(t *testing.T, store *fakeTickets) {
+	t.Helper()
+	if len(store.takes) != 0 || len(store.assigns) != 0 {
+		t.Fatalf("se escribió una asignación con un rechazo previo: tomas=%v asignaciones=%v", store.takes, store.assigns)
+	}
+}
+
+// TestNewAssignmentUseCasesRequireTheirPorts pins the fail-closed construction rule
+// of the two assignment use cases: a nil port is a wiring error, never a degraded use
+// case (take without the membership read could not apply RF9's area rule; assign
+// without the directory would have to believe the caller).
+func TestNewAssignmentUseCasesRequireTheirPorts(t *testing.T) {
+	store := newFakeTickets()
+	if _, err := usecase.NewTakeTicket(nil, newFakeAreaMembership(nil)); err == nil {
+		t.Fatal("NewTakeTicket(sin store) debía fallar")
+	}
+	if _, err := usecase.NewTakeTicket(store, nil); err == nil {
+		t.Fatal("NewTakeTicket(sin pertenencia a áreas) debía fallar")
+	}
+	if _, err := usecase.NewAssignTicket(nil, newFakeAssigneeDirectory(nil)); err == nil {
+		t.Fatal("NewAssignTicket(sin store) debía fallar")
+	}
+	if _, err := usecase.NewAssignTicket(store, nil); err == nil {
+		t.Fatal("NewAssignTicket(sin directorio de cuentas) debía fallar")
+	}
+}
+
+// TestTakeTicketAssignsTheTicketToTheCaller pins the happy path of RF9:486 — a staff
+// member takes an unassigned ticket of its own area, the assignment is stored against
+// the CALLER (never against a body field) and the change is audited.
+func TestTakeTicketAssignsTheTicketToTheCaller(t *testing.T) {
+	store := newFakeTickets()
+	store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA, AreaID: areaVentas})
+	areas := newFakeAreaMembership(map[string][]string{staffID: {areaVentas}})
+	uc := takeUC(t, store, areas)
+
+	result, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), dto.TakeCommand{TicketID: "ticket-1"})
+	if err != nil {
+		t.Fatalf("Execute() error inesperado: %v", err)
+	}
+
+	if assigneeOf(t, store, "ticket-1") != staffID {
+		t.Fatalf("assigned_to = %q, se esperaba el caller %q", assigneeOf(t, store, "ticket-1"), staffID)
+	}
+	if result.Ticket.AssignedTo != staffID {
+		t.Fatalf("el ticket devuelto tiene assigned_to = %q, se esperaba %q", result.Ticket.AssignedTo, staffID)
+	}
+
+	// RF5: the assignment change is audited with its actor and the account it went to.
+	last := result.Events[len(result.Events)-1]
+	if last.Kind != dto.TicketEventKindAssigned || last.Actor != staffID {
+		t.Fatalf("último evento = %+v, se esperaba la asignación con actor %q", last, staffID)
+	}
+	if payload := payloadOf(t, last.Payload); payload["assigned_to"] != staffID {
+		t.Fatalf("payload.assigned_to = %v, se esperaba %q", payload["assigned_to"], staffID)
+	}
+	if len(areas.asked) != 1 || areas.asked[0] != staffID {
+		t.Fatalf("áreas consultadas = %v, se esperaba la pertenencia del caller", areas.asked)
+	}
+}
+
+// TestTakeTicketDoesNotTouchAnAssignedTicket pins B8's first invariant: taking a
+// ticket somebody else holds never changes assigned_to — and it pins the two
+// rejections the rule produces, which are deliberately different:
+//
+//   - a staff caller cannot even SEE the ticket (RF8: the pool plus its own
+//     assignments), so the answer is the not-found rejection: the panel must not
+//     confirm that an id is a real ticket of the business (B2's no-oracle rule);
+//   - an owner/admin sees the whole business, so the answer states the fact.
+func TestTakeTicketDoesNotTouchAnAssignedTicket(t *testing.T) {
+	seedAssigned := func() *fakeTickets {
+		store := newFakeTickets()
+		store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA, AssignedTo: otherStaffID})
+		return store
+	}
+
+	t.Run("el staff no ve el ticket de otro", func(t *testing.T) {
+		store := seedAssigned()
+		uc := takeUC(t, store, newFakeAreaMembership(map[string][]string{staffID: {areaVentas}}))
+
+		_, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), dto.TakeCommand{TicketID: "ticket-1"})
+		assertSemantic(t, err, usecase.CodeTicketNotFound, "no existe un ticket con ese identificador.")
+		if assigneeOf(t, store, "ticket-1") != otherStaffID {
+			t.Fatalf("assigned_to = %q, un rechazo no debe cambiar la asignación", assigneeOf(t, store, "ticket-1"))
+		}
+		mustNotWriteAssignment(t, store)
+	})
+
+	t.Run("el owner ve el ticket y recibe el rechazo explícito", func(t *testing.T) {
+		store := seedAssigned()
+		uc := takeUC(t, store, newFakeAreaMembership(nil))
+
+		_, err := uc.Execute(context.Background(), ticketCaller(ownerID, auth.RoleOwner), dto.TakeCommand{TicketID: "ticket-1"})
+		assertSemantic(t, err, usecase.CodeTicketAlreadyAssigned,
+			"el ticket ya está asignado a otra persona: volvé a leer el board y elegí otro.")
+		if assigneeOf(t, store, "ticket-1") != otherStaffID {
+			t.Fatalf("assigned_to = %q, un rechazo no debe cambiar la asignación", assigneeOf(t, store, "ticket-1"))
+		}
+		mustNotWriteAssignment(t, store)
+	})
+
+	t.Run("tomar lo que ya es mío no es un error ni una escritura", func(t *testing.T) {
+		store := newFakeTickets()
+		store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA, AssignedTo: staffID})
+		uc := takeUC(t, store, newFakeAreaMembership(map[string][]string{staffID: {areaVentas}}))
+
+		result, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), dto.TakeCommand{TicketID: "ticket-1"})
+		if err != nil {
+			t.Fatalf("Execute() error inesperado: %v", err)
+		}
+		if result.Ticket.AssignedTo != staffID {
+			t.Fatalf("assigned_to = %q, se esperaba el caller", result.Ticket.AssignedTo)
+		}
+		mustNotWriteAssignment(t, store)
+	})
+}
+
+// TestTakeTicketRefusesAnAreaTheStaffIsNotIn pins RF9's other half plus B8's
+// invariant: a staff member cannot take a ticket of an area it does not belong to,
+// and nothing is written. The ticket IS visible (the unassigned pool is shared, RF8),
+// so the refusal is the authorization one and not a not-found.
+func TestTakeTicketRefusesAnAreaTheStaffIsNotIn(t *testing.T) {
+	store := newFakeTickets()
+	store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA, AreaID: areaSoporte})
+	uc := takeUC(t, store, newFakeAreaMembership(map[string][]string{staffID: {areaVentas}}))
+
+	_, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), dto.TakeCommand{TicketID: "ticket-1"})
+	assertSemantic(t, err, usecase.CodeRoleNotAllowed,
+		"ese ticket es de un área de la que no sos miembro: pedile a un admin que te sume al área o que lo asigne.")
+	if assigneeOf(t, store, "ticket-1") != "" {
+		t.Fatalf("assigned_to = %q, se esperaba el pool sin asignar", assigneeOf(t, store, "ticket-1"))
+	}
+	mustNotWriteAssignment(t, store)
+}
+
+// TestTakeTicketAllowsTheSharedPoolOfAnAreaLessTicket pins the decision RF8 already
+// documents: the 'consulta' template declares no default area, so its unassigned
+// tickets belong to everybody. Refusing them would strand them forever, because no
+// membership could ever cover them.
+func TestTakeTicketAllowsTheSharedPoolOfAnAreaLessTicket(t *testing.T) {
+	store := newFakeTickets()
+	store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA})
+	areas := newFakeAreaMembership(nil)
+	uc := takeUC(t, store, areas)
+
+	if _, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), dto.TakeCommand{TicketID: "ticket-1"}); err != nil {
+		t.Fatalf("Execute() error inesperado: %v", err)
+	}
+	if len(areas.asked) != 0 {
+		t.Fatalf("áreas consultadas = %v, un ticket sin área no tiene pertenencia que consultar", areas.asked)
+	}
+}
+
+// TestTakeTicketRefusesAClientRole pins that the take is internal-only: a client —
+// and an unresolved caller — is refused before anything is read or written.
+func TestTakeTicketRefusesAClientRole(t *testing.T) {
+	store := newFakeTickets()
+	store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA})
+	uc := takeUC(t, store, newFakeAreaMembership(nil))
+
+	_, err := uc.Execute(context.Background(), ticketCaller(clientA, auth.RoleClient), dto.TakeCommand{TicketID: "ticket-1"})
+	assertSemantic(t, err, usecase.CodeRoleNotAllowed,
+		"tu rol no permite tomar tickets: sólo el equipo interno toma tickets del pool.")
+
+	unknown := auth.Caller{ID: "", Role: ""}
+	_, err = uc.Execute(context.Background(), unknown, dto.TakeCommand{TicketID: "ticket-1"})
+	assertSemantic(t, err, usecase.CodeRoleNotAllowed,
+		"tu rol no permite tomar tickets: sólo el equipo interno toma tickets del pool.")
+
+	if assigneeOf(t, store, "ticket-1") != "" {
+		t.Fatalf("assigned_to = %q, un rechazo de rol no debe asignar", assigneeOf(t, store, "ticket-1"))
+	}
+	mustNotWriteAssignment(t, store)
+}
+
+// TestTakeTicketRequiresTheTicketID pins the input rule.
+func TestTakeTicketRequiresTheTicketID(t *testing.T) {
+	store := newFakeTickets()
+	uc := takeUC(t, store, newFakeAreaMembership(nil))
+
+	_, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), dto.TakeCommand{})
+	assertSemantic(t, err, usecase.CodeInvalidTicket, "el identificador del ticket es obligatorio.")
+	mustNotWriteAssignment(t, store)
+}
+
+// TestTakeTicketRefusesAMissingTicket pins B2's "invisible responde como
+// inexistente" for an id no row carries.
+func TestTakeTicketRefusesAMissingTicket(t *testing.T) {
+	store := newFakeTickets()
+	uc := takeUC(t, store, newFakeAreaMembership(nil))
+
+	_, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), dto.TakeCommand{TicketID: "ticket-inexistente"})
+	assertSemantic(t, err, usecase.CodeTicketNotFound, "no existe un ticket con ese identificador.")
+	mustNotWriteAssignment(t, store)
+}
+
+// TestTakeTicketLosesTheRaceToAnotherTaker pins the concurrent case as the use case
+// sees it: the guarded write reports that it did not apply, and the answer is the
+// same semantic rejection the pre-write read produces — never a silent success.
+func TestTakeTicketLosesTheRaceToAnotherTaker(t *testing.T) {
+	store := newFakeTickets()
+	store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA})
+	store.refuseTake = true
+	uc := takeUC(t, store, newFakeAreaMembership(nil))
+
+	_, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), dto.TakeCommand{TicketID: "ticket-1"})
+	assertSemantic(t, err, usecase.CodeTicketAlreadyAssigned,
+		"el ticket ya está asignado a otra persona: volvé a leer el board y elegí otro.")
+	if assigneeOf(t, store, "ticket-1") != "" {
+		t.Fatalf("assigned_to = %q, se esperaba el pool sin asignar", assigneeOf(t, store, "ticket-1"))
+	}
+}
+
+// TestAssignTicketRefusesStaff pins B8's invariant: from a staff caller `asignar`
+// returns the role rejection and does not change assigned_to.
+func TestAssignTicketRefusesStaff(t *testing.T) {
+	store := newFakeTickets()
+	store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA, AssignedTo: otherStaffID})
+	accounts := newFakeAssigneeDirectory(map[string]dto.AccountEligibility{
+		staffID: {Exists: true, Role: string(auth.RoleStaff), Enabled: true},
+	})
+	uc := assignUC(t, store, accounts)
+
+	_, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), dto.AssignCommand{
+		TicketID:  "ticket-1",
+		AccountID: staffID,
+	})
+	assertSemantic(t, err, usecase.CodeRoleNotAllowed,
+		"tu rol no permite asignar el ticket a otra persona: pedíselo a un owner o a un admin.")
+
+	if assigneeOf(t, store, "ticket-1") != otherStaffID {
+		t.Fatalf("assigned_to = %q, un rechazo de rol no debe reasignar", assigneeOf(t, store, "ticket-1"))
+	}
+	if len(accounts.asked) != 0 {
+		t.Fatalf("cuentas consultadas = %v, el rol se rechaza antes de mirar la cuenta", accounts.asked)
+	}
+	mustNotWriteAssignment(t, store)
+}
+
+// TestAssignTicketRefusesAnIneligibleAccount pins B8's other invariant: assigning to
+// a client account or to an inactive one is refused and writes nothing, and an id
+// nobody carries is the not-found rejection instead (a different next step).
+func TestAssignTicketRefusesAnIneligibleAccount(t *testing.T) {
+	cases := []struct {
+		name        string
+		eligibility dto.AccountEligibility
+		code        usecase.ErrorCode
+		message     string
+	}{
+		{
+			name:        "cuenta con rol cliente",
+			eligibility: dto.AccountEligibility{Exists: true, Role: string(auth.RoleClient), Enabled: true},
+			code:        usecase.CodeAccountNotAssignable,
+			message:     "esa cuenta no puede recibir el ticket: la cuenta destino tiene que ser interna y estar activa. Elegí otra de la lista.",
+		},
+		{
+			name:        "cuenta desactivada",
+			eligibility: dto.AccountEligibility{Exists: true, Role: string(auth.RoleStaff), Enabled: false},
+			code:        usecase.CodeAccountNotAssignable,
+			message:     "esa cuenta no puede recibir el ticket: la cuenta destino tiene que ser interna y estar activa. Elegí otra de la lista.",
+		},
+		{
+			name:        "cuenta inexistente",
+			eligibility: dto.AccountEligibility{},
+			code:        usecase.CodeAccountNotFound,
+			message:     "no existe una cuenta con ese identificador.",
+		},
+		{
+			name:        "rol almacenado ilegible",
+			eligibility: dto.AccountEligibility{Exists: true, Role: "dueño", Enabled: true},
+			code:        usecase.CodeAccountNotAssignable,
+			message:     "esa cuenta no puede recibir el ticket: la cuenta destino tiene que ser interna y estar activa. Elegí otra de la lista.",
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			store := newFakeTickets()
+			store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA})
+			uc := assignUC(t, store, newFakeAssigneeDirectory(map[string]dto.AccountEligibility{
+				clientA: testCase.eligibility,
+			}))
+
+			_, err := uc.Execute(context.Background(), ticketCaller(adminID, auth.RoleAdmin), dto.AssignCommand{
+				TicketID:  "ticket-1",
+				AccountID: clientA,
+			})
+			assertSemantic(t, err, testCase.code, testCase.message)
+			if assigneeOf(t, store, "ticket-1") != "" {
+				t.Fatalf("assigned_to = %q, una cuenta no asignable no debe quedar asignada", assigneeOf(t, store, "ticket-1"))
+			}
+			mustNotWriteAssignment(t, store)
+		})
+	}
+}
+
+// TestAssignTicketAssignsToAnInternalActiveAccount pins the happy path: an owner (or
+// an admin) hands the ticket to an internal active account, the assignment is stored
+// and audited, and reassigning a ticket somebody already held is allowed.
+func TestAssignTicketAssignsToAnInternalActiveAccount(t *testing.T) {
+	store := newFakeTickets()
+	store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA, AssignedTo: otherStaffID})
+	uc := assignUC(t, store, newFakeAssigneeDirectory(map[string]dto.AccountEligibility{
+		staffID: {Exists: true, Role: string(auth.RoleStaff), Enabled: true},
+	}))
+
+	result, err := uc.Execute(context.Background(), ticketCaller(ownerID, auth.RoleOwner), dto.AssignCommand{
+		TicketID:  "ticket-1",
+		AccountID: staffID,
+	})
+	if err != nil {
+		t.Fatalf("Execute() error inesperado: %v", err)
+	}
+
+	if assigneeOf(t, store, "ticket-1") != staffID {
+		t.Fatalf("assigned_to = %q, se esperaba %q", assigneeOf(t, store, "ticket-1"), staffID)
+	}
+	last := result.Events[len(result.Events)-1]
+	if last.Kind != dto.TicketEventKindAssigned || last.Actor != ownerID {
+		t.Fatalf("último evento = %+v, se esperaba la asignación con actor %q", last, ownerID)
+	}
+	if payload := payloadOf(t, last.Payload); payload["assigned_to"] != staffID {
+		t.Fatalf("payload.assigned_to = %v, se esperaba %q", payload["assigned_to"], staffID)
+	}
+}
+
+// TestAssignTicketToTheSameAccountIsANoOp pins the rule B2 states: assigning the
+// ticket to the account that already holds it is not an error.
+func TestAssignTicketToTheSameAccountIsANoOp(t *testing.T) {
+	store := newFakeTickets()
+	store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA, AssignedTo: staffID})
+	uc := assignUC(t, store, newFakeAssigneeDirectory(map[string]dto.AccountEligibility{
+		staffID: {Exists: true, Role: string(auth.RoleStaff), Enabled: true},
+	}))
+
+	result, err := uc.Execute(context.Background(), ticketCaller(adminID, auth.RoleAdmin), dto.AssignCommand{
+		TicketID:  "ticket-1",
+		AccountID: staffID,
+	})
+	if err != nil {
+		t.Fatalf("Execute() error inesperado: una reasignación al mismo asignado no es un error: %v", err)
+	}
+	if result.Ticket.AssignedTo != staffID {
+		t.Fatalf("assigned_to = %q, se esperaba %q", result.Ticket.AssignedTo, staffID)
+	}
+}
+
+// TestAssignTicketRefusesAMissingTicket pins B8's "empty assignment of a ticket that
+// does not exist is not-found, not a silent success": the guarded write reports that
+// no row was written and the use case phrases it as the not-found rejection.
+func TestAssignTicketRefusesAMissingTicket(t *testing.T) {
+	store := newFakeTickets()
+	uc := assignUC(t, store, newFakeAssigneeDirectory(map[string]dto.AccountEligibility{
+		staffID: {Exists: true, Role: string(auth.RoleStaff), Enabled: true},
+	}))
+
+	_, err := uc.Execute(context.Background(), ticketCaller(ownerID, auth.RoleOwner), dto.AssignCommand{
+		TicketID:  "ticket-inexistente",
+		AccountID: staffID,
+	})
+	assertSemantic(t, err, usecase.CodeTicketNotFound, "no existe un ticket con ese identificador.")
+	if len(store.assigns) != 1 {
+		t.Fatalf("asignaciones intentadas = %d, se esperaba el intento guardado por la fila", len(store.assigns))
+	}
+	if len(store.events["ticket-inexistente"]) != 0 {
+		t.Fatal("se auditó una asignación que no se aplicó")
+	}
+}
+
+// TestAssignTicketRequiresBothIdentifiers pins the input rules of the assignment.
+func TestAssignTicketRequiresBothIdentifiers(t *testing.T) {
+	store := newFakeTickets()
+	store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA})
+	uc := assignUC(t, store, newFakeAssigneeDirectory(nil))
+
+	_, err := uc.Execute(context.Background(), ticketCaller(ownerID, auth.RoleOwner), dto.AssignCommand{AccountID: staffID})
+	assertSemantic(t, err, usecase.CodeInvalidTicket, "el identificador del ticket es obligatorio.")
+
+	_, err = uc.Execute(context.Background(), ticketCaller(ownerID, auth.RoleOwner), dto.AssignCommand{TicketID: "ticket-1", AccountID: "  "})
+	assertSemantic(t, err, usecase.CodeInvalidTicket, "indicá la cuenta del equipo que va a recibir el ticket.")
+
+	mustNotWriteAssignment(t, store)
 }

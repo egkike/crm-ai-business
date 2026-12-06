@@ -187,6 +187,36 @@ UPDATE tickets
 SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?`
 
+	// takeUnassignedTicket is the self-assignment of RF9 ("tomar un ticket no
+	// asignado de su área", odd/tasks/internal-panel.md B2). The
+	// `assigned_to IS NULL` predicate IS the guard, and it is the whole reason this
+	// is one statement instead of read-then-write: the database decides who won, so
+	// two people pressing "tomar" on the same ticket produce one assignment and one
+	// RowsAffected = 0 — never two assignments, and never an overwrite of the person
+	// who was there first.
+	takeUnassignedTicket = `
+UPDATE tickets
+SET assigned_to = ?, updated_at = ?
+WHERE id = ? AND assigned_to IS NULL`
+
+	// assignTicketTo writes the assignee an owner/admin chose (B2: "asignar |
+	// owner, admin | cuenta interna activa; nunca un cliente"). The use case has
+	// already refused every ineligible target, so the only thing left to guard is
+	// the ROW: `WHERE id = ?` makes RowsAffected = 0 mean "no ticket carries that
+	// id" and nothing else. There is no assignment predicate on purpose —
+	// reassignment is a legitimate owner/admin action, and assigning the account that
+	// already holds the ticket is a no-op that still audits the call.
+	assignTicketTo = `
+UPDATE tickets
+SET assigned_to = ?, updated_at = ?
+WHERE id = ?`
+
+	// accountEligibility reads the standing of one accounts row for an assignment
+	// (B2). It is one primary-key read of the two columns the decision needs; the
+	// adapter decides nothing about them, it reports role and is_active verbatim so
+	// the use case can phrase the Spanish rejection.
+	accountEligibility = `SELECT role, is_active FROM accounts WHERE id = ?`
+
 	// touchOpenTicket records activity ONLY while the ticket is open. The guard is
 	// ticketIsOpen against the row being updated — spelled with the table name
 	// because an UPDATE has no alias here and the sub-select's own columns would
@@ -701,6 +731,108 @@ func (r *TicketsRepo) AddTicketNote(ctx context.Context, note dto.TicketNoteAppe
 	return record, true, nil
 }
 
+// TakeTicket applies the self-assignment of RF9 and appends the event that audits
+// it, both inside one transaction guarded by the ticket still being unassigned
+// (usecase.TakeTicket).
+//
+// The guard is decided by the database: RowsAffected = 0 means the ticket is gone
+// or somebody else assigned it first, and in that case NOTHING is written — no
+// assignment and no event — because a transaction that touched a row it did not
+// change would audit an assignment that never happened. The use case owns the
+// Spanish rejection.
+func (r *TicketsRepo) TakeTicket(ctx context.Context, assignment dto.TicketAssignment) (bool, error) {
+	return r.assignGuarded(ctx, takeUnassignedTicket, assignment, "tomar el ticket")
+}
+
+// AssignTicket applies the assignment an owner/admin chose and appends its event
+// inside one transaction, reporting whether the ticket existed
+// (usecase.AssignTicket).
+//
+// Unlike the take, the statement carries no assignment predicate: reassigning a
+// ticket somebody already holds is a legitimate action of the role that performs it,
+// and the write stays guarded by the ticket's own existence.
+func (r *TicketsRepo) AssignTicket(ctx context.Context, assignment dto.TicketAssignment) (bool, error) {
+	return r.assignGuarded(ctx, assignTicketTo, assignment, "asignar el ticket")
+}
+
+// assignGuarded is the one shape both assignment writes share: run the guarded
+// statement and, only when it matched, append the event that audits it in the same
+// transaction. The statement is a package constant (never built from input) and it is
+// the only difference between the two callers, which is what keeps "take" and
+// "assign" from drifting into two dialects of the same write.
+func (r *TicketsRepo) assignGuarded(ctx context.Context, statement string, assignment dto.TicketAssignment, what string) (bool, error) {
+	if err := validateAssignment(assignment); err != nil {
+		return false, err
+	}
+	payload, err := eventPayload(assignment.Event.Payload)
+	if err != nil {
+		return false, err
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("repositorio de tickets: abrir la asignación: %w", err)
+	}
+	// The deferred rollback is the leak guard and the atomicity of a failed write: if
+	// the event insert fails, the assignment above it is discarded with the
+	// transaction.
+	defer func() { _ = tx.Rollback() }()
+
+	result, err := tx.ExecContext(ctx, statement, assignment.AssigneeID, assignment.At, assignment.TicketID)
+	if err != nil {
+		return false, fmt.Errorf("repositorio de tickets: %s: %w", what, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("repositorio de tickets: confirmar la asignación: %w", err)
+	}
+	if affected == 0 {
+		// The guard refused (somebody took it first) or no row carries the id: either
+		// way nothing was written, so there is nothing to audit.
+		return false, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, insertTicketEvent,
+		assignment.TicketID,
+		assignment.Event.Actor,
+		assignment.Event.Kind,
+		payload,
+	); err != nil {
+		return false, fmt.Errorf("repositorio de tickets: insertar el evento de la asignación: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("repositorio de tickets: confirmar la asignación: %w", err)
+	}
+	return true, nil
+}
+
+// AccountEligibility reports what an assignment needs to know about accounts row
+// accountID (usecase.TicketAssigneeDirectory): whether it exists, the role it carries
+// verbatim and whether it is active.
+//
+// is_active is mapped strictly — only the stored 1 means enabled — so a value the
+// schema forbids but a hand-edited file could carry fails closed into "deactivated"
+// instead of being read as a grant. The role is NOT interpreted here (the adapter maps
+// no authorization): the use case asks auth.Role.IsInternal about it.
+func (r *TicketsRepo) AccountEligibility(ctx context.Context, accountID string) (dto.AccountEligibility, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return dto.AccountEligibility{}, errors.New("repositorio de tickets: se requiere el id de la cuenta destino")
+	}
+
+	var (
+		role   string
+		active int
+	)
+	if err := r.db.QueryRowContext(ctx, accountEligibility, accountID).Scan(&role, &active); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return dto.AccountEligibility{}, nil
+		}
+		return dto.AccountEligibility{}, fmt.Errorf("repositorio de tickets: verificar la cuenta destino: %w", err)
+	}
+	return dto.AccountEligibility{Exists: true, Role: role, Enabled: active == 1}, nil
+}
+
 // TouchTicket records activity on the ticket and reports whether the row existed.
 func (r *TicketsRepo) TouchTicket(ctx context.Context, id string) (bool, error) {
 	if id == "" {
@@ -851,6 +983,33 @@ func validateTransition(transition dto.TicketTransition) error {
 		Actor:    transition.Event.Actor,
 		Kind:     transition.Event.Kind,
 		Payload:  transition.Event.Payload,
+	})
+}
+
+// validateAssignment rejects an assignment that cannot be written before a
+// transaction exists.
+//
+// The guards differ per operation (the take requires an unassigned ticket, the
+// assignment only a real one) and live in the statements; what both need is the same
+// complete row, so this is the shape check they share.
+func validateAssignment(assignment dto.TicketAssignment) error {
+	if assignment.TicketID == "" {
+		return errors.New("repositorio de tickets: la asignación no tiene ticket")
+	}
+	if strings.TrimSpace(assignment.AssigneeID) == "" {
+		return errors.New("repositorio de tickets: la asignación no tiene cuenta destino")
+	}
+	if assignment.At == "" {
+		return errors.New("repositorio de tickets: la asignación requiere el instante de la operación")
+	}
+	if err := validateInstant("la asignación", assignment.At); err != nil {
+		return err
+	}
+	return validateNewEvent(dto.NewTicketEvent{
+		TicketID: assignment.TicketID,
+		Actor:    assignment.Event.Actor,
+		Kind:     assignment.Event.Kind,
+		Payload:  assignment.Event.Payload,
 	})
 }
 

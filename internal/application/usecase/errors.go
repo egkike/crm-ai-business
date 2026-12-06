@@ -166,6 +166,22 @@ const (
 	CodeOwnerAlreadyExists ErrorCode = "owner_already_exists"
 )
 
+// The board's assignment codes (F4 T4 S4, contract B2). They are here with the rest of the
+// codes because a code is the machine-readable class a transport branches on, and a code
+// declared next to the sentence that happens to use it first is a code the next transport
+// cannot find.
+const (
+	// CodeTicketAlreadyAssigned: the take found the ticket assigned to somebody else, or
+	// another actor took it between the read and the guarded write. Both cases have the
+	// same next step — read the board again — so one code serves both.
+	CodeTicketAlreadyAssigned ErrorCode = "ticket_already_assigned"
+
+	// CodeAccountNotAssignable: the target account exists but may not receive a ticket;
+	// it carries the client role, or it is deactivated. A target nobody carries is
+	// CodeAccountNotFound instead, which has a different next step.
+	CodeAccountNotAssignable ErrorCode = "account_not_assignable"
+)
+
 // newSemanticError phrases a rejection whose text depends on the offending
 // input. It delegates to the single constructor the domain owns.
 func newSemanticError(code ErrorCode, message string) error {
