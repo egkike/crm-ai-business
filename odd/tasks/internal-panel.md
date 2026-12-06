@@ -824,3 +824,17 @@ intento (C3/C4).
     (`untracked inventory changed`) porque los artefactos del build de `web/` movieron el inventario
     entre el START y la respuesta. Se re-inspeccionó y se contestó con el binding nuevo; el provider no
     mutó nada en el intento fallido.
+- **L28** — **T2 cerrada.** El panel interno tiene login completo, de la base a la pantalla, en seis
+  unidades con receipt quemado cada una: contrato `C1–C12` (`3835819`), S-A credenciales y deudas de sesión
+  (`a6c8a44`), S-B `usecase.Login` con el orden de C4 (`05bde8d`), S-C1 transporte y embed (`780d5b4`),
+  S-C2 el POST del login, logout y CSRF (`495f641`) y S-D el camino de release que embebe el bundle
+  (`57128ac`). El CI de `main` corre ahora `web build (pnpm, frozen lockfile)` antes de `go build`, así que
+  un release sin CSS ya no puede pasar inadvertido.
+  - **Lo que el panel hace hoy**: login por sesión de servidor con argon2id, backoff sin fail-open, cookie
+    `HttpOnly`/`Strict`/`Secure` salvo loopback, CSRF double-submit rotado en el login, sesión que se
+    revoca al desactivar la cuenta, y un 500 honesto cuando la base no responde en vez de un falso
+    «sesión vencida».
+  - **Lo que todavía no hace**: no hay board, ni settings, ni workflows, ni reportes (T4–T8), ni el aviso
+    de sesión vencida a través del 303 (fila `flash-caducidad`, dueño T4).
+  - **Siguiente**: **T3**, `setup --create-owner` con la revisión **PRD 1.15** dentro del mismo slice (L8):
+    RF18 todavía dice «único paso de terminal» cuando ya hay dos subcomandos.

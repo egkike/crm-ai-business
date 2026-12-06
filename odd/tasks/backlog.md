@@ -29,10 +29,11 @@
 | R3-5 (review-68f3ef68636ecdaa) | La tabla de hashes ilegibles duplica dos casos de `TestVerifyRejectsForeignParameters`; con dos suites separadas los bordes (vacío, campos de más, base64 roto, largos, cola truncada) pueden derivar | **Próxima unidad que toque `password_test.go`** — consolidar en una sola tabla sin perder ningún borde |
 | R4-001 (review-a66bc54473160a48) | Con la escalera como única regla, un atacante que falla una vez por ventana mantiene al identificador en denegación indefinida (RF13 prohíbe el lock-out permanente); las salidas son un login exitoso o el comando del operador, y hoy no hay handler que llame al gate | **T2** — al conectar el handler: emitir la alerta de `SustainedThrottle` y documentar la receta del operador en el README de instalación. Decisión del owner registrada en L15 |
 
-## Aceptados (37)
+## Aceptados (38)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
+| R3-touch-cut-at-robustness (review-52a597e2f906a31d) | El test nuevo corta el registro del stub en `@` para extraer el instante; si el stub cambiara de formato, el fallo sería confuso en lugar de claro | **Aceptada** — el stub emite `hash@instant` por construcción; se revisa si el doble cambia de forma |
 | R3-head-logout-inherits-405 (review-7bc5802b0956a50f) | `HEAD /logout` hereda el 405 en español del `GET`: `serveHead` normaliza el método a GET y `/logout` es POST-only. Un cliente HEAD recibe el `Allow: POST` de C2 en vez de un 303 | **Aceptada**: HEAD no cambia estado y la respuesta declara el método permitido, así que informa en vez de engañar. Negociar HEAD-produce-el-303 exigiría una segunda semántica de sesión para un verbo que ningún navegador usa en un logout |
 | R3-loadclearrace (review-a66bc54473160a48) | `LockoutAdmin.Clear` lee el estado y después borra, en dos statements: un `RegisterLoginFailure` concurrente se borra junto con el resto (aceptable en un desbloqueo) pero el conteo reportado puede ser menor al que realmente se borró | **Aceptada como está** — el desbloqueo es del operador y el reporte es informativo; se documenta la ventana en el doc comment |
 | R1-hash-unreadable-oracle (review-bda35ee1d3aa9d43) | El estado `hash_unreadable` distingue una cuenta existente con hash roto de una inexistente | **Aceptada por contrato**: C3 (`internal-panel.md:190-194`) ya declara el costo — es lo que permite al dueño diagnosticar, en un panel detrás de loopback y de un único negocio |
@@ -71,12 +72,15 @@
 | R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
 | loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | **Aceptado (verificado 2026-11-29)** — el servicio no tiene logger estructurado (no hay slog/zap; `log.Printf` es la convención); la condición del advisory («si el servicio usa uno») es falsa. Se revisita cuando exista una fachada de logging |
 
-## Cerrados (143)
+## Cerrados (146)
 
-### Fixed (132)
+### Fixed (135)
 
 | ID | Evidencia |
 |---|---|
+| R3-ci-doc-allowbuild-contradiction (review-52a597e2f906a31d) | El párrafo sobre el step afirmaba que `--allow-build` era lo que autorizaba los postinstalls, mientras el comando no lo lleva a propósito. Corregido en el commit aparte que el mismo review aprobó después (`review-bbbadbaaf006e4e4`) |
+| R3-workspace-key-validity (review-52a597e2f906a31d) | La allowlist de `web/pnpm-workspace.yaml` no era verificable desde el parche; **la prueba es el run de CI del PR #179**: el paso `web build (pnpm, frozen lockfile)` instaló sin flags y pasó |
+| R2-001 (review-bbbadbaaf006e4e4) | Sostenía no poder confirmar si el `run:` seguía pasando el flag; **refutado**: las dos apariciones de `allow-build` en `ci.yml` son los comentarios `:72` y `:79` que dicen que no se pasa, y la línea del comando no lleva ninguno |
 | R1-session-cookie-before-csrf-rotation-failure / R3-login-partial-cookie-on-csrf-mint-failure (review-7bc5802b0956a50f) | El login autenticado escribía la cookie de sesión **antes** de mintear el CSRF rotado, así que un fallo de minteo respondía 500 con una sesión viva en el navegador: la persona quedaba adentro mientras el panel le decía que no pudo completar la operación. **Fixed — S-D**: `internal/web/login.go` mintea primero y escribe las dos cookies después, cuando ya nada puede fallar; el minteo es inyectable por `Dependencies.MintCSRF` (nil → `mintCSRFToken`, el composition root no cablea nada) y `TestLoginPostRotationFailureKeepsTheResponseAtomic` (`internal/web/login_test.go`) pinnea las cuatro mitades: 500, **cero** cookies, el cuerpo genérico y la causa en el log. RED observado sobre el orden viejo: `la respuesta 500 emitió la cookie de sesión "sesion-de-prueba-…"` |
 | R3-004 (review-98a3c461c83bcf31) | El test de sesión de S-C1 validaba el instante con `mustCanonical`, que devuelve el valor que acaba de validar: probaba forma canónica, no **qué marca** se usó. **Fixed — S-D**: `TestSessionReadUsesTheDigestAndTouchesOnce` toma el reloj alrededor del request y exige que el instante del `FindSessionByTokenHash` caiga dentro de ese rango (comparación lexicográfica: `InstantLayout` es de ancho fijo), y además que `TouchSession` reciba **la misma** marca que juzgó la sesión. `mustCanonical` se eliminó. Desvío anotado: el paquete no tiene reloj inyectable (`middleware.go` lee `time.Now` una vez, y no está en las superficies de esta unidad), así que el contraste es contra el reloj real acotado, no contra un fake |
 | R3-005 (review-98a3c461c83bcf31) | El listener del panel nacía sólo con `ReadHeaderTimeout`: una conexión de loopback que abriera el request y lo retuviera dejaba el handler y su goroutine vivos sin límite. **Fixed — S-D**: `newPanelServer` (`cmd/server/main.go`) fija `ReadTimeout` 10 s, `WriteTimeout` 30 s e `IdleTimeout` 120 s además del de cabeceras, con el riesgo escrito al lado y la razón de que un deadline de escritura sea seguro (el panel no hace streaming: documentos y assets) |
