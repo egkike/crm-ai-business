@@ -123,7 +123,7 @@ func TestRunSetup(t *testing.T) {
 				seedProfile(t, path, tc.seedProfileName, tc.seedTimezone)
 			}
 
-			err := runSetup(tc.args, io.Discard)
+			err := runSetup(tc.args, strings.NewReader(""), io.Discard)
 			if tc.wantErr && err == nil {
 				t.Fatalf("runSetup(%v) = nil error; se esperaba el rechazo", tc.args)
 			}
@@ -154,7 +154,7 @@ func TestRunSetup(t *testing.T) {
 func TestRunSetupHelp(t *testing.T) {
 	var out strings.Builder
 
-	if err := runSetup([]string{"--help"}, &out); err != nil {
+	if err := runSetup([]string{"--help"}, strings.NewReader(""), &out); err != nil {
 		t.Fatalf("runSetup(--help) = %v, se esperaba nil (la ayuda no es un error)", err)
 	}
 
@@ -181,7 +181,7 @@ func TestRunSetupReportsTheStoredValue(t *testing.T) {
 	t.Setenv(db.EnvPath, path)
 
 	var out strings.Builder
-	if err := runSetup([]string{"--timezone", "America/Argentina/Buenos_Aires", "--business-name", "Taller Kike"}, &out); err != nil {
+	if err := runSetup([]string{"--timezone", "America/Argentina/Buenos_Aires", "--business-name", "Taller Kike"}, strings.NewReader(""), &out); err != nil {
 		t.Fatalf("runSetup() error inesperado: %v", err)
 	}
 
@@ -336,7 +336,7 @@ func TestClearLoginAttempts(t *testing.T) {
 			}
 
 			var out strings.Builder
-			err := runSetup(tc.args, &out)
+			err := runSetup(tc.args, strings.NewReader(""), &out)
 			if tc.wantErr && err == nil {
 				t.Fatalf("runSetup(%v) = nil error; se esperaba el rechazo", tc.args)
 			}
@@ -365,7 +365,7 @@ func TestClearLoginAttemptsUsesTheSameSpellingAsTheGate(t *testing.T) {
 	seedLoginFailures(t, handle, "other@example.com", 3)
 
 	var out strings.Builder
-	err := runSetup([]string{"--clear-login-attempts", "  CLEARED@Example.COM  "}, &out)
+	err := runSetup([]string{"--clear-login-attempts", "  CLEARED@Example.COM  "}, strings.NewReader(""), &out)
 	if err != nil {
 		t.Fatalf("runSetup() error inesperado: %v", err)
 	}
@@ -388,7 +388,7 @@ func TestClearLoginAttemptsRefusesAMissingDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "crm.db")
 	t.Setenv(db.EnvPath, path)
 
-	err := runSetup([]string{"--clear-login-attempts=cleared@example.com"}, io.Discard)
+	err := runSetup([]string{"--clear-login-attempts=cleared@example.com"}, strings.NewReader(""), io.Discard)
 	if err == nil {
 		t.Fatal("runSetup() = nil; un path sin base debe fallar cerrado")
 	}
@@ -400,5 +400,205 @@ func TestClearLoginAttemptsRefusesAMissingDatabase(t *testing.T) {
 	}
 	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("se creó una base en %q: el flag debía fallar antes de abrirla (stat: %v)", path, statErr)
+	}
+}
+
+// ownerFixturePassword is the credential of the fixture Owner. It clears the use case's
+// floor (12 characters) and it MUST NOT survive into the confirmation: the assertion that it
+// does not appear is what pins "the password is never echoed".
+const ownerFixturePassword = "clave-del-owner-fixture"
+
+// createOwnerArgs is the valid invocation every Owner test starts from, so each case varies
+// exactly the one thing it is about. Both identifiers are the repository's allowlisted
+// fixtures — never a realistic phone or e-mail.
+func createOwnerArgs() []string {
+	return []string{
+		"--create-owner",
+		"--phone=+5491155500001",
+		"--email=dueno@example.com",
+		"--display-name=Kike",
+		"--password-stdin",
+	}
+}
+
+// countOwnerRows counts the accounts rows that carry the owner role: RF18's invariant is that
+// there is never more than one, so this is the number the bootstrap is measured against.
+func countOwnerRows(t *testing.T, handle *sql.DB) int {
+	t.Helper()
+
+	var count int
+	if err := handle.QueryRow(`SELECT COUNT(*) FROM accounts WHERE role = 'owner'`).Scan(&count); err != nil {
+		t.Fatalf("contar las cuentas Owner: %v", err)
+	}
+	return count
+}
+
+// TestRunSetupCreateOwner pins RF18's happy path against a real migrated file: the account
+// exists once, active, with the role the schema gives it, the phone byte-exact (the channel
+// resolver compares it that way) and the e-mail as the login identifier.
+func TestRunSetupCreateOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crm.db")
+	t.Setenv(db.EnvPath, path)
+
+	var out strings.Builder
+	if err := runSetup(createOwnerArgs(), strings.NewReader(ownerFixturePassword+"\n"), &out); err != nil {
+		t.Fatalf("runSetup() error inesperado: %v", err)
+	}
+
+	handle := openSetupDB(t, path)
+	if got := countOwnerRows(t, handle); got != 1 {
+		t.Fatalf("cuentas con rol owner = %d, se esperaba 1", got)
+	}
+	if got := setupValue(t, handle, `SELECT email FROM accounts WHERE role = 'owner'`); got != "dueno@example.com" {
+		t.Fatalf("email = %q, se esperaba dueno@example.com tal cual se escribió", got)
+	}
+	if got := setupValue(t, handle, `SELECT phone FROM accounts WHERE role = 'owner'`); got != "+5491155500001" {
+		t.Fatalf("phone = %q, se esperaba +5491155500001 byte-exacto", got)
+	}
+	if got := setupValue(t, handle, `SELECT CAST(is_active AS TEXT) FROM accounts WHERE role = 'owner'`); got != "1" {
+		t.Fatalf("is_active = %s, se esperaba 1", got)
+	}
+
+	confirmation := out.String()
+	if !strings.Contains(confirmation, "dueno@example.com") {
+		t.Fatalf("la confirmación no nombra el email del Owner:\n%s", confirmation)
+	}
+	if got := strings.Count(strings.TrimSpace(confirmation), "\n"); got != 0 {
+		t.Fatalf("la confirmación debe ser una sola línea, tiene %d saltos:\n%s", got, confirmation)
+	}
+	// The credential and its hash never reach the terminal (they would land in the
+	// scrollback, the shell log and any screen recording of the installation).
+	if strings.Contains(confirmation, ownerFixturePassword) {
+		t.Fatalf("la confirmación imprime la contraseña:\n%s", confirmation)
+	}
+	if strings.Contains(confirmation, "$argon2id$") {
+		t.Fatalf("la confirmación imprime el hash de la contraseña:\n%s", confirmation)
+	}
+}
+
+// TestRunSetupCreateOwnerRefusesASecondOwner pins the single-owner invariant through the CLI:
+// the row the schema refuses must phrase a person-readable rejection and leave the first
+// account untouched.
+func TestRunSetupCreateOwnerRefusesASecondOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crm.db")
+	t.Setenv(db.EnvPath, path)
+
+	if err := runSetup(createOwnerArgs(), strings.NewReader(ownerFixturePassword+"\n"), io.Discard); err != nil {
+		t.Fatalf("runSetup() primera vez error inesperado: %v", err)
+	}
+
+	// The second attempt deliberately carries a DIFFERENT phone and e-mail: repeating the
+	// same identifiers would let an identifier collision produce the rejection, and the test
+	// would pass without ever exercising the single-owner rule.
+	second := []string{
+		"--create-owner",
+		"--phone=+5491155500002",
+		"--email=segundo@example.com",
+		"--display-name=Otro",
+		"--password-stdin",
+	}
+	err := runSetup(second, strings.NewReader(ownerFixturePassword+"\n"), io.Discard)
+	if err == nil {
+		t.Fatal("runSetup() segunda vez = nil error; un segundo Owner no se puede crear")
+	}
+	if !strings.Contains(err.Error(), "Owner") {
+		t.Fatalf("el rechazo no nombra la cuenta Owner existente: %v", err)
+	}
+
+	handle := openSetupDB(t, path)
+	if got := countOwnerRows(t, handle); got != 1 {
+		t.Fatalf("cuentas con rol owner = %d, se esperaba 1: el rechazo no debe escribir nada", got)
+	}
+	var accounts int
+	if err := handle.QueryRow(`SELECT COUNT(*) FROM accounts`).Scan(&accounts); err != nil {
+		t.Fatalf("contar cuentas: %v", err)
+	}
+	if accounts != 1 {
+		t.Fatalf("cuentas = %d, se esperaba 1: el segundo intento no debe crear ninguna fila", accounts)
+	}
+}
+
+// TestRunSetupCreateOwnerRequiresPasswordStdin pins the security rule of the flag: without
+// --password-stdin the command refuses, and the refusal happens before the database is
+// resolved, so no file appears.
+func TestRunSetupCreateOwnerRequiresPasswordStdin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crm.db")
+	t.Setenv(db.EnvPath, path)
+
+	args := []string{
+		"--create-owner",
+		"--phone=+5491155500001",
+		"--email=dueno@example.com",
+		"--display-name=Kike",
+	}
+	err := runSetup(args, strings.NewReader(ownerFixturePassword+"\n"), io.Discard)
+	if err == nil {
+		t.Fatal("runSetup() sin --password-stdin = nil error; la contraseña solo entra por stdin")
+	}
+	if !strings.Contains(err.Error(), "--password-stdin") {
+		t.Fatalf("el rechazo no nombra --password-stdin, la salida que el operador debe usar: %v", err)
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("se creó una base en %q: el flag debía fallar antes de abrirla (stat: %v)", path, statErr)
+	}
+}
+
+// TestRunSetupCreateOwnerValidatesBeforeCreatingTheDatabase pins the ordering: an input the
+// use case rejects must be rejected BEFORE the file is resolved. A phone with separators is
+// the canonical case — it looks right to a person and can never resolve through a channel.
+func TestRunSetupCreateOwnerValidatesBeforeCreatingTheDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crm.db")
+	t.Setenv(db.EnvPath, path)
+
+	args := []string{
+		"--create-owner",
+		"--phone=+54 9 11 5550 0001",
+		"--email=dueno@example.com",
+		"--display-name=Kike",
+		"--password-stdin",
+	}
+	err := runSetup(args, strings.NewReader(ownerFixturePassword+"\n"), io.Discard)
+	if err == nil {
+		t.Fatal("runSetup() con un teléfono con separadores = nil error; se esperaba el rechazo")
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("se creó una base en %q: la validación debía correr antes de abrirla (stat: %v)", path, statErr)
+	}
+}
+
+// TestRunSetupCreateOwnerRunsAlone pins the subcommand exclusivity: --create-owner with the
+// timezone flags is a typo, not a two-in-one, and it writes neither a file nor output.
+func TestRunSetupCreateOwnerRunsAlone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crm.db")
+	t.Setenv(db.EnvPath, path)
+
+	args := append(createOwnerArgs(), "--timezone=UTC")
+	var out strings.Builder
+	err := runSetup(args, strings.NewReader(ownerFixturePassword+"\n"), &out)
+	if err == nil {
+		t.Fatal("runSetup(--create-owner --timezone=UTC) = nil error; los subcomandos son excluyentes")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("una invocación rechazada no debe escribir en la salida:\n%s", out.String())
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("se creó una base en %q: la invocación se rechaza antes de abrirla (stat: %v)", path, statErr)
+	}
+}
+
+// TestRunSetupHelpDocumentsCreateOwner pins that the new subcommand is discoverable in the
+// same Spanish usage, and that --help stays a success.
+func TestRunSetupHelpDocumentsCreateOwner(t *testing.T) {
+	var out strings.Builder
+
+	if err := runSetup([]string{"--help"}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("runSetup(--help) = %v, se esperaba nil (la ayuda no es un error)", err)
+	}
+
+	usage := out.String()
+	for _, want := range []string{"--create-owner", "--phone", "--email", "--password-stdin"} {
+		if !strings.Contains(usage, want) {
+			t.Fatalf("la ayuda no menciona %q:\n%s", want, usage)
+		}
 	}
 }

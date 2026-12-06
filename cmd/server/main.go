@@ -65,7 +65,7 @@ func main() {
 	// timezone. Everything else keeps the server behavior unchanged: no arguments
 	// means "run the backend", exactly as before this subcommand existed.
 	if len(os.Args) > 1 && os.Args[1] == "setup" {
-		if err := runSetup(os.Args[2:], os.Stdout); err != nil {
+		if err := runSetup(os.Args[2:], os.Stdin, os.Stdout); err != nil {
 			log.Fatalf("crm-ai-business: %v", err)
 		}
 		return
