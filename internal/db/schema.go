@@ -318,6 +318,20 @@ var migrations = []migration{
 			ddlLoginAttemptsIdentifierIndex,
 		},
 	},
+	{
+		// Migration 10: RF18's single-owner invariant, as a constraint rather than a
+		// convention. `setup --create-owner` (F4 T3) is the only writer of `accounts`, and
+		// RF18 forbids a second owner; a partial UNIQUE index is the one form of that rule
+		// no writer can interleave around.
+		//
+		// Additive only: an index over a table that migration 1 created, with no row to
+		// rewrite and nothing to backfill — no database can carry two owners when it runs,
+		// because before this step nothing in production wrote an accounts row at all.
+		version: 10,
+		statements: []string{
+			ddlAccountsSingleOwnerIndex,
+		},
+	},
 }
 
 // Timestamps: ISO-8601 UTC with millisecond precision. Lexicographic order
@@ -367,6 +381,22 @@ CREATE TABLE accounts (
 // matters (PRD §3.7).
 const ddlAccountsEmailIndex = `
 CREATE UNIQUE INDEX accounts_email_lower_uniq ON accounts (lower(email))`
+
+// ddlAccountsSingleOwnerIndex makes RF18's single-owner invariant structural: at most one
+// accounts row may carry the owner role.
+//
+// Why a constraint and not a check in the writer: the only writer is
+// `setup --create-owner`, and "count the owners, then insert" is a lost race between two
+// concurrent bootstraps — the adapters of this project open deferred transactions
+// (BeginTx), so both can read zero before either inserts. A partial UNIQUE index decides
+// inside SQLite, whatever the interleaving, and cannot be forgotten by a future writer.
+//
+// The key is the role itself and the predicate pins it, so every row the index covers
+// shares one key and UNIQUE admits exactly one. Additive, and safe on every existing file:
+// migration 9 preceded this product's first accounts writer, so no database can already
+// hold two owners when the step runs.
+const ddlAccountsSingleOwnerIndex = `
+CREATE UNIQUE INDEX accounts_single_owner_uniq ON accounts (role) WHERE role = 'owner'`
 
 // ddlClients holds final clients. Internal UUID PK; natural identifiers are
 // nullable UNIQUE columns, never foreign keys (PRD §3.7).
