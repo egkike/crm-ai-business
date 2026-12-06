@@ -456,6 +456,58 @@ type TicketView struct {
 	Events []TicketEventRecord
 }
 
+// BoardTransition is one state change the panel's ticket detail offers: a
+// transition the ticket's type declares FROM the state the ticket is in right
+// now.
+//
+// Notifies is the answer to B6 of odd/tasks/internal-panel.md ("una transición
+// pide confirmación explícita cuando el estado destino tiene `OnEnterAlert` o el
+// origen tiene `OnExitAlert`"), and it is the fact that makes that extra
+// confirmation DUE: when it is true the panel renders the transition's consequence
+// and executes it only on the second POST, and when it is false the transition is
+// applied without a confirmation (B6: "una transición que no avisa no pide
+// confirmación: pedirla siempre enseña a confirmar sin leer").
+//
+// It is computed SERVER-SIDE by the application layer (GetBoardTicket) from the
+// ticket's type configuration, never derived by the transport from a `type`/`from`
+// field of a form: a client that could name the source state or the type would be
+// choosing whether the gate applies (B2: the transport decides neither who may act
+// nor on what).
+type BoardTransition struct {
+	// State is the NAME of the destination state, as the ticket's type declares it:
+	// the value the transition form submits back, and the name the confirmation
+	// shows.
+	State string
+
+	// Notifies reports that this transition produces an alert — the destination
+	// state's OnEnterAlert or the current state's OnExitAlert — so entering it owes
+	// B6's explicit confirmation.
+	Notifies bool
+}
+
+// BoardTicketDetail is ONE ticket as the board's detail needs it: the ticket with
+// its audited history, plus the transitions available from its current state.
+//
+// The read exists because neither half is a transport decision. The ticket must be
+// resolved with the LISTING's visibility rule INSIDE the application layer (B2:
+// "toda acción resuelve primero el ticket con la misma regla de visibilidad del
+// listado"), and the transitions owe B6's confirmation flag (see BoardTransition).
+// A transport carrying the ticket's type and source state would be deciding both.
+type BoardTicketDetail struct {
+	// Ticket is the stored ticket with its history — the shape every ticket read
+	// already answers with, never a second projection of the same row.
+	Ticket TicketView
+
+	// Transitions are the transitions the type declares FROM the ticket's current
+	// state, in the configuration's declaration order (the order the panel renders).
+	//
+	// An empty list is a real answer — the ticket sits in a terminal state, so no
+	// action is offered — and it is deliberately distinguishable from a failed read:
+	// a type configuration that cannot be read is an internal error, because an
+	// empty list would silently skip B6's gate.
+	Transitions []BoardTransition
+}
+
 // CreateTicketCommand is the input of the creation use case.
 type CreateTicketCommand struct {
 	// Motive is the business motive of the contact — the reason the ticket

@@ -819,6 +819,185 @@ func normalizeTicketQuery(query dto.TicketQuery) dto.TicketQuery {
 	return query
 }
 
+// GetBoardTicket is the read behind the panel's ticket detail: ONE ticket with its
+// history, plus the transitions its type declares from the state the ticket is in
+// (odd/tasks/internal-panel.md B2 and B6).
+//
+// It exists because the panel cannot answer those two questions by itself. The
+// ticket has to be resolved with the SAME visibility rule the board lists with, and
+// that rule is derived from the resolved caller (visibilityFor), so it can only be
+// applied inside this layer: a transport that resolved the ticket itself would
+// either widen the view (any id answers) or have to re-implement RF8. And the
+// transitions owe B6's flag — the extra confirmation a transition that notifies
+// requires — which is a fact of the ticket's TYPE configuration: a form carrying
+// `type`/`from` would let the client decide whether the gate applies.
+//
+// Both gates are re-asserted here (AGENTS.md boundary contract 1, double RBAC): the
+// reader gate refuses a caller without a resolved identity, and the internal gate
+// refuses a client role — the board is the team's queue, not the client's view of
+// the business (list_my_tickets is where a client reads its own tickets).
+type GetBoardTicket struct {
+	tickets   TicketStore
+	workflows domain.WorkflowConfigStore
+	wiring    *ticketOptions
+}
+
+// NewGetBoardTicket wires the use case. Both ports are fail-closed: without the
+// store there is no ticket to resolve, and without the workflow store the
+// transitions — and the B6 flag they carry — could not be computed, which would
+// answer a detail that silently skips the confirmation gate. The options arrive for
+// the same reason every other ticket-engine use case takes them: one engine, one
+// wiring.
+func NewGetBoardTicket(tickets TicketStore, workflows domain.WorkflowConfigStore, options ...TicketOption) (*GetBoardTicket, error) {
+	if tickets == nil {
+		return nil, errors.New("tickets: se requiere un TicketStore para leer el detalle del board")
+	}
+	if workflows == nil {
+		return nil, errors.New("tickets: se requiere un WorkflowConfigStore para leer el detalle del board")
+	}
+	wiring, err := applyTicketOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	return &GetBoardTicket{tickets: tickets, workflows: workflows, wiring: wiring}, nil
+}
+
+// Execute returns the ticket with its history and its available transitions.
+//
+// The order of the decisions is the contract:
+//
+//  1. the gates (resolved reader, internal team) — a caller that may not read the
+//     board reads nothing at all;
+//  2. the identifier (an empty one is a semantic rejection, not a store query);
+//  3. the ticket, where "does not exist" is the same rejection every other ticket
+//     action uses;
+//  4. the VISIBILITY (B2), which is the reason this read lives here: a ticket
+//     outside the caller's RF8 view answers exactly like a missing one — same code,
+//     same sentence — so the rejection never confirms that the id is a real ticket
+//     of this business. The type configuration is read AFTER this step, so even an
+//     invisible ticket with a broken configuration cannot answer a different error
+//     and leak its existence;
+//  5. the ticket's type configuration, read only to know which transitions exist
+//     and which of them notify. A configuration that cannot be read is an INTERNAL
+//     error, never a detail with no transitions: an empty list would let the panel
+//     skip B6's confirmation silently for every transition of that ticket.
+func (uc *GetBoardTicket) Execute(ctx context.Context, caller auth.Caller, ticketID string) (dto.BoardTicketDetail, error) {
+	if err := requireTicketReader(caller); err != nil {
+		return dto.BoardTicketDetail{}, err
+	}
+	if err := requireTicketLister(caller); err != nil {
+		return dto.BoardTicketDetail{}, err
+	}
+
+	id := strings.TrimSpace(ticketID)
+	if id == "" {
+		return dto.BoardTicketDetail{}, errTicketIDRequired
+	}
+
+	ticket, found, err := uc.tickets.GetTicket(ctx, id)
+	if err != nil {
+		return dto.BoardTicketDetail{}, fmt.Errorf("tickets: leer el ticket: %w", err)
+	}
+	if !found {
+		return dto.BoardTicketDetail{}, errTicketNotFound
+	}
+
+	// B2: the SAME rule the board listed the ticket with. An invisible ticket is
+	// refused with the not-found rejection above, never with a message that
+	// distinguishes "exists but is not yours" from "does not exist".
+	visibility, err := visibilityFor(caller)
+	if err != nil {
+		return dto.BoardTicketDetail{}, err
+	}
+	if !ticketVisibleTo(visibility, ticket) {
+		return dto.BoardTicketDetail{}, errTicketNotFound
+	}
+
+	config, err := boardWorkflow(ctx, uc.workflows, ticket)
+	if err != nil {
+		return dto.BoardTicketDetail{}, err
+	}
+	transitions, err := boardTransitions(config, ticket)
+	if err != nil {
+		return dto.BoardTicketDetail{}, err
+	}
+
+	events, err := uc.tickets.ListTicketEvents(ctx, ticket.ID)
+	if err != nil {
+		return dto.BoardTicketDetail{}, fmt.Errorf("tickets: leer el historial del ticket: %w", err)
+	}
+
+	return dto.BoardTicketDetail{
+		Ticket:      dto.TicketView{Ticket: ticket, Events: events},
+		Transitions: transitions,
+	}, nil
+}
+
+// boardWorkflow reads the configuration of the ticket's type for the board's read.
+//
+// It does NOT reuse loadWorkflow, and the difference is deliberate: that helper is the
+// engine's fail-closed gate for configurations it is about to EXECUTE (it phrases
+// "no existe el tipo de ticket" as a semantic rejection, which is right when a human
+// named the type). Here nobody chose the type — it is the stored type of a ticket that
+// exists — so a missing or unreadable configuration is not a caller mistake, it is a
+// broken database, and the honest answer is the internal error the panel renders as a
+// failure. Returning the semantic rejection instead would tell the operator to fix a
+// type they never named, and returning a detail with no transitions would skip B6's
+// gate.
+func boardWorkflow(ctx context.Context, workflows domain.WorkflowConfigStore, ticket dto.TicketRecord) (domain.WorkflowConfig, error) {
+	config, found, err := workflows.LoadConfig(ctx, strings.TrimSpace(ticket.TicketType))
+	if err != nil {
+		return domain.WorkflowConfig{}, fmt.Errorf(
+			"tickets: leer el workflow del tipo %q del ticket %s: %w", ticket.TicketType, ticket.ID, err)
+	}
+	if !found {
+		return domain.WorkflowConfig{}, fmt.Errorf(
+			"tickets: el tipo %q del ticket %s no tiene un workflow configurado", ticket.TicketType, ticket.ID)
+	}
+	return config, nil
+}
+
+// boardTransitions computes the transitions offered for one ticket, with B6's flag.
+//
+// The rule is B6's verbatim: a transition notifies when the DESTINATION state has
+// OnEnterAlert or the ORIGIN state (the state the ticket is in) has OnExitAlert. The
+// two flags are read from the same configuration that declares the transition, so the
+// answer can never disagree with what the transition will actually do when executed.
+// An empty result is a real answer: the ticket's state declares no outgoing
+// transition, so it is terminal and the board offers nothing.
+//
+// A state the configuration does not declare is refused as an internal error instead
+// of being treated as "does not notify": that case means the ticket (or a transition
+// of its type) points at a state the type no longer declares, and answering
+// Notifies=false for it would be a silent authorization of an unconfirmed action.
+func boardTransitions(config domain.WorkflowConfig, ticket dto.TicketRecord) ([]dto.BoardTransition, error) {
+	from := string(ticket.State)
+	source, declared := config.State(from)
+	if !declared {
+		return nil, fmt.Errorf(
+			"tickets: el ticket %s está en el estado %q, que el workflow del tipo %q no declara",
+			ticket.ID, from, config.TypeName)
+	}
+
+	transitions := make([]dto.BoardTransition, 0, len(config.Transitions))
+	for _, transition := range config.Transitions {
+		if transition.From != from {
+			continue
+		}
+		target, declared := config.State(transition.To)
+		if !declared {
+			return nil, fmt.Errorf(
+				"tickets: el workflow del tipo %q declara la transición %q → %q hacia un estado que no declara",
+				config.TypeName, transition.From, transition.To)
+		}
+		transitions = append(transitions, dto.BoardTransition{
+			State:    transition.To,
+			Notifies: source.OnExitAlert || target.OnEnterAlert,
+		})
+	}
+	return transitions, nil
+}
+
 // AddTicketNote is the re-engagement base of RF5 behind add_ticket_note: "si el
 // Cliente vuelve sobre lo mismo con un ticket abierto de ese tipo, sus mensajes
 // se agregan como eventos al ticket existente y no se crea uno nuevo".

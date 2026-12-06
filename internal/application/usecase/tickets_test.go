@@ -41,6 +41,10 @@ type fakeTickets struct {
 	countQueries  []dto.TicketQuery
 	clientQueries []clientQuery
 
+	// gets records every GetTicket id, which is how a test pins that a use case
+	// refused before reading anything at all.
+	gets []string
+
 	createErr     error
 	getErr        error
 	listErr       error
@@ -152,6 +156,7 @@ func (f *fakeTickets) CreateTicket(_ context.Context, ticket dto.NewTicket) erro
 }
 
 func (f *fakeTickets) GetTicket(_ context.Context, id string) (dto.TicketRecord, bool, error) {
+	f.gets = append(f.gets, id)
 	if f.getErr != nil {
 		return dto.TicketRecord{}, false, f.getErr
 	}
@@ -1870,4 +1875,333 @@ func TestAssignTicketRequiresBothIdentifiers(t *testing.T) {
 	assertSemantic(t, err, usecase.CodeInvalidTicket, "indicá la cuenta del equipo que va a recibir el ticket.")
 
 	mustNotWriteAssignment(t, store)
+}
+
+// --- The panel's ticket detail (B2 + B6) -----------------------------------
+//
+// The read behind the board's ticket page answers two facts the transport may not
+// decide: the ticket, resolved with the LISTING's visibility rule (B2), and the
+// transitions it offers, each carrying whether it owes B6's extra confirmation.
+
+// boardTicketUC wires the detail read over the doubles.
+func boardTicketUC(t *testing.T, store *fakeTickets) *usecase.GetBoardTicket {
+	t.Helper()
+	uc, err := usecase.NewGetBoardTicket(store, store.workflows)
+	if err != nil {
+		t.Fatalf("NewGetBoardTicket() error inesperado: %v", err)
+	}
+	return uc
+}
+
+// mustNotReadTicket pins the fail-closed half of a refusal: a caller that may not
+// read the detail neither reads a ticket nor loads a configuration.
+func mustNotReadTicket(t *testing.T, store *fakeTickets) {
+	t.Helper()
+	if len(store.gets) != 0 {
+		t.Fatalf("tickets leídos = %v, el rechazo debía ocurrir antes de leer", store.gets)
+	}
+	if len(store.workflows.loads) != 0 {
+		t.Fatalf("workflows leídos = %v, el rechazo debía ocurrir antes de cargar la config", store.workflows.loads)
+	}
+}
+
+// TestNewGetBoardTicketRequiresItsPorts pins the fail-closed construction rule: a nil
+// port is a wiring error, never a use case that answers half the detail.
+func TestNewGetBoardTicketRequiresItsPorts(t *testing.T) {
+	store := newFakeTickets()
+
+	if _, err := usecase.NewGetBoardTicket(nil, store.workflows); err == nil {
+		t.Fatal("NewGetBoardTicket(nil, workflows) = nil, se esperaba el rechazo del puerto faltante")
+	}
+	if _, err := usecase.NewGetBoardTicket(store, nil); err == nil {
+		t.Fatal("NewGetBoardTicket(tickets, nil) = nil, se esperaba el rechazo del puerto faltante")
+	}
+
+	// The option set is the engine's, so a nil clock is refused here too.
+	if _, err := usecase.NewGetBoardTicket(store, store.workflows, usecase.WithClock(nil)); err == nil {
+		t.Fatal("NewGetBoardTicket(..., WithClock(nil)) = nil, se esperaba el rechazo del reloj nulo")
+	}
+}
+
+// TestGetBoardTicketResolvesTheTicketWithTheListingVisibility pins B2 for this read:
+// a ticket outside the caller's RF8 view answers EXACTLY like a ticket nobody carries
+// — same code, same sentence — so the rejection never confirms that the id is real.
+// The type configuration is not even loaded for it, which is what keeps a broken
+// config from answering a different error and leaking the ticket's existence.
+func TestGetBoardTicketResolvesTheTicketWithTheListingVisibility(t *testing.T) {
+	ctx := context.Background()
+	store := newFakeTickets()
+	store.seed(dto.TicketRecord{ID: ownAssignedID, ClientID: clientA, AssignedTo: staffID})
+	store.seed(dto.TicketRecord{ID: peerAssignedID, ClientID: clientA, AssignedTo: peerStaffID})
+	uc := boardTicketUC(t, store)
+
+	var (
+		missingSemantic *usecase.SemanticError
+		hiddenSemantic  *usecase.SemanticError
+	)
+
+	_, missingErr := uc.Execute(ctx, ticketCaller(staffID, auth.RoleStaff), "ticket-que-nadie-carga")
+	assertSemantic(t, missingErr, usecase.CodeTicketNotFound, "no existe un ticket con ese identificador.")
+	if !errors.As(missingErr, &missingSemantic) {
+		t.Fatalf("err = %v (%T), se esperaba *usecase.SemanticError", missingErr, missingErr)
+	}
+
+	store.workflows.loads = nil
+	_, hiddenErr := uc.Execute(ctx, ticketCaller(staffID, auth.RoleStaff), peerAssignedID)
+	assertSemantic(t, hiddenErr, usecase.CodeTicketNotFound, "no existe un ticket con ese identificador.")
+	if !errors.As(hiddenErr, &hiddenSemantic) {
+		t.Fatalf("err = %v (%T), se esperaba *usecase.SemanticError", hiddenErr, hiddenErr)
+	}
+
+	if hiddenSemantic.Code() != missingSemantic.Code() || hiddenSemantic.Message() != missingSemantic.Message() {
+		t.Fatalf("el ticket invisible respondió %q/%q y el inexistente %q/%q: las dos respuestas deben ser indistinguibles",
+			hiddenSemantic.Code(), hiddenSemantic.Message(), missingSemantic.Code(), missingSemantic.Message())
+	}
+	if len(store.workflows.loads) != 0 {
+		t.Fatalf("workflows leídos = %v para un ticket invisible: la visibilidad se decide antes de la config",
+			store.workflows.loads)
+	}
+
+	// The other half of B2: a visible ticket answers, with its history and its
+	// transitions.
+	detail, err := uc.Execute(ctx, ticketCaller(staffID, auth.RoleStaff), ownAssignedID)
+	if err != nil {
+		t.Fatalf("Execute(ownAssignedID) error inesperado: %v", err)
+	}
+	if detail.Ticket.Ticket.ID != ownAssignedID {
+		t.Fatalf("ticket = %q, se esperaba %q", detail.Ticket.Ticket.ID, ownAssignedID)
+	}
+	if len(detail.Ticket.Events) == 0 {
+		t.Fatal("el detalle llegó sin historial: el lector del panel no puede auditar la conversación")
+	}
+}
+
+// TestGetBoardTicketAnswersTheOwnerTheWholeBusiness pins that the same ticket the
+// staff caller cannot see is answered — with its transitions — to an owner.
+func TestGetBoardTicketAnswersTheOwnerTheWholeBusiness(t *testing.T) {
+	store := newFakeTickets()
+	store.seed(dto.TicketRecord{ID: peerAssignedID, ClientID: clientA, AssignedTo: peerStaffID})
+	uc := boardTicketUC(t, store)
+
+	detail, err := uc.Execute(context.Background(), ticketCaller(ownerID, auth.RoleOwner), peerAssignedID)
+	if err != nil {
+		t.Fatalf("Execute() error inesperado: %v", err)
+	}
+	if detail.Ticket.Ticket.ID != peerAssignedID {
+		t.Fatalf("ticket = %q, se esperaba %q", detail.Ticket.Ticket.ID, peerAssignedID)
+	}
+	if len(detail.Ticket.Events) == 0 {
+		t.Fatal("el detalle llegó sin historial")
+	}
+	// The seeded 'consulta' pipeline only moves nuevo → atendido, and neither state
+	// declares an alert flag.
+	if len(detail.Transitions) != 1 {
+		t.Fatalf("transiciones = %+v, se esperaba la única que declara el tipo en 'nuevo'", detail.Transitions)
+	}
+	if detail.Transitions[0].State != string(dto.TicketStateAttended) || detail.Transitions[0].Notifies {
+		t.Fatalf("transición = %+v, se esperaba {atendido false}", detail.Transitions[0])
+	}
+}
+
+// TestGetBoardTicketMarksOnlyTheTransitionsThatNotify pins B6's rule: a transition
+// notifies exactly when the DESTINATION declares OnEnterAlert or the ORIGIN declares
+// OnExitAlert. It covers neither, target only, source only and both, and it pins that
+// only the transitions FROM the ticket's current state are offered, in the
+// configuration's declaration order.
+func TestGetBoardTicketMarksOnlyTheTransitionsThatNotify(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		quietID   = "ffffffff-ffff-4fff-8fff-000000000001"
+		leavingID = "ffffffff-ffff-4fff-8fff-000000000002"
+	)
+
+	// 'tablero' declares every combination of the two flags around two origin states:
+	// a quiet one and one that alerts on exit.
+	tablero := domain.WorkflowConfig{
+		TypeName:     "tablero",
+		InitialState: "tranquilo",
+		States: []domain.StateConfig{
+			{Name: "tranquilo"},
+			{Name: "mudo"},
+			{Name: "avisa-al-entrar", OnEnterAlert: true},
+			{Name: "avisa-al-salir", OnExitAlert: true},
+		},
+		Transitions: []domain.TransitionConfig{
+			{From: "tranquilo", To: "mudo", MinRole: domain.TransitionRoleStaff},
+			{From: "tranquilo", To: "avisa-al-entrar", MinRole: domain.TransitionRoleStaff},
+			{From: "avisa-al-salir", To: "mudo", MinRole: domain.TransitionRoleStaff},
+			{From: "avisa-al-salir", To: "avisa-al-entrar", MinRole: domain.TransitionRoleStaff},
+			{From: "mudo", To: "avisa-al-salir", MinRole: domain.TransitionRoleStaff},
+		},
+	}
+
+	store := newFakeTickets()
+	store.workflows = newFakeWorkflows(domain.ConsultaTemplate(), domain.VentaTemplate(), tablero)
+	store.seed(dto.TicketRecord{ID: quietID, ClientID: clientA, TicketType: "tablero", State: "tranquilo"})
+	store.seed(dto.TicketRecord{ID: leavingID, ClientID: clientA, TicketType: "tablero", State: "avisa-al-salir"})
+	uc := boardTicketUC(t, store)
+
+	cases := []struct {
+		name   string
+		ticket string
+		want   []dto.BoardTransition
+	}{
+		{
+			// Neither flag: the transition applies without a confirmation.
+			name:   "ninguno de los dos avisa",
+			ticket: quietID,
+			want: []dto.BoardTransition{
+				{State: "mudo", Notifies: false},
+				// Destination only.
+				{State: "avisa-al-entrar", Notifies: true},
+			},
+		},
+		{
+			// Source only, and both (the origin alerts on exit, so every transition
+			// out of it owes the confirmation).
+			name:   "el origen avisa al salir",
+			ticket: leavingID,
+			want: []dto.BoardTransition{
+				{State: "mudo", Notifies: true},
+				{State: "avisa-al-entrar", Notifies: true},
+			},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			detail, err := uc.Execute(ctx, ticketCaller(ownerID, auth.RoleOwner), testCase.ticket)
+			if err != nil {
+				t.Fatalf("Execute() error inesperado: %v", err)
+			}
+			if len(detail.Transitions) != len(testCase.want) {
+				t.Fatalf("transiciones = %+v, se esperaban %+v", detail.Transitions, testCase.want)
+			}
+			for index, want := range testCase.want {
+				if detail.Transitions[index] != want {
+					t.Fatalf("transición %d = %+v, se esperaba %+v (orden de declaración)", index,
+						detail.Transitions[index], want)
+				}
+			}
+		})
+	}
+}
+
+// TestGetBoardTicketFailsClosedWithoutAReadableConfiguration pins that a ticket whose
+// type configuration cannot be read answers an INTERNAL error: a detail with no
+// transitions would silently skip B6's gate for every transition of that ticket, and a
+// semantic "no existe el tipo" would blame the operator for a type nobody named.
+func TestGetBoardTicketFailsClosedWithoutAReadableConfiguration(t *testing.T) {
+	ctx := context.Background()
+	owner := ticketCaller(ownerID, auth.RoleOwner)
+
+	t.Run("el tipo no tiene workflow", func(t *testing.T) {
+		store := newFakeTickets()
+		store.seed(dto.TicketRecord{ID: "ticket-huerfano", ClientID: clientA, TicketType: "tipo-sin-config"})
+		uc := boardTicketUC(t, store)
+
+		detail, err := uc.Execute(ctx, owner, "ticket-huerfano")
+		if err == nil {
+			t.Fatalf("Execute() = %+v, se esperaba el error interno de una config ausente", detail)
+		}
+		assertInternalError(t, err)
+		if len(detail.Transitions) != 0 {
+			t.Fatalf("transiciones = %+v, un fallo de lectura no puede responder transiciones", detail.Transitions)
+		}
+	})
+
+	t.Run("el almacén de workflows falla", func(t *testing.T) {
+		store := newFakeTickets()
+		store.seed(dto.TicketRecord{ID: "ticket-1", ClientID: clientA})
+		store.workflows.loadErr = errBoardWorkflowDown
+		uc := boardTicketUC(t, store)
+
+		detail, err := uc.Execute(ctx, owner, "ticket-1")
+		if err == nil {
+			t.Fatalf("Execute() = %+v, se esperaba el error interno del almacén", detail)
+		}
+		assertInternalError(t, err)
+		if !errors.Is(err, errBoardWorkflowDown) {
+			t.Fatalf("err = %v, se esperaba el error del almacén envuelto", err)
+		}
+		if len(detail.Transitions) != 0 {
+			t.Fatalf("transiciones = %+v, un fallo de lectura no puede responder transiciones", detail.Transitions)
+		}
+	})
+}
+
+// errBoardWorkflowDown is the store failure of the workflow registry, wrapped by the
+// use case and unwrappable by the caller.
+var errBoardWorkflowDown = errors.New("workflows: el almacén no responde")
+
+// assertInternalError pins that an answer is NOT a semantic rejection: an internal
+// failure is the only thing the sanitization boundary collapses to a generic message.
+func assertInternalError(t *testing.T, err error) {
+	t.Helper()
+	var semantic *usecase.SemanticError
+	if errors.As(err, &semantic) {
+		t.Fatalf("err = %v, se esperaba un error interno, no el rechazo semántico %q", err, semantic.Code())
+	}
+}
+
+// TestGetBoardTicketAnswersATerminalTicketWithNoTransitions pins the difference the
+// detail relies on: an empty list is a real answer for a ticket that sits in a
+// terminal state, so the panel offers no action — unlike a failed read, which must not
+// look like "nothing to do".
+func TestGetBoardTicketAnswersATerminalTicketWithNoTransitions(t *testing.T) {
+	store := newFakeTickets()
+	store.seed(dto.TicketRecord{ID: "ticket-resuelto", ClientID: clientA, State: "resuelto"})
+	uc := boardTicketUC(t, store)
+
+	detail, err := uc.Execute(context.Background(), ticketCaller(ownerID, auth.RoleOwner), "ticket-resuelto")
+	if err != nil {
+		t.Fatalf("Execute() error inesperado: %v", err)
+	}
+	if detail.Transitions == nil {
+		t.Fatal("transiciones = nil, se esperaba la lista vacía de un estado terminal")
+	}
+	if len(detail.Transitions) != 0 {
+		t.Fatalf("transiciones = %+v, 'resuelto' no declara ninguna salida", detail.Transitions)
+	}
+}
+
+// TestGetBoardTicketRefusesAClientAndAnEmptyIdentifier pins the two input gates: the
+// board detail is the team's queue, so a client role is refused (list_my_tickets is
+// where a client reads its own tickets), and an absent identifier is a semantic
+// rejection. Neither path touches the data.
+func TestGetBoardTicketRefusesAClientAndAnEmptyIdentifier(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("un cliente no lee el board", func(t *testing.T) {
+		store := newFakeTickets()
+		store.seed(dto.TicketRecord{ID: "ticket-propio", ClientID: clientA, AssignedTo: ""})
+		uc := boardTicketUC(t, store)
+
+		_, err := uc.Execute(ctx, ticketCaller(clientA, auth.RoleClient), "ticket-propio")
+		assertSemantic(t, err, usecase.CodeRoleNotAllowed,
+			"tu rol no permite listar los tickets del negocio.")
+		mustNotReadTicket(t, store)
+	})
+
+	t.Run("sin identificador no se lee nada", func(t *testing.T) {
+		for _, empty := range []string{"", "   "} {
+			store := newFakeTickets()
+			uc := boardTicketUC(t, store)
+
+			_, err := uc.Execute(ctx, ticketCaller(ownerID, auth.RoleOwner), empty)
+			assertSemantic(t, err, usecase.CodeInvalidTicket,
+				"el identificador del ticket es obligatorio.")
+			mustNotReadTicket(t, store)
+		}
+	})
+
+	t.Run("sin identidad resuelta no se lee nada", func(t *testing.T) {
+		store := newFakeTickets()
+		uc := boardTicketUC(t, store)
+
+		_, err := uc.Execute(ctx, auth.Caller{}, "ticket-propio")
+		assertSemantic(t, err, usecase.CodeRoleNotAllowed, "tu rol no permite consultar tickets.")
+		mustNotReadTicket(t, store)
+	})
 }
