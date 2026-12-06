@@ -132,16 +132,23 @@ func (h *Handler) submitLogin(w http.ResponseWriter, r *http.Request, session se
 func (h *Handler) renderLoginResult(w http.ResponseWriter, r *http.Request, csrfValue, email string, result usecase.LoginResult) {
 	switch result.Status {
 	case usecase.LoginAuthenticated:
+		// The CSRF token is MINTED FIRST, before a single cookie is written, and the order is
+		// the contract: minting is the only step of this branch that can fail, and a response
+		// that had already set the session cookie would answer 500 while leaving a live
+		// session in the browser (advisories R1-session-cookie-before-csrf-rotation-failure
+		// and R3-login-partial-cookie-on-csrf-mint-failure). With the mint out of the way the
+		// two Set-Cookie calls cannot fail, so the pair is written atomically or not at all.
+		//
 		// The session cookie carries the token in the clear, as C5 fixes; the row keeps only
 		// its sha256. The CSRF token is rotated in the same response: without rotation a
 		// leaked pre-login token would be valid for the session that just began (C6).
-		http.SetCookie(w, newPanelCookie(r, sessionCookieName, result.Token))
-		rotated, err := mintCSRFToken()
+		rotated, err := h.deps.MintCSRF()
 		if err != nil {
 			log.Printf("panel: no se pudo rotar el token CSRF tras el login: %v", err)
 			h.renderError(w, http.StatusInternalServerError, msgInternal)
 			return
 		}
+		http.SetCookie(w, newPanelCookie(r, sessionCookieName, result.Token))
 		http.SetCookie(w, newPanelCookie(r, csrfCookieName, rotated))
 		seeOther(w, r, "/")
 

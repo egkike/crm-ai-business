@@ -670,11 +670,30 @@ func newMux(mcpHandler http.Handler) *http.ServeMux {
 // newPanelServer builds the panel's own loopback listener. Same binding invariant as the MCP
 // server — the address is a constant, only the port varies (PANEL_PORT, default 3002) — and
 // the panel handler owns its routes, headers and cookies.
+//
+// Every HTTP timeout is set here, and the reason is the risk a missing one leaves open: a
+// loopback connection that opens a request and then holds it (a stalled client, a half-open
+// socket, a tab whose machine went to sleep mid-form) keeps the handler and its goroutine
+// alive for as long as it likes. The panel serves documents and static assets and NOTHING
+// streams — no SSE, no long poll, no chunked body — so a write deadline is safe: the largest
+// response is a few kilobytes of HTML and a content-hashed stylesheet.
+//
+//   - ReadHeaderTimeout (5 s) bounds the slow-header trick, the cheapest one to exploit.
+//   - ReadTimeout (10 s) bounds the whole request, body included: a login form is a few
+//     hundred bytes, so ten seconds is generous rather than tight.
+//   - WriteTimeout (30 s) bounds the handler plus the response, which is where a handler
+//     stuck on a locked SQLite write lands; 30 s is longer than the store's own patience
+//     (busy_timeout=5000) so a legitimate slow answer is never cut in half.
+//   - IdleTimeout (120 s) bounds a kept-alive connection between requests, so a browser that
+//     went away does not pin a slot until the process restarts.
 func newPanelServer(port int, panel http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              fmt.Sprintf("127.0.0.1:%d", port),
 		Handler:           panel,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 }
 

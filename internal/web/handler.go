@@ -103,6 +103,15 @@ type Dependencies struct {
 
 	// Assets is the embedded design layer, plus the stylesheet resolved for it.
 	Assets Assets
+
+	// MintCSRF mints the token that ROTATES the double-submit after an authenticated login
+	// (C6). It is an injectable seam, not a configuration knob: crypto/rand cannot be asked to
+	// fail, and the failure of exactly this mint is the one that must be provable — the
+	// response that hands a session to the browser must not be able to keep half of it
+	// (advisories R1-session-cookie-before-csrf-rotation-failure and
+	// R3-login-partial-cookie-on-csrf-mint-failure). Nil means the real minter, so the
+	// composition root wires nothing and production behaviour is unchanged.
+	MintCSRF func() (string, error)
 }
 
 // Handler is the panel's HTTP surface. It implements http.Handler.
@@ -132,6 +141,12 @@ func NewHandler(deps Dependencies) (*Handler, error) {
 	templates, err := parseTemplates()
 	if err != nil {
 		return nil, err
+	}
+
+	// The default is applied here, once, so every handler has a minter: a nil seam would be a
+	// panic on the request that rotates the token, which is the login that just succeeded.
+	if deps.MintCSRF == nil {
+		deps.MintCSRF = mintCSRFToken
 	}
 
 	handler := &Handler{deps: deps, templates: templates}
