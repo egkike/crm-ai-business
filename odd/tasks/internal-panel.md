@@ -49,20 +49,22 @@ las decisiones de producto de apertura están en L2–L5 y las disposiciones del
 >   gráficos simples de tendencia semanal.
 > - **Prioridad**: Must (F4 base / F5 fidelización + export)
 
-**S6 — RF18: bootstrap por CLI mínimo**
+**S6 — RF18: bootstrap por CLI mínimo** *(revisado en T3: cita el PRD v1.15, ver L29)*
 
 > **RF18: Bootstrap por CLI mínimo**
-> - **Descripción**: `crm-ai-business setup --create-owner` crea la cuenta Owner (único paso
->   de terminal del producto); el resto del setup se hace en el panel. Hasta F4 (panel), las
->   fases de desarrollo usan fixtures documentadas.
+> - **Descripción**: `crm-ai-business setup --create-owner` crea la cuenta Owner; junto con
+>   `setup --timezone` (RF10) son los dos pasos de bootstrap por terminal del producto, y el
+>   resto del setup se hace en el panel. Hasta F4 (panel), las fases de desarrollo usan
+>   fixtures documentadas.
 > - **Prioridad**: Must (F4)
 > - **Criterios de Aceptación**:
->   - [ ] Dada una DB vacía, cuando corre `setup --create-owner`, entonces la cuenta queda
->     resuelvable como `owner` por teléfono y no se puede crear un segundo owner (invariante
+>   - [ ] Dada una DB vacía, cuando corre `setup --create-owner`, entonces la cuenta se
+>     resuelve como `owner` por teléfono y no se puede crear un segundo owner (invariante
 >     single-owner heredada).
 
-*(El PRD escribe literalmente "resuelvable": se cita verbatim y el typo viaja al rider de la
-revisión 1.15 junto con la frase de "único paso de terminal" de L6.)*
+*(Citado verbatim del PRD **v1.15**. La cita anterior de este mismo `S6` decía «único paso de
+terminal del producto» y «resuelvable»: L8 ordenó la revisión 1.15 dentro de T3, y la cita vieja
+queda registrada en L29 como evidencia de qué cambió.)*
 
 **S7 — F4: entregables y Definition of Done**
 
