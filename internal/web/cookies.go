@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/egkike/crm-ai-business/internal/domain"
 )
@@ -77,6 +78,17 @@ func newPanelCookie(r *http.Request, name, value string) *http.Cookie {
 		Secure:   !isLoopbackHost(r.Host),
 		SameSite: http.SameSiteStrictMode,
 	}
+}
+
+// clearPanelCookie expires one panel cookie in this response. The attributes are the ones
+// newPanelCookie fixes (Path=/, HttpOnly, SameSite, Secure on loopback policy), because a
+// browser only replaces a cookie that matches on name, path and domain: an expiry with a
+// different Path would leave the old value alive.
+func clearPanelCookie(w http.ResponseWriter, r *http.Request, name string) {
+	cookie := newPanelCookie(r, name, "")
+	cookie.MaxAge = -1
+	cookie.Expires = time.Unix(0, 0).UTC()
+	http.SetCookie(w, cookie)
 }
 
 // isLoopbackHost reports whether the request's Host is the loopback origin the panel is

@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egkike/crm-ai-business/internal/auth"
 	"github.com/egkike/crm-ai-business/internal/db"
@@ -539,4 +541,63 @@ func TestGateFailsClosedOnACorruptDenialInstant(t *testing.T) {
 	if _, err := gate.RecordFailure(ctx, identifier, loginBase.Add(20*time.Minute)); err == nil {
 		t.Fatal("RecordFailure() aceptó un denied_since que no es un instante canónico")
 	}
+}
+
+// TestMaskIdentifierKeepsTheLocalPartOutOfTheLog pins the PII convention the function's own
+// doc declares, for the shapes that used to leak: R1-002 of review-a66bc54473160a48 reported
+// short identifiers returned in clear. The 1-2 character branch without '@' already masked
+// them; the case that really did return an address in clear is a ONE-character local part,
+// where the "folded to its first character" rule degenerates into the identity because there
+// is no room left for a mask.
+//
+// The panel logs the sustained denial of C9 with this same function, so this is the only
+// implementation of the rule: a second copy would drift, and a raw address would reach a log
+// file. AGENTS.md "Secrets & PII" allows the mask to keep the domain — it is the business's,
+// not a person's — and forbids keeping the local part.
+func TestMaskIdentifierKeepsTheLocalPartOutOfTheLog(t *testing.T) {
+	cases := []struct {
+		name       string
+		identifier string
+		want       string
+		localPart  string
+	}{
+		{name: "un email normal", identifier: "duenia@example.com", want: "d*****@example.com", localPart: "duenia"},
+		{name: "una parte local de un carácter", identifier: "a@example.com", want: "*@example.com"},
+		{name: "una parte local de un carácter sin dominio", identifier: "a@", want: "*@"},
+		{name: "dos caracteres sin arroba", identifier: "ab", want: "**"},
+		{name: "un carácter sin arroba", identifier: "a", want: "*"},
+		{name: "tres caracteres sin arroba se tapan enteros", identifier: "abc", want: "***"},
+		{name: "un teléfono conserva sólo los últimos cuatro", identifier: "5491123456789", want: "*********6789"},
+		{name: "una parte local multibyte no se corta a la mitad", identifier: "ñ@x.com", want: "*@x.com"},
+		{name: "primer carácter multibyte conservado como runa", identifier: "ñu@x.com", want: "ñ*@x.com"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			masked := auth.MaskIdentifier(tc.identifier)
+			if masked != tc.want {
+				t.Fatalf("MaskIdentifier(%q) = %q, se espera %q", tc.identifier, masked, tc.want)
+			}
+			if masked == tc.identifier {
+				t.Fatalf("MaskIdentifier(%q) devolvió el identificador en claro", tc.identifier)
+			}
+			if tc.localPart != "" && strings.Contains(masked, tc.localPart) {
+				t.Fatalf("MaskIdentifier(%q) = %q deja la parte local en claro", tc.identifier, masked)
+			}
+		})
+	}
+
+	t.Run("toda máscara es UTF-8 válido", func(t *testing.T) {
+		for _, identifier := range []string{"ñ@x.com", "ñu@x.com", "ä@b.c", "日本語@x.com", "ñññ", "@x.com"} {
+			if masked := auth.MaskIdentifier(identifier); !utf8.ValidString(masked) {
+				t.Fatalf("MaskIdentifier(%q) = %q no es UTF-8 válido", identifier, masked)
+			}
+		}
+	})
+
+	t.Run("el identificador vacío no inventa caracteres", func(t *testing.T) {
+		if masked := auth.MaskIdentifier(""); masked != "" {
+			t.Fatalf("MaskIdentifier(\"\") = %q, se espera la cadena vacía", masked)
+		}
+	})
 }

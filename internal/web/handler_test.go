@@ -22,18 +22,20 @@ import (
 
 // --- fakes -----------------------------------------------------------------
 
-// stubSessions is domain.SessionStore as the panel uses it: the authenticated read and the
-// activity write. The other three methods are not called by this slice's routes and answer
-// as a store that forgot them would.
+// stubSessions is domain.SessionStore as the panel uses it: the authenticated read, the
+// activity write and the logout's revocation. The two account-wide methods are not called by
+// this package's routes and answer as a store that forgot them would.
 type stubSessions struct {
 	session    domain.Session
 	found      bool
 	findErr    error
 	touchFound bool
 	touchErr   error
+	revokeErr  error
 
 	finds   []string
 	touches []string
+	revokes []string
 }
 
 func (s *stubSessions) CreateSession(_ context.Context, session domain.Session) (domain.Session, error) {
@@ -50,23 +52,26 @@ func (s *stubSessions) TouchSession(_ context.Context, sessionID, seenAt string)
 	return s.touchFound, s.touchErr
 }
 
-func (s *stubSessions) RevokeSession(context.Context, string, string) (bool, error) {
-	return false, nil
+func (s *stubSessions) RevokeSession(_ context.Context, sessionID, revokedAt string) (bool, error) {
+	s.revokes = append(s.revokes, sessionID+"@"+revokedAt)
+	return s.revokeErr == nil, s.revokeErr
 }
 
 func (s *stubSessions) RevokeAccountSessions(context.Context, string, string) (int, error) {
 	return 0, nil
 }
 
-// stubLogin and stubLockout are the wired-but-uncalled use cases of C8 item 7. They exist
-// so the suite proves NewHandler ACCEPTS a complete wiring; no route of this slice reaches
-// them.
+// stubLogin is the always-failing login of the GET suite: it exists so the routing,
+// cookie and header tests never depend on a business answer. The POST suite scripts its own
+// (login_test.go).
 type stubLogin struct{}
 
 func (stubLogin) Authenticate(context.Context, string, string) (usecase.LoginResult, error) {
 	return usecase.LoginResult{}, errors.New("el login no se ejerce en este slice")
 }
 
+// stubLockout is the operator's exit, wired and — as C9 and L16 fix — not called by any
+// route of this slice. It exists so the suite proves NewHandler ACCEPTS a complete wiring.
 type stubLockout struct{}
 
 func (stubLockout) Clear(context.Context, string) (usecase.LockoutCleared, error) {
@@ -109,9 +114,14 @@ func buildPanel(t *testing.T, sessions *stubSessions, assets Assets) *Handler {
 	return handler
 }
 
-// get issues one request with the given cookie values (name → value) and Host.
+// get issues one GET with the given cookie values (name → value) and Host.
 func get(handler http.Handler, path, host string, cookies map[string]string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodGet, path, nil)
+	return issue(handler, http.MethodGet, path, host, cookies)
+}
+
+// issue builds one request of the given method with its cookies and Host.
+func issue(handler http.Handler, method, path, host string, cookies map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, nil)
 	if host != "" {
 		req.Host = host
 	}
@@ -240,6 +250,50 @@ func TestLoginPageKeepsAnExistingCSRFToken(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `value="`+existing+`"`) {
 		t.Fatalf("el formulario no repitió el token presentado")
+	}
+}
+
+// TestLoginPageReplacesAnUnusableCSRFToken pins the branch S-C1 left untested (R3-003 of that
+// review): a token that is PRESENT but is not one this panel mints — truncated, forged, empty
+// — is replaced, never reused. A reused token is a form whose field and cookie disagree, which
+// is a 403 on the person's first submission.
+func TestLoginPageReplacesAnUnusableCSRFToken(t *testing.T) {
+	cases := []struct {
+		name    string
+		present string
+	}{
+		{name: "truncado", present: "abc"},
+		{name: "vacío", present: ""},
+		{name: "forjado con la longitud correcta", present: strings.Repeat("z", 43) + "resto"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			panel := buildPanel(t, &stubSessions{}, Assets{})
+
+			rec := get(panel, "/login", "127.0.0.1:3002", map[string]string{csrfCookieName: tc.present})
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /login = %d, se espera 200", rec.Code)
+			}
+			cookies := rec.Result().Cookies()
+			if len(cookies) != 1 {
+				t.Fatalf("GET /login emitió %d cookies, se espera exactamente el reemplazo", len(cookies))
+			}
+			cookie := cookies[0]
+			if cookie.Name != csrfCookieName {
+				t.Fatalf("cookie = %q, se espera %q", cookie.Name, csrfCookieName)
+			}
+			if cookie.Value == tc.present {
+				t.Fatalf("el token presentado (%q) se reutilizó en vez de reemplazarse", tc.present)
+			}
+			if !isCSRFToken(cookie.Value) {
+				t.Fatalf("el reemplazo no tiene la forma que el panel emite: %q", cookie.Value)
+			}
+			if !strings.Contains(rec.Body.String(), `name="csrf" value="`+cookie.Value+`"`) {
+				t.Fatalf("el campo del formulario no coincide con la cookie reemplazada")
+			}
+		})
 	}
 }
 
@@ -391,6 +445,74 @@ func TestStylesheetIsLinkedWhenTheBuildExists(t *testing.T) {
 	})
 }
 
+// TestHeadAnswersLikeGetWithNoBody pins advisory R3-001: a HEAD of a document used to be the
+// Spanish 405. It now answers exactly like the GET of the same URL — same status, same
+// headers, cookies included — with the body discarded, and no handler was duplicated to do it.
+func TestHeadAnswersLikeGetWithNoBody(t *testing.T) {
+	now := time.Now()
+
+	cases := []struct {
+		name     string
+		path     string
+		cookies  map[string]string
+		sessions *stubSessions
+	}{
+		{name: "acceso", path: "/login", sessions: &stubSessions{}},
+		{name: "raíz sin sesión", path: "/", sessions: &stubSessions{}},
+		{
+			name:     "raíz con sesión",
+			path:     "/",
+			cookies:  authenticated(),
+			sessions: &stubSessions{session: activeSession(now), found: true, touchFound: true},
+		},
+		{name: "inexistente", path: "/no-existe", sessions: &stubSessions{}},
+		{name: "logout", path: "/logout", sessions: &stubSessions{}},
+	}
+
+	wantHeaders := []string{
+		"Content-Type",
+		"Cache-Control",
+		"Location",
+		"Allow",
+		"X-Content-Type-Options",
+		"X-Frame-Options",
+		"Referrer-Policy",
+		"Content-Security-Policy",
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			panel := buildPanel(t, tc.sessions, Assets{})
+
+			want := get(panel, tc.path, "127.0.0.1:3002", tc.cookies)
+			got := issue(panel, http.MethodHead, tc.path, "127.0.0.1:3002", tc.cookies)
+
+			if got.Code != want.Code {
+				t.Fatalf("HEAD %s = %d, el GET responde %d", tc.path, got.Code, want.Code)
+			}
+			// /logout es POST-only y su GET ES un 405 (C2): ahí el HEAD hereda el 405 del
+			// GET, que es justamente la respuesta correcta. Lo que R3-001 prohibía era que un
+			// HEAD de un DOCUMENTO cayera en el 405 del método equivocado.
+			if got.Code == http.StatusMethodNotAllowed && want.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("HEAD %s cayó en el 405 que R3-001 reporta", tc.path)
+			}
+			if body := got.Body.String(); body != "" {
+				t.Fatalf("HEAD %s devolvió %d bytes de cuerpo, se espera ninguno", tc.path, len(body))
+			}
+			for _, header := range wantHeaders {
+				if got.Header().Get(header) != want.Header().Get(header) {
+					t.Fatalf("HEAD %s: cabecera %s = %q, el GET responde %q",
+						tc.path, header, got.Header().Get(header), want.Header().Get(header))
+				}
+			}
+			if len(got.Result().Cookies()) != len(want.Result().Cookies()) {
+				t.Fatalf("HEAD %s emitió %d cookies, el GET responde %d",
+					tc.path, len(got.Result().Cookies()), len(want.Result().Cookies()))
+			}
+		})
+	}
+}
+
 // TestRefusalsAreSpanishDocuments pins C2's "cualquier otra → 404 en español" plus the 405
 // of /logout, which is POST-only by contract and whose verb lands in S-C2.
 func TestRefusalsAreSpanishDocuments(t *testing.T) {
@@ -423,10 +545,11 @@ func TestRefusalsAreSpanishDocuments(t *testing.T) {
 	}
 }
 
-// TestSessionRefusalsFailClosed pins the four ways a presented session authenticates
-// nothing: not found, idle, a store that cannot answer, and a session that died between the
-// read and the activity write. Every one of them is a 303 to the login and NO activity write
-// is invented.
+// TestSessionRefusalsFailClosed pins the three ways a presented session authenticates
+// nothing: not found, idle, and a session that died between the read and the activity write.
+// Every one of them is a 303 to the login and no activity write is invented. The fourth
+// family — a store that cannot answer — is NOT a refusal and has its own test below
+// (advisory R3-002).
 func TestSessionRefusalsFailClosed(t *testing.T) {
 	idle := activeSession(time.Now())
 	idle.LastSeenAt = time.Now().UTC().Add(-domain.SessionInactivityTTL - time.Minute).Format(domain.InstantLayout)
@@ -438,7 +561,6 @@ func TestSessionRefusalsFailClosed(t *testing.T) {
 	}{
 		{name: "token desconocido", sessions: &stubSessions{}},
 		{name: "sesión inactiva", sessions: &stubSessions{session: idle, found: true, touchFound: true}},
-		{name: "el almacén no responde", sessions: &stubSessions{found: true, findErr: errors.New("base rota")}},
 		// La sesión murió entre la lectura y la escritura: se INTENTÓ registrar actividad (una
 		// escritura, la que el store respondió found=false) y el request no autenticó.
 		{name: "murió entre la lectura y la escritura", sessions: &stubSessions{session: activeSession(time.Now()), found: true}, wantActivity: 1},
@@ -453,6 +575,45 @@ func TestSessionRefusalsFailClosed(t *testing.T) {
 			}
 			if len(tc.sessions.touches) != tc.wantActivity {
 				t.Fatalf("escrituras de actividad = %d, se espera %d", len(tc.sessions.touches), tc.wantActivity)
+			}
+		})
+	}
+}
+
+// TestStoreFailureIsNotALogout pins advisory R3-002: when the session store cannot answer,
+// every document answers 500 with the panel's internal-error copy. A 303 to /login would
+// tell a person whose session is intact that it expired and would hide a broken database
+// behind the sentence of an ordinary sign-out.
+func TestStoreFailureIsNotALogout(t *testing.T) {
+	cases := []struct {
+		name     string
+		sessions *stubSessions
+	}{
+		{
+			name:     "la lectura autenticada falla",
+			sessions: &stubSessions{found: true, findErr: errors.New("base rota")},
+		},
+		{
+			name:     "la escritura de actividad falla",
+			sessions: &stubSessions{session: activeSession(time.Now()), found: true, touchErr: errors.New("disco lleno")},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			panel := buildPanel(t, tc.sessions, Assets{})
+
+			for _, path := range []string{"/", "/login"} {
+				rec := get(panel, path, "127.0.0.1:3002", authenticated())
+				if rec.Code != http.StatusInternalServerError {
+					t.Fatalf("GET %s = %d, se espera 500 (un almacén roto no es un logout)", path, rec.Code)
+				}
+				if got := rec.Header().Get("Location"); got != "" {
+					t.Fatalf("GET %s redirigió a %q; un almacén roto no es un logout", path, got)
+				}
+				if !strings.Contains(rec.Body.String(), msgInternal) {
+					t.Fatalf("GET %s no dice %q", path, msgInternal)
+				}
 			}
 		})
 	}

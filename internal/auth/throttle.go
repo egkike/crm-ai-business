@@ -210,7 +210,7 @@ func (t *LoginThrottle) Check(ctx context.Context, identifier string, now time.T
 
 	attempts, found, err := t.attempts.LoadLoginAttempts(ctx, key)
 	if err != nil {
-		return LoginGate{}, fmt.Errorf("gate de login: leer el estado de %s: %w", maskIdentifier(key), err)
+		return LoginGate{}, fmt.Errorf("gate de login: leer el estado de %s: %w", MaskIdentifier(key), err)
 	}
 	if !found {
 		return LoginGate{Allowed: true}, nil
@@ -233,7 +233,7 @@ func (t *LoginThrottle) RecordFailure(ctx context.Context, identifier string, no
 
 	attempts, err := t.attempts.RegisterLoginFailure(ctx, key, instantOf(now), LoginFailureThreshold)
 	if err != nil {
-		return LoginGate{}, fmt.Errorf("gate de login: contar el fallo de %s: %w", maskIdentifier(key), err)
+		return LoginGate{}, fmt.Errorf("gate de login: contar el fallo de %s: %w", MaskIdentifier(key), err)
 	}
 	return verdictAt(attempts, now)
 }
@@ -248,7 +248,7 @@ func (t *LoginThrottle) RecordSuccess(ctx context.Context, identifier string) er
 		return err
 	}
 	if err := t.attempts.ClearLoginAttempts(ctx, key); err != nil {
-		return fmt.Errorf("gate de login: reiniciar el estado de %s: %w", maskIdentifier(key), err)
+		return fmt.Errorf("gate de login: reiniciar el estado de %s: %w", MaskIdentifier(key), err)
 	}
 	return nil
 }
@@ -315,17 +315,60 @@ func instantOf(now time.Time) string {
 	return now.UTC().Format(domain.InstantLayout)
 }
 
-// maskIdentifier keeps a login identifier out of the logs' raw form: RF13's login is
+// MaskIdentifier keeps a login identifier out of the logs' raw form: RF13's login is
 // an e-mail, so the local part is PII and is folded to its first character. The agent
 // runs on the owner's VPS with no telemetry, but a wrapped error can end up in a log
 // file, and AGENTS.md "Secrets & PII" forbids logging raw identifiers there.
-func maskIdentifier(identifier string) string {
+//
+// It is exported because every writer of a masked line must use the SAME convention: the
+// panel's transport logs the sustained denial of C9 with this function, and a second copy
+// of the rule would drift from it, which is how a raw address reaches a log file.
+//
+// The contract is "no character of the local part survives except the mask":
+//
+//	"duenia@example.com" → "d*****@example.com"   (domain stays: it is the business's)
+//	"a@example.com"      → "*@example.com"        (one character leaves no room to mask)
+//	"ab"                 → "**"                  (no domain: short identifiers are all mask)
+//
+// R1-002 of review-a66bc54473160a48 reported short identifiers returned in clear. The 1-2
+// character branch without '@' already masked them; the case that really did return an
+// address in clear is a ONE-character local part, where `at-1` stars is zero stars and the
+// "folded to its first character" rule degenerates into the identity.
+func MaskIdentifier(identifier string) string {
 	at := strings.IndexByte(identifier, '@')
-	if at <= 0 {
-		if len(identifier) <= 2 {
-			return strings.Repeat("*", len(identifier))
-		}
-		return identifier[:1] + strings.Repeat("*", len(identifier)-2) + identifier[len(identifier)-1:]
+	switch {
+	case at > 1:
+		return maskLocalPart(identifier[:at]) + identifier[at:]
+	case at == 1:
+		// A one-character local part IS the secret: the character itself does not survive.
+		return "*" + identifier[at:]
+	case at == 0:
+		// Degenerate input ("@domain"): nothing of it is worth reading in a log.
+		return strings.Repeat("*", len(identifier))
+	default:
+		return maskWithoutDomain(identifier)
 	}
-	return identifier[:1] + strings.Repeat("*", at-1) + identifier[at:]
+}
+
+// maskLocalPart keeps the first CHARACTER of the local part and stars the rest. It counts
+// RUNES on purpose: indexing bytes would cut a multi-byte character in half and write invalid
+// UTF-8 into the log (`ñ` is two bytes; `ñ@x.com` used to render as half a rune).
+func maskLocalPart(local string) string {
+	runes := []rune(local)
+	if len(runes) <= 1 {
+		return strings.Repeat("*", len(runes))
+	}
+	return string(runes[0]) + strings.Repeat("*", len(runes)-1)
+}
+
+// maskWithoutDomain applies the repository's PII convention (AGENTS.md: phones keep their last
+// four digits) to an identifier that carries no domain: the last four characters stay and
+// everything before them is starred. Four characters or fewer are masked whole, because a
+// three-character identifier would otherwise show two thirds of itself.
+func maskWithoutDomain(identifier string) string {
+	runes := []rune(identifier)
+	if len(runes) <= 4 {
+		return strings.Repeat("*", len(runes))
+	}
+	return strings.Repeat("*", len(runes)-4) + string(runes[len(runes)-4:])
 }

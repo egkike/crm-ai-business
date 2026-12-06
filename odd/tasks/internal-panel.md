@@ -200,6 +200,10 @@ antes de llamar a `Authenticate`, que resuelve exactamente lo que recibe (C4 pas
 recorte, ` owner@example.com ` no resuelve, cuesta un intento y responde «credenciales
 incorrectas» por un espacio de más. El caso de uso no trimea: una sola grafía de normalización,
 en el borde.
+- **El aviso de sesión vencida todavía no viaja**: C3 fija el texto (`tu sesión venció. volvé a
+iniciar sesión.`), pero ningún mecanismo lo transporta a través del 303 y hoy el formulario
+aterriza limpio. Es una decisión de transporte pendiente —¿query flag o cookie de un solo
+uso?— con fila propia en el backlog y dueño **T4**, porque toca a todas las pantallas.
 - **El intento que llega al umbral todavía responde `rejected`; el que viene responde
 `throttled`**. Es el criterio de RF13 al pie de la letra (`PRD:571-572`: dados 5 fallos, el 6.º
 intento recibe backoff), y evita que la persona vea «esperá 30 s» sobre un intento que el gate
@@ -692,3 +696,52 @@ intento (C3/C4).
     artefacto generado, no conducta a revisar. Un candidato de ~1.9k líneas entra holgado.
   - **Amendar fue seguro**: `mutation_outcome: not_started` prueba que no había autoridad quemada para
     este rango, así que la regla 11 (nunca amendar después del burn) no se toca.
+
+- **L24** — **S-C2 entregado** (`POST /login`, `POST /logout`, la verificación CSRF y los dos defectos
+  que el review de S-C1 marcó). El transporte traduce los cuatro estados de C3: `authenticated` → cookie
+  de sesión + rotación del CSRF + 303; `rejected` → 200 con la sentencia genérica y `intento N de 5`;
+  `throttled` → **429 con `Retry-After` = `math.Ceil`** (mismo entero para la cabecera y para la
+  sentencia, así no pueden discrepar); `hash_unreadable` → 200 con su sentencia y una línea de log. Un
+  `*domain.SemanticError` de forma va al campo que corresponde.
+  - **Orden del POST**: CSRF **antes** de todo (un 403 no toca gate ni sesión), después el atajo de
+    sesión activa, después el recorte del email una sola vez y la contraseña **sin** recortar.
+  - **`HEAD` contesta como `GET` sin cuerpo** (se descarta el cuerpo, no se duplican handlers) y un
+    **error de store da 500**, no un 303 que se veía como sesión vencida: `resolveSession` ahora
+    distingue «no autenticado» de «no pude preguntar».
+  - **`SustainedDenial` tiene consumidor** (`logSustainedDenial`): cierra la parte de código de `R4-001`
+    y `R4-003`; la receta del operador queda para T9.
+  - **`R1-002`, con corrección de la fila**: el backlog decía «1–2 caracteres sin `@`», y esos ya salían
+    como `*`/`**`. La fuga real era el **local part de un carácter** (`a@example.com` → cero
+    asteriscos, dirección completa en el log). El writer lo probó sobre el masker sin arreglar, arregló
+    eso y dejó la corrección en el doc comment del test; la fila del backlog se cerró con la verdad.
+  - **Brecha de contrato declarada, no inventada**: el aviso de sesión vencida de C3 no tiene mecanismo
+    de transporte; el writer se negó a inventarlo y quedó como fila `flash-caducidad` con dueño T4
+    (ver C3).
+  - **Decisiones de borde**: el 429 renderiza el formulario completo (con el token que ya tenía) porque
+    C2/C3 fijan código, cabecera y sentencia, no el cuerpo; y el CSRF de `/logout` se exige **sólo** con
+    sesión activa, porque sin sesión C2 fija un 303 idempotente y revocar nada no se puede falsificar.
+  - **Tamaño**: 1.406 líneas (711 del suite de transporte). Nueve escenarios nuevos más la mutación
+    dirigida: quitar la rama `at == 1`, `Ceil`→`Floor`, quitar el CSRF, quitar `HEAD` y dejar caer el
+    error de store — cada una observada fallando y revertida.
+- **L25** — **Verificador independiente de S-C2 (`Risk: item 2`): PASS con dos PARTIALs, ambos arreglados
+  antes del review.** Probó con sondas propias sobre el stack real: el CSRF va primero y un 403 deja
+  `login_attempts=0` y `sessions=0` (cero llamadas al gate y al caso de uso); las cuatro respuestas de C3
+  byte por byte, con la cookie de sesión rotando el CSRF sólo en `authenticated`; `Retry-After` 29,5 s →
+  `30` y 0,4 s → `1` con la sentencia concordante; el recorte del email con la contraseña **sin** recortar;
+  `HEAD` como `GET` sin cuerpo y sin tocar el store; el fallo de store como **500** sin filtrar internos
+  (`sqlite` inyectado no aparece); una sola línea de alerta de denegación sostenida, enmascarada, y cero
+  líneas antes del umbral; el umbral exacto (5.º `rejected` con `failures=5`, 6.º `429/30`, y el 6.º con
+  contraseña correcta sigue `throttled` sin re-anclar); logout forjado sin CSRF → 403 con la sesión
+  intacta; y `gopls` sin rastro del símbolo viejo.
+  - **PARTIAL A (arreglado)**: `MaskIdentifier` indexaba **bytes**, así que `ñ@x.com` escribía media runa
+    (`\xc3*@x.com`, UTF-8 inválido). Ahora la parte local se enmascara por runas y hay test de validez
+    UTF-8 sobre seis entradas.
+  - **PARTIAL B (arreglado)**: un identificador sin `@` conservaba primero y último (`abc` → `a*c`), o sea
+    dos de tres caracteres. Ahora aplica la convención PII del repo —últimos cuatro visibles, el resto
+    tapado, y cuatro o menos enteros—, alineado con «phones are masked to their last 4 digits».
+  - **Corrección que el verificador confirmó**: la fila `R1-002` del backlog estaba mal escrita (decía «1–2
+    caracteres sin `@`», que ya salían como `*`/`**`); la fuga real y arreglada era el local part de un
+    carácter.
+  - **Nota de proceso**: el verificador detectó que el slice se commiteó mientras él leía; comprobó por
+    `git diff` que el contenido staged y el commiteado eran idénticos, así que su veredicto vale sobre el
+    commit `2f24440`.
