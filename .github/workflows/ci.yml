@@ -66,11 +66,11 @@ jobs:
       # pnpm would make that proof depend on what the runner happened to ship. No new
       # `uses:` action: every action here is pinned by SHA.
       #
-      # `--allow-build` is what actually authorizes the two blocked postinstalls (esbuild's
-      # and sharp's): pnpm 12 stopped reading the `pnpm` field of package.json — it says so on
-      # every run — and keeps that allowlist in web/pnpm-workspace.yaml (`allowBuilds`). The
-      # flag states the same allowlist where the CI log shows it, so the step does not depend
-      # on a config file a later edit could quietly empty.
+      # The two blocked postinstalls (esbuild's and sharp's) are authorized by
+      # web/pnpm-workspace.yaml (`allowBuilds`), the file pnpm 12 reads: it stopped reading the
+      # `pnpm` field of package.json and says so on every run. That file is committed, and this
+      # step passes NO --allow-build flag on purpose — the pipeline is the proof that the
+      # committed allowlist works, so an emptied entry fails here instead of hiding behind a flag.
       - name: web build (pnpm, frozen lockfile)
         run: |
           npm i -g pnpm@12.26.0
