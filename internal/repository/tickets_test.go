@@ -1052,3 +1052,494 @@ func TestTicketInstantsMustBeCanonical(t *testing.T) {
 		}
 	})
 }
+
+// setArea places a stored ticket in an area. The fixture mirrors the engine's
+// default-area write directly on the handle, because the seeded 'consulta' type
+// declares no area (PRD §3.7: "sin área fija") and the board filters are about
+// the tickets that DO sit in one.
+func (f *ticketFixture) setArea(t *testing.T, ticketID, areaID string) {
+	t.Helper()
+
+	const placement = `UPDATE tickets SET area_id = ? WHERE id = ?`
+	if _, err := f.handle.Exec(placement, areaID, ticketID); err != nil {
+		t.Fatalf("fixture: poner el ticket %s en el área %s: %v", ticketID, areaID, err)
+	}
+}
+
+// setUpdatedAt moves the activity instant of a stored ticket, which is the first
+// key of the board's total order (ORDER BY t.updated_at DESC, t.id). The fixture
+// writes it directly for the same reason setState does: the ordering is a fact of
+// the stored rows, not of the transition that usually produces it.
+func (f *ticketFixture) setUpdatedAt(t *testing.T, ticketID, instant string) {
+	t.Helper()
+
+	const activity = `UPDATE tickets SET updated_at = ? WHERE id = ?`
+	if _, err := f.handle.Exec(activity, instant, ticketID); err != nil {
+		t.Fatalf("fixture: mover la actividad del ticket %s a %s: %v", ticketID, instant, err)
+	}
+}
+
+// seedBoardArea creates one area next to the seeded 'Ventas', so the filter tests
+// have two real areas to tell apart (the tickets.area_id FK refuses an invented id).
+func seedBoardArea(t *testing.T, handle *sql.DB, id, name string) string {
+	t.Helper()
+
+	if err := newAreasOf(t, handle).CreateArea(context.Background(), domain.Area{ID: id, Name: name}); err != nil {
+		t.Fatalf("sembrar el área %q: %v", name, err)
+	}
+	return id
+}
+
+// boardFixture is the ticket fixture plus the two areas and two staff accounts the
+// board filter tests compare: member A belongs to 'Ventas' and member B to
+// 'soporte'. The seeded 'consulta' tickets are created through the adapter and
+// then placed, exactly like the engine places them.
+type boardFixture struct {
+	*ticketFixture
+	ventas  string
+	soporte string
+	memberA string
+	memberB string
+}
+
+func newBoardFixture(t *testing.T) *boardFixture {
+	t.Helper()
+
+	fixture := newTicketFixture(t)
+	board := &boardFixture{
+		ticketFixture: fixture,
+		ventas:        db.AreaVentasID,
+		soporte:       seedBoardArea(t, fixture.handle, uuid(500), "soporte"),
+		memberA:       uuid(200),
+		memberB:       uuid(201),
+	}
+	seedAccount(t, fixture.handle, account{id: board.memberA, phone: "+5491100000200", email: "a@negocio.example", role: "staff", active: true, name: "A"})
+	seedAccount(t, fixture.handle, account{id: board.memberB, phone: "+5491100000201", email: "b@negocio.example", role: "staff", active: true, name: "B"})
+
+	areas := newAreasOf(t, fixture.handle)
+	if err := areas.AssignStaff(context.Background(), board.ventas, board.memberA); err != nil {
+		t.Fatalf("sumar a A al área Ventas: %v", err)
+	}
+	if err := areas.AssignStaff(context.Background(), board.soporte, board.memberB); err != nil {
+		t.Fatalf("sumar a B al área soporte: %v", err)
+	}
+	return board
+}
+
+// TestListTicketsBoardFilters pins B3's filters at the persistence boundary: the
+// area, the state and the assignee narrow the BOARD, they combine with each other
+// AND with the RF8 view, and an empty value is exactly today's read (no filter).
+//
+// Every clause is a bound `(? = ” OR ...)` conjunct, so a value that matches
+// nothing is an empty page and never an error (B3: "un valor que no existe no es
+// un error").
+func TestListTicketsBoardFilters(t *testing.T) {
+	board := newBoardFixture(t)
+	ctx := context.Background()
+	unrestricted := dto.TicketVisibility{Unrestricted: true}
+
+	ventasNew := uuid(750)
+	ventasAttended := uuid(751)
+	ventasAssigned := uuid(752)
+	soporteNew := uuid(753)
+	arealess := uuid(754)
+
+	board.createTicket(t, openTicket{id: ventasNew, clientID: board.client})
+	board.createTicket(t, openTicket{id: ventasAttended, clientID: board.other})
+	board.createTicket(t, openTicket{id: ventasAssigned, clientID: board.client})
+	board.createTicket(t, openTicket{id: soporteNew, clientID: board.other})
+	board.createTicket(t, openTicket{id: arealess, clientID: board.client})
+
+	for _, id := range []string{ventasNew, ventasAttended, ventasAssigned} {
+		board.setArea(t, id, board.ventas)
+	}
+	board.setArea(t, soporteNew, board.soporte)
+	board.setState(t, ventasAttended, stateAttended)
+	board.setAssignee(t, ventasAssigned, board.memberA)
+
+	list := func(t *testing.T, query dto.TicketQuery) []string {
+		t.Helper()
+		query.Limit = 100
+		query.Visibility = unrestricted
+		tickets, err := board.repo.ListTickets(ctx, query)
+		if err != nil {
+			t.Fatalf("ListTickets(%+v) error inesperado: %v", query, err)
+		}
+		return ticketIDs(tickets)
+	}
+
+	t.Run("sin filtros el board es el de siempre", func(t *testing.T) {
+		want := []string{ventasNew, ventasAttended, ventasAssigned, soporteNew, arealess}
+		if got := list(t, dto.TicketQuery{}); !equalIDSets(got, want) {
+			t.Fatalf("board = %v, se esperaba el negocio entero %v", got, want)
+		}
+	})
+
+	t.Run("el área acota", func(t *testing.T) {
+		if got, want := list(t, dto.TicketQuery{AreaID: board.soporte}), []string{soporteNew}; !equalIDSets(got, want) {
+			t.Fatalf("board del área = %v, se esperaba %v", got, want)
+		}
+		// A ticket with no area is not "in the empty area": the filter names one.
+		if got := list(t, dto.TicketQuery{AreaID: board.ventas}); hasString(got, arealess) {
+			t.Fatalf("board del área Ventas = %v, no debe incluir el ticket sin área", got)
+		}
+	})
+
+	t.Run("el estado acota", func(t *testing.T) {
+		if got, want := list(t, dto.TicketQuery{State: string(stateAttended)}), []string{ventasAttended}; !equalIDSets(got, want) {
+			t.Fatalf("board del estado = %v, se esperaba %v", got, want)
+		}
+	})
+
+	t.Run("una persona acota", func(t *testing.T) {
+		if got, want := list(t, dto.TicketQuery{AssignedTo: board.memberA}), []string{ventasAssigned}; !equalIDSets(got, want) {
+			t.Fatalf("board de la persona = %v, se esperaba %v", got, want)
+		}
+	})
+
+	t.Run("los no asignados acotan", func(t *testing.T) {
+		want := []string{ventasNew, ventasAttended, soporteNew, arealess}
+		got := list(t, dto.TicketQuery{UnassignedOnly: true})
+		if !equalIDSets(got, want) {
+			t.Fatalf("board sin asignar = %v, se esperaba %v", got, want)
+		}
+		if hasString(got, ventasAssigned) {
+			t.Fatalf("board sin asignar = %v, incluye un ticket asignado", got)
+		}
+	})
+
+	t.Run("los tres filtros se combinan", func(t *testing.T) {
+		query := dto.TicketQuery{
+			AreaID:         board.ventas,
+			State:          string(stateNew),
+			UnassignedOnly: true,
+		}
+		if got, want := list(t, query), []string{ventasNew}; !equalIDSets(got, want) {
+			t.Fatalf("board combinado = %v, se esperaba %v", got, want)
+		}
+	})
+
+	t.Run("un valor que no existe es un board vacío, no un error", func(t *testing.T) {
+		queries := []dto.TicketQuery{
+			{AreaID: uuid(999)},
+			{State: "estado-inventado"},
+			{AssignedTo: uuid(998)},
+		}
+		for _, query := range queries {
+			query.Limit = 100
+			query.Visibility = unrestricted
+			tickets, err := board.repo.ListTickets(ctx, query)
+			if err != nil {
+				t.Fatalf("ListTickets(%+v) error inesperado para un valor inexistente: %v", query, err)
+			}
+			if len(tickets) != 0 {
+				t.Fatalf("ListTickets(%+v) = %v, se esperaba vacío", query, ticketIDs(tickets))
+			}
+		}
+	})
+
+	t.Run("los filtros del board no aplican a la vista de un cliente", func(t *testing.T) {
+		// Fail-closed instead of silently ignoring the filter: the client view
+		// has its own statement and no board filters, so a query that carries
+		// both is refused rather than answered with more rows than it asked for.
+		_, err := board.repo.ListTickets(ctx, dto.TicketQuery{
+			ClientID: board.client,
+			AreaID:   board.ventas,
+			Limit:    10,
+		})
+		if err == nil {
+			t.Fatal("ListTickets() con filtros del board y cliente debía fallar (fail-closed)")
+		}
+		if _, err := board.repo.CountTickets(ctx, dto.TicketQuery{
+			ClientID:   board.client,
+			AssignedTo: board.memberA,
+		}); err == nil {
+			t.Fatal("CountTickets() con filtros del board y cliente debía fallar (fail-closed)")
+		}
+	})
+}
+
+// TestListTicketsBoardFilterNeverWidensVisibility pins B3's most dangerous
+// sentence where the SQL lives: "el filtro compone con la visibilidad, nunca la
+// reemplaza".
+//
+// Two staff callers, one database: A belongs to 'Ventas' and B to 'soporte'. The
+// store's RF8 clause narrows by ASSIGNMENT (the unassigned pool plus the viewer's
+// own work — the pool is deliberately arealess-inclusive, see
+// TestListTicketsVisibility), so what the board filter must never do is turn a
+// filter value into a second, wider view: naming B, or B's area, from A's session
+// reads nothing that A could not already see, and in this fixture that is an
+// empty board.
+func TestListTicketsBoardFilterNeverWidensVisibility(t *testing.T) {
+	board := newBoardFixture(t)
+	ctx := context.Background()
+
+	aOwn := uuid(760)
+	bOwn := uuid(761)
+	poolVentas := uuid(762)
+
+	board.createTicket(t, openTicket{id: aOwn, clientID: board.client})
+	board.createTicket(t, openTicket{id: bOwn, clientID: board.other})
+	board.createTicket(t, openTicket{id: poolVentas, clientID: board.client})
+	board.setArea(t, aOwn, board.ventas)
+	board.setArea(t, bOwn, board.soporte)
+	board.setArea(t, poolVentas, board.ventas)
+	board.setAssignee(t, aOwn, board.memberA)
+	board.setAssignee(t, bOwn, board.memberB)
+
+	viewOf := func(t *testing.T, viewer string, query dto.TicketQuery) []string {
+		t.Helper()
+		query.Limit = 100
+		query.Visibility = dto.TicketVisibility{ViewerID: viewer}
+		tickets, err := board.repo.ListTickets(ctx, query)
+		if err != nil {
+			t.Fatalf("ListTickets(%+v) error inesperado: %v", query, err)
+		}
+		return ticketIDs(tickets)
+	}
+
+	t.Run("A ve su trabajo y el pool, no lo de B", func(t *testing.T) {
+		if got, want := viewOf(t, board.memberA, dto.TicketQuery{}), []string{aOwn, poolVentas}; !equalIDSets(got, want) {
+			t.Fatalf("vista de A = %v, se esperaba %v", got, want)
+		}
+	})
+
+	t.Run("A filtrando por B ve vacío, no el trabajo de B", func(t *testing.T) {
+		got := viewOf(t, board.memberA, dto.TicketQuery{AssignedTo: board.memberB})
+		if len(got) != 0 {
+			t.Fatalf("vista de A filtrada por B = %v, se esperaba vacío", got)
+		}
+	})
+
+	t.Run("A filtrando por el área de B ve vacío, no el ticket de B", func(t *testing.T) {
+		got := viewOf(t, board.memberA, dto.TicketQuery{AreaID: board.soporte})
+		if len(got) != 0 {
+			t.Fatalf("vista de A filtrada por el área de B = %v, se esperaba vacío", got)
+		}
+	})
+
+	t.Run("B sí ve lo suyo al filtrar por su área y su persona", func(t *testing.T) {
+		got := viewOf(t, board.memberB, dto.TicketQuery{AreaID: board.soporte, AssignedTo: board.memberB})
+		if want := []string{bOwn}; !equalIDSets(got, want) {
+			t.Fatalf("vista de B = %v, se esperaba %v", got, want)
+		}
+	})
+
+	t.Run("el filtro es un subconjunto de la vista, nunca una ampliación", func(t *testing.T) {
+		// The general form of the invariant, with a ticket in B's area that A can
+		// already see (the arealess-inclusive pool): the area filter may leave it
+		// in, and what it may never do is add a row.
+		poolSoporte := uuid(763)
+		board.createTicket(t, openTicket{id: poolSoporte, clientID: board.other})
+		board.setArea(t, poolSoporte, board.soporte)
+
+		visible := viewOf(t, board.memberA, dto.TicketQuery{})
+		filtered := viewOf(t, board.memberA, dto.TicketQuery{AreaID: board.soporte})
+		for _, id := range filtered {
+			if !hasString(visible, id) {
+				t.Fatalf("el filtro devolvió %q, que no está en la vista sin filtro %v", id, visible)
+			}
+		}
+		if hasString(filtered, bOwn) {
+			t.Fatalf("el filtro del área de B devolvió el ticket de B: %v", filtered)
+		}
+		if want := []string{poolSoporte}; !equalIDSets(filtered, want) {
+			t.Fatalf("vista de A filtrada por el área de B = %v, se esperaba sólo el pool %v", filtered, want)
+		}
+	})
+}
+
+// TestCountTicketsCountsTheSamePredicate pins B4's header: the count is the total
+// of the SAME predicate the page was read with — filters, closed rule and RF8
+// view included — and it ignores the page window, so a page far past the end
+// still reports how many rows match.
+func TestCountTicketsCountsTheSamePredicate(t *testing.T) {
+	board := newBoardFixture(t)
+	ctx := context.Background()
+
+	openOne := uuid(770)
+	openTwo := uuid(771)
+	closedOne := uuid(772)
+	assigned := uuid(773)
+	soporte := uuid(774)
+
+	board.createTicket(t, openTicket{id: openOne, clientID: board.client})
+	board.createTicket(t, openTicket{id: openTwo, clientID: board.other})
+	board.createTicket(t, openTicket{id: closedOne, clientID: board.client, state: stateResolved})
+	board.createTicket(t, openTicket{id: assigned, clientID: board.other})
+	board.createTicket(t, openTicket{id: soporte, clientID: board.client})
+	board.setArea(t, openOne, board.ventas)
+	board.setArea(t, assigned, board.ventas)
+	board.setArea(t, soporte, board.soporte)
+	board.setAssignee(t, assigned, board.memberA)
+	board.setAssignee(t, soporte, board.memberB)
+
+	queries := []struct {
+		name  string
+		query dto.TicketQuery
+		want  int
+	}{
+		{name: "abiertos de todo el negocio", query: dto.TicketQuery{}, want: 4},
+		{name: "con cerrados", query: dto.TicketQuery{IncludeClosed: true}, want: 5},
+		{name: "por área", query: dto.TicketQuery{AreaID: board.ventas}, want: 2},
+		{name: "por estado", query: dto.TicketQuery{State: string(stateResolved), IncludeClosed: true}, want: 1},
+		{name: "por persona", query: dto.TicketQuery{AssignedTo: board.memberA}, want: 1},
+		{name: "sin asignar", query: dto.TicketQuery{UnassignedOnly: true}, want: 2},
+	}
+
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.query.Visibility = dto.TicketVisibility{Unrestricted: true}
+			tc.query.Limit = 1000
+			rows, err := board.repo.ListTickets(ctx, tc.query)
+			if err != nil {
+				t.Fatalf("ListTickets() error inesperado: %v", err)
+			}
+			total, err := board.repo.CountTickets(ctx, tc.query)
+			if err != nil {
+				t.Fatalf("CountTickets() error inesperado: %v", err)
+			}
+			if total != tc.want {
+				t.Fatalf("CountTickets() = %d, se esperaban %d (%v)", total, tc.want, ticketIDs(rows))
+			}
+			if total != len(rows) {
+				t.Fatalf("conteo = %d, la misma consulta devolvió %d filas (%v)", total, len(rows), ticketIDs(rows))
+			}
+		})
+	}
+
+	t.Run("el conteo ignora la página", func(t *testing.T) {
+		query := dto.TicketQuery{
+			IncludeClosed: true,
+			Limit:         1,
+			Offset:        99,
+			Visibility:    dto.TicketVisibility{Unrestricted: true},
+		}
+		rows, err := board.repo.ListTickets(ctx, query)
+		if err != nil {
+			t.Fatalf("ListTickets() error inesperado: %v", err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("la página 100 debía estar vacía: %v", ticketIDs(rows))
+		}
+		total, err := board.repo.CountTickets(ctx, query)
+		if err != nil {
+			t.Fatalf("CountTickets() error inesperado: %v", err)
+		}
+		if total != 5 {
+			t.Fatalf("CountTickets() pasado el final = %d, se esperaban 5", total)
+		}
+	})
+
+	t.Run("el conteo respeta la vista del staff", func(t *testing.T) {
+		// A sees its own assignment plus the unassigned pool, so the header counts
+		// that view — never the business it may not read.
+		query := dto.TicketQuery{
+			IncludeClosed: true,
+			Limit:         1000,
+			Visibility:    dto.TicketVisibility{ViewerID: board.memberA},
+		}
+		rows, err := board.repo.ListTickets(ctx, query)
+		if err != nil {
+			t.Fatalf("ListTickets() error inesperado: %v", err)
+		}
+		total, err := board.repo.CountTickets(ctx, query)
+		if err != nil {
+			t.Fatalf("CountTickets() error inesperado: %v", err)
+		}
+		if total != len(rows) || total != 4 {
+			t.Fatalf("conteo de la vista de A = %d con %d filas, se esperaban 4", total, len(rows))
+		}
+	})
+
+	t.Run("el conteo de la vista por cliente", func(t *testing.T) {
+		query := dto.TicketQuery{
+			ClientID:      board.client,
+			IncludeClosed: true,
+			Limit:         1000,
+			Visibility:    dto.TicketVisibility{Unrestricted: true},
+		}
+		rows, err := board.repo.ListTickets(ctx, query)
+		if err != nil {
+			t.Fatalf("ListTickets() error inesperado: %v", err)
+		}
+		total, err := board.repo.CountTickets(ctx, query)
+		if err != nil {
+			t.Fatalf("CountTickets() error inesperado: %v", err)
+		}
+		if total != len(rows) || total != 3 {
+			t.Fatalf("conteo del cliente = %d con %d filas, se esperaban 3", total, len(rows))
+		}
+	})
+}
+
+// TestListTicketsPaginationIsTotal pins B8's "paginación sin pérdidas ni
+// duplicados": the page window slides over ONE total order
+// (ORDER BY t.updated_at DESC, t.id), so consecutive pages contain every row
+// exactly once — including the rows whose activity instant ties, which is what
+// the id tiebreak is for.
+func TestListTicketsPaginationIsTotal(t *testing.T) {
+	board := newBoardFixture(t)
+	ctx := context.Background()
+
+	// Five rows over three activity instants: two share the newest, so the id
+	// decides their relative order and a naive "ORDER BY updated_at" would have no
+	// total order to page over.
+	oldest := uuid(780)
+	oldestSecond := uuid(781)
+	tiedLow := uuid(782)
+	tiedHigh := uuid(783)
+	middle := uuid(784)
+	for _, id := range []string{oldest, oldestSecond, tiedLow, tiedHigh, middle} {
+		board.createTicket(t, openTicket{id: id, clientID: board.client})
+	}
+	board.setUpdatedAt(t, oldest, "2026-03-01T09:00:00.000Z")
+	board.setUpdatedAt(t, oldestSecond, "2026-03-01T09:00:00.000Z")
+	board.setUpdatedAt(t, middle, "2026-03-02T09:00:00.000Z")
+	board.setUpdatedAt(t, tiedLow, "2026-03-03T09:00:00.000Z")
+	board.setUpdatedAt(t, tiedHigh, "2026-03-03T09:00:00.000Z")
+
+	page := func(offset int) []string {
+		t.Helper()
+		tickets, err := board.repo.ListTickets(ctx, dto.TicketQuery{
+			Limit:      2,
+			Offset:     offset,
+			Visibility: dto.TicketVisibility{Unrestricted: true},
+		})
+		if err != nil {
+			t.Fatalf("ListTickets(offset %d) error inesperado: %v", offset, err)
+		}
+		return ticketIDs(tickets)
+	}
+
+	want := []string{tiedLow, tiedHigh, middle, oldest, oldestSecond}
+	var seen []string
+	for offset := 0; offset < 6; offset += 2 {
+		seen = append(seen, page(offset)...)
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("las páginas devolvieron %d filas, se esperaban %d: %v", len(seen), len(want), seen)
+	}
+	unique := make(map[string]bool, len(seen))
+	for _, id := range seen {
+		if unique[id] {
+			t.Fatalf("el ticket %q apareció en más de una página: %v", id, seen)
+		}
+		unique[id] = true
+	}
+	for i := range want {
+		if seen[i] != want[i] {
+			t.Fatalf("orden paginado = %v, se esperaba %v", seen, want)
+		}
+	}
+}
+
+// hasString reports whether values contains want.
+func hasString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}

@@ -76,6 +76,23 @@ type TicketStore interface {
 	// most recently active first.
 	ListTickets(ctx context.Context, query dto.TicketQuery) ([]dto.TicketRecord, error)
 
+	// CountTickets returns how many tickets the query's predicate matches, with
+	// the PAGE IGNORED: the same visibility narrowing, the same closed rule and
+	// the same board filters as ListTickets, minus Limit and Offset.
+	//
+	// It exists because a page cannot answer it. The panel's board header
+	// renders how many tickets the filter matches (odd/tasks/internal-panel.md
+	// B4: "el conteo que muestra el encabezado es el total del mismo predicado,
+	// no el de la página"), and `len(ListTickets(query))` is bounded by Limit, so
+	// a board of 300 tickets would claim 25. It is part of THIS port instead of a
+	// separate capability because a store that can page a predicate without being
+	// able to count it lets the header lie about the page under it.
+	//
+	// The equality is a contract, not a coincidence: CountTickets(query) equals
+	// the number of rows ListTickets would return for the same query with a
+	// Limit large enough to cover them.
+	CountTickets(ctx context.Context, query dto.TicketQuery) (int, error)
+
 	// TransitionTicket applies the guarded state change and appends its event in
 	// one transaction. It reports found=false when the row is no longer in
 	// transition.From, which the use case renders as the "cambió mientras lo
@@ -623,7 +640,16 @@ func visibilityFor(caller auth.Caller) (dto.TicketVisibility, error) {
 // ticket's history is a single contact, so the read stays small, and the
 // (ticket_id, id) index makes each one cheap. A caller that wants the whole
 // history of a long-lived ticket asks for that ticket, not for the list.
+//
+// The board filters (area, state, assignee) travel through the query untouched:
+// they are narrowing VALUES, and the narrowing VIEW already came from
+// visibilityFor, so the store ANDs them onto it (odd/tasks/internal-panel.md B3:
+// "el filtro compone con la visibilidad, nunca la reemplaza").
 func listTickets(ctx context.Context, store TicketStore, query dto.TicketQuery) (dto.TicketListResult, error) {
+	if err := validateTicketBoardFilters(query); err != nil {
+		return dto.TicketListResult{}, err
+	}
+
 	var (
 		rows []dto.TicketRecord
 		err  error
@@ -637,6 +663,16 @@ func listTickets(ctx context.Context, store TicketStore, query dto.TicketQuery) 
 		return dto.TicketListResult{}, fmt.Errorf("tickets: listar tickets: %w", err)
 	}
 
+	// The header's number is the total of the SAME predicate, read from the store
+	// and never inferred from the page: len(rows) is bounded by Limit and would
+	// report a page size as a business total (B4). It is read per request instead
+	// of cached because it is the predicate's answer, and the predicate is the
+	// caller's.
+	total, err := store.CountTickets(ctx, query)
+	if err != nil {
+		return dto.TicketListResult{}, fmt.Errorf("tickets: contar tickets: %w", err)
+	}
+
 	views := make([]dto.TicketView, 0, len(rows))
 	for _, ticket := range rows {
 		events, err := store.ListTicketEvents(ctx, ticket.ID)
@@ -646,7 +682,26 @@ func listTickets(ctx context.Context, store TicketStore, query dto.TicketQuery) 
 		views = append(views, dto.TicketView{Ticket: ticket, Events: events})
 	}
 
-	return dto.TicketListResult{Tickets: views, Limit: query.Limit, Offset: query.Offset}, nil
+	return dto.TicketListResult{Tickets: views, Total: total, Limit: query.Limit, Offset: query.Offset}, nil
+}
+
+// validateTicketBoardFilters rejects the one combination the board's assignee key
+// cannot mean at once (odd/tasks/internal-panel.md B3). `assignee` carries one
+// value — an account id, or the word `none` for the unassigned pool — so a query
+// carrying both is a caller mistake, and it is refused with a semantic error
+// instead of resolved by a silent precedence rule: either precedence would answer
+// a question nobody asked with a board that looks authoritative.
+//
+// This is the ONLY place the rule is decided. The store's contradictory
+// intersection is empty by construction (`assigned_to IS NULL` AND
+// `assigned_to = ?`), so a caller that reached it anyway would read an empty
+// board, never a wider one.
+func validateTicketBoardFilters(query dto.TicketQuery) error {
+	if query.UnassignedOnly && strings.TrimSpace(query.AssignedTo) != "" {
+		return newSemanticError(CodeInvalidTicket,
+			"no se puede filtrar a la vez por una persona y por los tickets sin asignar.")
+	}
+	return nil
 }
 
 // normalizeTicketQuery applies the page policy: absent (or nonsense) means the

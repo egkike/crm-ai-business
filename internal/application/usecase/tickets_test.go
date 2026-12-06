@@ -36,6 +36,7 @@ type fakeTickets struct {
 	touched     []string
 
 	listQueries   []dto.TicketQuery
+	countQueries  []dto.TicketQuery
 	clientQueries []clientQuery
 
 	createErr     error
@@ -166,6 +167,17 @@ func (f *fakeTickets) ListTickets(_ context.Context, query dto.TicketQuery) ([]d
 		return nil, f.listErr
 	}
 	return f.page(false, query.ClientID, query.IncludeClosed, query.Visibility, query.Limit, query.Offset), nil
+}
+
+// CountTickets answers the board's header from the SAME predicate page uses: the
+// double counts an unbounded page, so its total can never disagree with the rows
+// it returns. It records the query, which is how the tests pin that the count sees
+// the caller's visibility and the board filters the page saw.
+func (f *fakeTickets) CountTickets(_ context.Context, query dto.TicketQuery) (int, error) {
+	f.countQueries = append(f.countQueries, query)
+
+	const unbounded = 1 << 20
+	return len(f.page(query.ClientID != "", query.ClientID, query.IncludeClosed, query.Visibility, unbounded, 0)), nil
 }
 
 // page filters the stored tickets; byClient tells whether the client filter was
@@ -1210,4 +1222,124 @@ func TestTicketDeadlinesComeFromTheClockTheTestChose(t *testing.T) {
 			t.Fatalf("lecturas del reloj = %d, la transición debe leerlo una sola vez", clock.reads)
 		}
 	})
+}
+
+// TestListTicketsPassesBoardFiltersThrough pins the use case's half of B3: the
+// board filters (area, state, assignee) reach the store UNCHANGED, and they travel
+// alongside the RF8 narrowing the caller's role dictates — never instead of it.
+// The filter is a value; the view is derived from the resolved caller and cannot
+// be transported, so a staff filtering by an area still asks the store for that
+// staff's view.
+func TestListTicketsPassesBoardFiltersThrough(t *testing.T) {
+	t.Run("el staff filtra dentro de su propia vista", func(t *testing.T) {
+		store := newFakeTickets()
+		uc, err := usecase.NewListTickets(store)
+		if err != nil {
+			t.Fatalf("NewListTickets() error inesperado: %v", err)
+		}
+
+		query := dto.TicketQuery{AreaID: "area-ventas", State: "atendido", AssignedTo: "cuenta-1", IncludeClosed: true, Limit: 5, Offset: 10}
+		if _, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), query); err != nil {
+			t.Fatalf("Execute() error inesperado: %v", err)
+		}
+		if len(store.listQueries) != 1 {
+			t.Fatalf("consultas = %d, se esperaba una sola lectura", len(store.listQueries))
+		}
+		sent := store.listQueries[0]
+		if sent.AreaID != "area-ventas" || sent.State != "atendido" || sent.AssignedTo != "cuenta-1" || sent.UnassignedOnly {
+			t.Fatalf("filtros enviados = %+v, se esperaban los del board verbatim", sent)
+		}
+		if !sent.IncludeClosed || sent.Limit != 5 || sent.Offset != 10 {
+			t.Fatalf("consulta enviada = %+v, se esperaba también la paginación y los cerrados", sent)
+		}
+		if sent.Visibility != (dto.TicketVisibility{ViewerID: staffID}) {
+			t.Fatalf("visibilidad = %+v, se esperaba la del staff %q (el filtro no la reemplaza)", sent.Visibility, staffID)
+		}
+	})
+
+	t.Run("el dueño filtra el negocio entero", func(t *testing.T) {
+		store := newFakeTickets()
+		uc, err := usecase.NewListTickets(store)
+		if err != nil {
+			t.Fatalf("NewListTickets() error inesperado: %v", err)
+		}
+
+		query := dto.TicketQuery{UnassignedOnly: true, Limit: 5}
+		if _, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleOwner), query); err != nil {
+			t.Fatalf("Execute() error inesperado: %v", err)
+		}
+		sent := store.listQueries[0]
+		if !sent.UnassignedOnly {
+			t.Fatalf("consulta enviada = %+v, se esperaba el filtro de no asignados", sent)
+		}
+		if !sent.Visibility.Unrestricted {
+			t.Fatalf("visibilidad = %+v, se esperaba la vista sin restricción del dueño", sent.Visibility)
+		}
+	})
+}
+
+// TestListTicketsRejectsContradictoryAssigneeFilter pins the one assignee rule B3
+// leaves open, defined here instead of in the adapter: `assignee` is one key with
+// two shapes (an account id, or `none`), so asking for both is a caller mistake and
+// it is refused with a Spanish semantic error — never resolved by a silent
+// precedence rule, and never turned into a read.
+func TestListTicketsRejectsContradictoryAssigneeFilter(t *testing.T) {
+	store := newFakeTickets()
+	uc, err := usecase.NewListTickets(store)
+	if err != nil {
+		t.Fatalf("NewListTickets() error inesperado: %v", err)
+	}
+
+	_, err = uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), dto.TicketQuery{
+		AssignedTo:     "cuenta-1",
+		UnassignedOnly: true,
+	})
+	assertSemantic(t, err, usecase.CodeInvalidTicket,
+		"no se puede filtrar a la vez por una persona y por los tickets sin asignar.")
+
+	if len(store.listQueries) != 0 {
+		t.Fatalf("consultas = %+v, el rechazo no debe leer del store", store.listQueries)
+	}
+}
+
+// TestListTicketsReportsTheTotalOfThePredicate pins B4's header through the use
+// case: Total is how many tickets the SAME predicate matches, while len(Tickets)
+// stays bounded by the page — two different questions that a header must not
+// confuse. It also pins that the count travels with the same narrowing the page
+// did, so a staff's header can never count the business it may not read.
+func TestListTicketsReportsTheTotalOfThePredicate(t *testing.T) {
+	store := newFakeTickets()
+	for index := 0; index < 4; index++ {
+		store.seed(dto.TicketRecord{ID: fmt.Sprintf("ticket-%d", index), ClientID: clientA})
+	}
+	uc, err := usecase.NewListTickets(store)
+	if err != nil {
+		t.Fatalf("NewListTickets() error inesperado: %v", err)
+	}
+
+	result, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff), dto.TicketQuery{
+		AreaID: "area-ventas",
+		Limit:  2,
+	})
+	if err != nil {
+		t.Fatalf("Execute() error inesperado: %v", err)
+	}
+
+	if result.Total != 4 {
+		t.Fatalf("Total = %d, se esperaban los 4 del predicado", result.Total)
+	}
+	if len(result.Tickets) != 2 {
+		t.Fatalf("la página trajo %d tickets, se esperaba el límite 2", len(result.Tickets))
+	}
+	if len(store.countQueries) != 1 {
+		t.Fatalf("consultas de conteo = %d, se esperaba una", len(store.countQueries))
+	}
+	counted := store.countQueries[0]
+	listed := store.listQueries[0]
+	if counted != listed {
+		t.Fatalf("la consulta del conteo = %+v, la de la página = %+v: deben ser la misma", counted, listed)
+	}
+	if counted.AreaID != "area-ventas" || counted.Visibility != (dto.TicketVisibility{ViewerID: staffID}) {
+		t.Fatalf("la consulta del conteo = %+v, se esperaban el filtro y la vista de la página", counted)
+	}
 }

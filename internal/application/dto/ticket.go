@@ -310,6 +310,15 @@ type TicketVisibility struct {
 // ticket's type — never from a fixed state name. Limit and Offset arrive already
 // normalized by the application layer (a caller asks for a page, not for a page
 // size).
+//
+// The BOARD filters (AreaID, State, AssignedTo, UnassignedOnly) are the narrowing
+// the panel's board adds on top of the caller's RF8 view (odd/tasks/
+// internal-panel.md, B3). They are all optional — an empty string or false means
+// "no filter" — and every one of them COMPOSES with Visibility: it narrows the
+// rows the caller may already see, it never replaces or widens that narrowing
+// (B3: "el filtro compone con la visibilidad, nunca la reemplaza"). That is why
+// they are carriers of a value and not of a view: the view is derived from the
+// caller and cannot be transported.
 type TicketQuery struct {
 	// ClientID filters the tickets of one client. Empty means "no client
 	// filter" — which the application layer only ever allows for an internal
@@ -325,6 +334,35 @@ type TicketQuery struct {
 
 	// IncludeClosed includes the tickets whose conversation is closed.
 	IncludeClosed bool
+
+	// AreaID filters the tickets of one area (B3's `area` key: "tickets de esa
+	// área"). Empty means "no area filter". It COMPOSES with Visibility and
+	// never replaces it: a staff filtering by an area outside its view reads an
+	// empty board, never the tickets of that area.
+	AreaID string
+
+	// State filters the tickets whose stored state carries this NAME (B3's
+	// `state` key). Empty means "no state filter". The name is not validated
+	// here: a value no type declares is not an error, it matches no row (B3: "un
+	// valor que no existe no es un error"). It COMPOSES with Visibility and
+	// never replaces it.
+	State string
+
+	// AssignedTo filters the tickets assigned to one account, by internal UUID
+	// (B3's `assignee` key). Empty means "no assignee filter". It COMPOSES with
+	// Visibility and never replaces it: naming another staff's id reads an empty
+	// board, never that staff's work.
+	//
+	// It is mutually exclusive with UnassignedOnly: the application layer rejects
+	// the pair with a semantic error instead of resolving the contradiction in a
+	// silent precedence rule.
+	AssignedTo string
+
+	// UnassignedOnly filters the tickets in the unassigned pool (B3's `assignee`
+	// key with the value `none`). false means "no filter", not "assigned only".
+	// It COMPOSES with Visibility and never replaces it, and it is mutually
+	// exclusive with AssignedTo (see above).
+	UnassignedOnly bool
 
 	// Limit is the page size already normalized.
 	Limit int
@@ -428,6 +466,14 @@ type TransitionTicketResult struct {
 type TicketListResult struct {
 	// Tickets are the matching tickets, most recently active first.
 	Tickets []TicketView
+
+	// Total is how many tickets match the query's predicate — the WHOLE match,
+	// not the page (B4: "el conteo que muestra el encabezado es el total del
+	// mismo predicado, no el de la página"). It is the count of the same
+	// visibility narrowing plus the same filters the page was read with, so a
+	// long board stays below a million rows per page while its header still
+	// says the truth.
+	Total int
 
 	// Limit is the page size applied.
 	Limit int

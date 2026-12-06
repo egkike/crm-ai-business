@@ -168,6 +168,18 @@ func (f *fakeTicketStore) ListTickets(_ context.Context, query dto.TicketQuery) 
 	return f.page(query.ClientID, query.IncludeClosed, query.Visibility, query.Limit, query.Offset), nil
 }
 
+// CountTickets answers the panel board's header from the SAME predicate page()
+// applies: the double counts the page it would produce with an unbounded limit, so
+// its total can never disagree with the rows it returns (the inequality a
+// len(ListTickets()) header would introduce).
+func (f *fakeTicketStore) CountTickets(_ context.Context, query dto.TicketQuery) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	const unbounded = 1 << 20
+	return len(f.page(query.ClientID, query.IncludeClosed, query.Visibility, unbounded, 0)), nil
+}
+
 // page filters and sorts the stored tickets, assuming the caller holds the lock.
 func (f *fakeTicketStore) page(clientID string, includeClosed bool, visibility dto.TicketVisibility, limit, offset int) []dto.TicketRecord {
 	matches := make([]dto.TicketRecord, 0, len(f.tickets))
