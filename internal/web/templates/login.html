@@ -21,6 +21,12 @@
         <h2 class="login-card-title" id="login-title">Entrá al panel</h2>
         <p class="login-hint">Usá el correo con el que te dio de alta el Owner.</p>
 
+        <!-- B5: el flash de una sola vez. El texto lo escribió el servidor (la cookie lleva un
+             tipo cerrado, nunca una frase) y esta misma respuesta lo borra, así la próxima
+             carga ya no lo ve. Es el mismo estado de alerta del sistema que el error del
+             formulario, no un componente nuevo. -->
+        {{if .Flash}}<div class="form-error" role="alert"><p>{{.Flash}}</p></div>{{end}}
+
         <!-- La alerta sólo existe si un estado de C3 la provocó: en el primer render no hay
              mensaje, porque un error que no ocurrió es contenido falso (advisory R3-001). -->
         {{if .Alert}}<div class="form-error" role="alert"><p>{{.Alert}}</p></div>{{end}}

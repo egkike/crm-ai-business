@@ -356,7 +356,9 @@ dos veces. Lo que no esté acá no entra en la unidad sin una línea nueva de Lo
 - Los cuatro POST redirigen a `/` **conservando los filtros** del formulario oculto, para que la
   persona vuelva a la misma vista y no al principio de la lista.
 - **Todo rechazo semántico es 303 + flash**, nunca un 500 y nunca una página de error seca: el
-  mensaje es el de `*domain.SemanticError` (el mismo que ya usan los tools).
+  mensaje es el de `*domain.SemanticError` (el mismo que ya usan los tools). El flash **no lleva la
+  frase**: lleva un token opaco y el servidor guarda el texto (B5), así el mensaje tiene un solo dueño
+  —el caso de uso— y una cookie forjada no puede inyectar una oración en el panel.
 - **404** es ruta inexistente o ticket inexistente *para quien pregunta* (B2). **405** es método no
   permitido. **500** es fallo del almacén, y nunca se disfraza de 303 (la regla de S-C2).
 - Los POST exigen CSRF double-submit como el login: **403 sin efectos**, verificado antes de tocar
@@ -420,6 +422,16 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
 - El texto es **siempre del servidor**: mensaje de sesión vencida o el mensaje de un
   `*domain.SemanticError`. Nunca se ecoa input de la persona (un identificador, si hiciera falta,
   sale enmascarado por `auth.MaskIdentifier`).
+- **Cómo viaja el texto sin viajar en la cookie** (decisión de S5/S6). S5 transporta un *kind*
+  cerrado, y eso alcanza para el aviso de sesión vencida porque esa frase es del transporte. Cuando
+  la frase la redacta un caso de uso —un rechazo o la confirmación de una acción— la cookie lleva un
+  **token opaco** de un solo uso y el servidor guarda el par token→texto con el mismo vencimiento de
+  60 s: el cliente nunca sostiene la frase, un token desconocido no renderiza nada, y no hay copia
+  de los mensajes en el transporte que pueda derivar de la del caso de uso. Es la única forma que
+  satisface a la vez las tres cosas que B1 y B5 piden (PRG, un solo dueño de la frase, forja nula).
+  Alternativa rechazada y registrada: duplicar la copia por familia de rechazo en el panel (se
+  desincroniza del caso de uso) o firmar la frase con HMAC (criptografía en el transporte para un
+  detalle de interfaz, y un reinicio invalida lo pendiente de todos modos).
 - Por qué cookie y no query flag: un `?expirada=1` queda en el historial, viaja en los referrers y es
   trivial de forjar; la cookie la emite el servidor y no la puede escribir el cliente.
 

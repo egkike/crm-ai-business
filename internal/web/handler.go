@@ -36,9 +36,11 @@ const (
 	// because this package owns the panel's routes.
 	AssetsPrefix = "/assets/"
 
-	// The two panel cookies (C5, C6).
+	// The panel's cookies: the session of C5, the double-submit token of C6 and the one-shot
+	// flash of B5.
 	sessionCookieName = "crm_panel_session"
 	csrfCookieName    = "crm_panel_csrf"
+	flashCookieName   = "crm_panel_flash"
 )
 
 // The Spanish copy of the states that carry no field of their own (C3). They are
@@ -179,11 +181,17 @@ func (h *Handler) handleDocument(w http.ResponseWriter, r *http.Request, session
 		return
 	}
 	if !session.Active {
-		seeOther(w, r, "/login")
+		redirectToLogin(w, r)
 		return
 	}
 
-	h.render(w, http.StatusOK, templateSession, pageData{Stylesheet: h.stylesheetURL()})
+	// The flash is taken BEFORE rendering: its deletion header has to travel with the very body
+	// that shows the sentence (B5), and a Set-Cookie written after WriteHeader is ignored.
+	flash, _ := takeFlash(w, r)
+	h.render(w, http.StatusOK, templateSession, pageData{
+		Stylesheet: h.stylesheetURL(),
+		Flash:      flash.sentence(),
+	})
 }
 
 // handleAssets serves the compiled design layer (C2). It requires NO session: the tokens
@@ -254,6 +262,12 @@ type pageData struct {
 	// false content (advisory R3-001).
 	Alert string
 
+	// Flash is B5's one-shot sentence of this load — C3's expired session, or the result of a
+	// board action — and it is EMPTY unless the request brought a flash cookie, because that
+	// cookie is deleted by the load that shows it. It carries the sentence, never the request:
+	// the text is the one the kind names in flash.go.
+	Flash string
+
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix
 	// without parsing the sentence.
@@ -298,6 +312,18 @@ func (h *Handler) stylesheetURL() string {
 // document request as a GET, so a reload never repeats the action.
 func seeOther(w http.ResponseWriter, r *http.Request, location string) {
 	http.Redirect(w, r, location, http.StatusSeeOther)
+}
+
+// redirectToLogin is B1's "sin sesión → 303 /login" for a document that needs a session, and
+// the ONLY place the expired-session flash is emitted: C3 promises the notice and, until this
+// slice, no mechanism transported it (`flash-caducidad`).
+//
+// It is one function rather than a line repeated per route because the board's four POSTs
+// answer this exact 303 too (B1), and a flash that one route forgets is a person told nothing
+// while the sentence they needed was sitting in the contract.
+func redirectToLogin(w http.ResponseWriter, r *http.Request) {
+	setFlash(w, r, expiredFlash())
+	seeOther(w, r, "/login")
 }
 
 // compile-time proof that the panel is an http.Handler.

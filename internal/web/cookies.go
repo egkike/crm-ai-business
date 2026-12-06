@@ -12,13 +12,19 @@ import (
 	"github.com/egkike/crm-ai-business/internal/domain"
 )
 
-// This file owns the TWO cookies of the panel — the session of C5 and the double-submit
-// token of C6 — and the one rule that differs between the loopback deployment and a remote
-// one (L3).
+// This file owns the panel's cookies — the session of C5, the double-submit token of C6 and
+// the one-shot flash of B5 — and the one rule that differs between the loopback deployment and
+// a remote one (L3).
 
 // csrfTokenBytes is the entropy of the CSRF token (C6): 32 bytes, rendered as 43 characters
 // of base64url without padding, the same shape the session token has.
 const csrfTokenBytes = 32
+
+// flashCookieMaxAge is B5's window for the one-shot flash: a minute, longer than any redirect
+// this panel issues and short enough that a flash nobody consumed cannot surface in a later
+// session. It is NOT domain.SessionAbsoluteTTL: a flash expires by being shown, and the window
+// only bounds how long an abandoned one may linger.
+const flashCookieMaxAge = 60
 
 // ensureCSRF answers this request's double-submit token, minting the cookie when the request
 // arrives without a usable one (C6: "Se emite en el GET /login que no la trae").
@@ -78,6 +84,16 @@ func newPanelCookie(r *http.Request, name, value string) *http.Cookie {
 		Secure:   !isLoopbackHost(r.Host),
 		SameSite: http.SameSiteStrictMode,
 	}
+}
+
+// newFlashCookie builds B5's flash cookie from the SAME decision the other two follow: HttpOnly,
+// SameSite=Strict, Path=/ and Secure except over loopback (L3). Only the window differs — B5
+// fixes 60 s where C6 fixes the session's 12 h — so the attributes live in one place and the
+// loopback rule cannot be reinvented here.
+func newFlashCookie(r *http.Request, value string) *http.Cookie {
+	cookie := newPanelCookie(r, flashCookieName, value)
+	cookie.MaxAge = flashCookieMaxAge
+	return cookie
 }
 
 // clearPanelCookie expires one panel cookie in this response. The attributes are the ones
