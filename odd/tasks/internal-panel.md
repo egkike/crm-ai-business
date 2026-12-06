@@ -337,6 +337,121 @@ intento (C3/C4).
 - No el tool MCP `clear_login_attempts` (opcional, L16).
 - No board ni settings (T4–T8); no TOTP (Could); no export ni gráficos (T8).
 
+## Contrato — board de tickets (T4)
+
+Fijado antes de escribir plantillas o Go, por la lección de T1/L15: un contrato sin números se rechaza
+dos veces. Lo que no esté acá no entra en la unidad sin una línea nueva de Log.
+
+### B1 — Rutas, métodos y códigos
+
+| Ruta | Método | Sin sesión | Con sesión |
+|---|---|---|---|
+| `/` | GET | 303 `/login` | 200 board (filtros por query) |
+| `/tickets/{id}/transicion` | POST | 303 `/login` | 303 `/` con flash · 200 confirmación (B6) · 403 CSRF |
+| `/tickets/{id}/comentario` | POST | 303 `/login` | 303 `/` con flash · 403 CSRF |
+| `/tickets/{id}/tomar` | POST | 303 `/login` | 303 `/` con flash · 403 CSRF |
+| `/tickets/{id}/asignar` | POST | 303 `/login` | 303 `/` con flash · 403 CSRF |
+
+- `/` **es el board**: reemplaza la página mínima que C2 declaró provisional. Con sesión, 200.
+- Los cuatro POST redirigen a `/` **conservando los filtros** del formulario oculto, para que la
+  persona vuelva a la misma vista y no al principio de la lista.
+- **Todo rechazo semántico es 303 + flash**, nunca un 500 y nunca una página de error seca: el
+  mensaje es el de `*domain.SemanticError` (el mismo que ya usan los tools).
+- **404** es ruta inexistente o ticket inexistente *para quien pregunta* (B2). **405** es método no
+  permitido. **500** es fallo del almacén, y nunca se disfraza de 303 (la regla de S-C2).
+- Los POST exigen CSRF double-submit como el login: **403 sin efectos**, verificado antes de tocar
+  cualquier caso de uso.
+
+### B2 — Quién puede cada acción
+
+Toda acción resuelve primero el ticket **con la misma regla de visibilidad del listado**
+(`usecase.visibilityFor`, `internal/application/usecase/tickets.go:610`) y se ejecuta en el caso de uso,
+no en el handler: un ticket invisible responde como inexistente y no revela que existe.
+
+| Acción | Quién | Precondición |
+|---|---|---|
+| transicionar | quien ya autoriza `TransitionTicket` (operador + regla por transición) | ticket visible |
+| comentar | quien ya autoriza `AddTicketNote` (lector) | ticket visible |
+| tomar | staff, owner, admin | **sin asignar** y de un área del staff (RF9:486) |
+| asignar | owner, admin | cuenta interna **activa**; nunca un cliente |
+
+- `tomar` es autoadjudicación **sólo a sí mismo**: RF9 le da al staff «tomar un ticket no asignado de
+  su área» y no le da asignar a un tercero; L4 le da «board de su visibilidad», no gestión de
+  personas. Owner/Admin pueden tomar igual que el staff.
+- `asignar` valida que la cuenta destino sea interna y esté activa, y rechaza con error semántico en
+  español si no lo es.
+
+### B3 — Filtros
+
+Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valores vacíos = sin filtro:
+
+| Clave | Dominio | Semántica |
+|---|---|---|
+| `area` | id de área | tickets de esa área |
+| `state` | nombre de estado | tickets en ese estado |
+| `assignee` | id de cuenta, o `none` | asignados a esa cuenta, o sin asignar |
+| `include_closed` | `1` | incluye cerrados (por omisión, sólo abiertos) |
+| `page` | entero ≥ 1 | página, por omisión 1 |
+
+- **Un valor que no existe no es un error**: devuelve board vacío con su encabezado. Un 500 por un
+  query string editado a mano es un defecto.
+- **El filtro compone con la visibilidad, nunca la reemplaza**: la sentencia conserva el predicado de
+  RF8 y le agrega el filtro. Un staff que filtra por el id de otro staff ve vacío, no los tickets
+  ajenos.
+- `assignee` **no** se ofrece en la UI al staff con la lista de cuentas: el staff filtra `none`
+  (su cola real) y su propio id. La lista de cuentas es un dato de gestión (L4).
+
+### B4 — Paginación y conteo
+
+- Tamaño de página fijo: **25**. `page` es 1-based; una página más allá del final renderiza board
+  vacío con encabezado, nunca 404.
+- Orden total ya existente: `ORDER BY t.updated_at DESC, t.id` (servido por `tickets_activity_idx`).
+  No se cambia: es lo que hace que la paginación no pierda ni duplique filas.
+- El conteo que muestra el encabezado es el total **del mismo predicado**, no el de la página.
+
+### B5 — Flash de una sola vez
+
+`flash-caducidad` y el resultado de las acciones comparten un único mecanismo:
+
+- Cookie `crm_panel_flash`, `HttpOnly`, `SameSite=Strict`, `Path=/`, `Max-Age=60`, `Secure` salvo
+  loopback (la misma regla de L3).
+- **Un solo uso**: el GET que la consume la borra en la misma respuesta que la muestra. La segunda
+  carga ya no la ve.
+- El texto es **siempre del servidor**: mensaje de sesión vencida o el mensaje de un
+  `*domain.SemanticError`. Nunca se ecoa input de la persona (un identificador, si hiciera falta,
+  sale enmascarado por `auth.MaskIdentifier`).
+- Por qué cookie y no query flag: un `?expirada=1` queda en el historial, viaja en los referrers y es
+  trivial de forjar; la cookie la emite el servidor y no la puede escribir el cliente.
+
+### B6 — Confirmación de lo que avisa
+
+- Una transición pide confirmación explícita cuando el **estado destino** tiene `OnEnterAlert` o el
+  **origen** tiene `OnExitAlert` (`domain.StateConfig`, `internal/domain/workflow.go:59,62`). Son las
+  que producen alertas que el equipo (y por lo tanto el cliente) va a ver; el backend nunca envía
+  mensajes, y esta confirmación nombra esa consecuencia en vez de insinuarla.
+- Mecanismo sin JS: el primer POST con `state` renderiza **200** una confirmación con la transición y
+  su consecuencia y un campo oculto `confirm=1`; el segundo POST ejecuta. Es el doble gate que
+  `design/system.md` ya declara para acciones con efecto, generalizado a las que avisan (R3-003).
+- Una transición que no avisa **no** pide confirmación: pedirla siempre enseña a confirmar sin leer.
+- La confirmación muestra el nombre de la transición y su destino; nunca ejecuta con el primer POST.
+
+### B7 — Qué NO entra en T4
+
+- No isla JS: el board es server-rendered; la confirmación de B6 usa el doble POST.
+- No export, no tiempo real, no notificaciones push (T8 y después).
+- No settings, workflows ni cuentas (T5, T6, L4).
+- No reasignación masiva: las cuatro acciones son por ticket.
+
+### B8 — Lo que los tests deben fijar
+
+- El filtro no amplía la visibilidad, en la misma base con dos llamadores (staff A, staff B).
+- `tomar` sobre un ticket ya asignado, o de un área ajena, no cambia `assigned_to`.
+- `asignar` desde staff devuelve rol no permitido y no escribe.
+- Un POST sin CSRF responde 403 y no deja rastro en la base.
+- La transición que avisa no ejecuta con el primer POST y sí con el segundo.
+- El flash se muestra una vez y desaparece en la carga siguiente.
+- Paginación sin pérdidas ni duplicados con más filas que una página.
+
 ## Log
 
 - **L1** — Pedido del owner que abre la fase, verbatim: *"Lo que sea de CodeGraph descartalo
