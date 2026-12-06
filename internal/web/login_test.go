@@ -87,12 +87,19 @@ func loginForm(email, password string) url.Values {
 // case instead of the always-failing stub of the GET suite.
 func buildPanelWith(t *testing.T, sessions *stubSessions, login LoginAuthenticator) *Handler {
 	t.Helper()
-	handler, err := NewHandler(Dependencies{
+	return buildPanelWithDeps(t, Dependencies{
 		Sessions: sessions,
 		Login:    login,
 		Lockout:  stubLockout{},
 		Assets:   Assets{},
 	})
+}
+
+// buildPanelWithDeps wires a handler over an explicit dependency set, for the tests that need
+// a field beyond the session store and the login — the CSRF minter seam.
+func buildPanelWithDeps(t *testing.T, deps Dependencies) *Handler {
+	t.Helper()
+	handler, err := NewHandler(deps)
 	if err != nil {
 		t.Fatalf("NewHandler() = %v", err)
 	}
@@ -203,6 +210,44 @@ func TestLoginPostAuthenticatesAndRotatesTheCSRF(t *testing.T) {
 				t.Fatalf("el token CSRF rotado no tiene la forma que el panel emite: %q", rotated.Value)
 			}
 		})
+	}
+}
+
+// TestLoginPostRotationFailureKeepsTheResponseAtomic pins the atomicity advisories
+// R1-session-cookie-before-csrf-rotation-failure and
+// R3-login-partial-cookie-on-csrf-mint-failure: minting the rotated token can fail, and when it
+// does, NOTHING of the response may survive. A 500 that already carried the session cookie
+// hands the browser a live session for a login the panel just reported as impossible — the
+// person would be signed in while being told the operation could not be completed.
+func TestLoginPostRotationFailureKeepsTheResponseAtomic(t *testing.T) {
+	login := &scriptedLogin{results: []usecase.LoginResult{{
+		Status: usecase.LoginAuthenticated,
+		Token:  testIssuedSessionToken,
+	}}}
+	panel := buildPanelWithDeps(t, Dependencies{
+		Sessions: &stubSessions{},
+		Login:    login,
+		Lockout:  stubLockout{},
+		MintCSRF: func() (string, error) { return "", errors.New("sin entropía") },
+	})
+	logs := captureLog(t)
+
+	rec := post(panel, "/login", "127.0.0.1:3002", csrfCookies(), loginForm("duenia@example.com", "clave correcta"))
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("POST /login con el minteo del CSRF roto = %d, se espera 500", rec.Code)
+	}
+	if cookie := responseCookie(t, rec, sessionCookieName); cookie != nil {
+		t.Fatalf("la respuesta 500 emitió la cookie de sesión %q: el navegador quedó con una sesión viva", cookie.Value)
+	}
+	if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+		t.Fatalf("la respuesta emitió %d cookies, se espera ninguna: la rotación es atómica", len(cookies))
+	}
+	if !strings.Contains(rec.Body.String(), msgInternal) {
+		t.Fatalf("el cuerpo no muestra el error interno genérico; el cuerpo es %q", rec.Body.String())
+	}
+	if !strings.Contains(logs.String(), "no se pudo rotar el token CSRF") {
+		t.Fatalf("no se registró la causa del fallo; el log es %q", logs.String())
 	}
 }
 

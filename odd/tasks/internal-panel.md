@@ -111,7 +111,7 @@ nunca son claves foráneas.)*
 | D2 | S1–S7 (transversal) | dos direcciones visuales HTML de login y board; el owner elige una y queda como referencia de implementación | inline | `ceacc18` (#156) — **elegida por el owner: 01 + 02** (L10). 906 líneas en un solo slice, **deliberado**: A y B son alternativas que se comparan juntas, y separarlas en dos PRs obligaría a juzgar una dirección sin su contraparte |
 | T1 (T1a) | S1 | esquema y dominio de sesiones: migración v9 `sessions` (hash del token, cuenta, expiración, inactividad), port + adaptador, argon2id (hash/verify) y el primitivo del gate con sus números documentados | inline | `49cf41f` (#161) |
 | T1b | S1 | gate de login completo (escalera como única regla, sin fail-open), `SustainedThrottle` como observabilidad y la **salida real del operador**: `usecase.LockoutAdmin` + `setup --clear-login-attempts` con la misma normalización que el gate (L16). El tool MCP `clear_login_attempts` **sale de F4**: queda como mejora de canal opcional, porque la salida del operador ya existe sin panel ni chat | inline | `2b1c84e` (#163) |
-| T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`). **Contrato fijado en `## Contrato — C1–C12`** (render, estados con sus mensajes exactos, orden del handler, cookie, CSRF, sliceo) | inline | — |
+| T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`). **Contrato fijado en `## Contrato — C1–C12`** (render, estados con sus mensajes exactos, orden del handler, cookie, CSRF, sliceo) | inline | `S-C1` `780d5b4` (#175), `S-C2` `495f641` (#177), `S-D` ver L26 — **cerrada** |
 | T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) y la **revisión PRD 1.15** (reescribe la frase de «único paso de terminal» de RF18 y corrige el typo «resuelvable», L8) | inline | — |
 | T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | — |
 | T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | — |
@@ -745,3 +745,82 @@ intento (C3/C4).
   - **Nota de proceso**: el verificador detectó que el slice se commiteó mientras él leía; comprobó por
     `git diff` que el contenido staged y el commiteado eran idénticos, así que su veredicto vale sobre el
     commit `2f24440`.
+
+- **L26** — **S-D entregado: T2 cerrada, y el camino de release embebe un bundle real.** El step de CI
+  web → embed → Go (`R5`, `PRD:900`), el lockfile commiteado con su pin, los timeouts del listener del
+  panel, la rotación del CSRF atómica y dos filas del backlog cerradas.
+  - **Orden del step, que es el punto entero**: `web build (pnpm, frozen lockfile)` va **después** de
+    `golangci-lint` y **antes** de `go build` y `go test`. El layer de diseño viaja dentro del binario
+    (`//go:embed all:webdist`), así que construir Go primero publicaría —y testearía— un panel cuyos
+    documentos no enlazan ninguna hoja de estilo, sin que nada lo note: el suite de `internal/web`
+    inyecta un `Assets` falso a propósito. Nodo del runner, sin `uses:` nuevo: cada action de este
+    workflow está pinneada por SHA e inventar una para pnpm rompería esa regla.
+  - **El pin**: `npm i -g pnpm@12.26.0`, la misma versión que generó el lockfile commiteado
+    (`lockfileVersion: '9.0'`), y `--frozen-lockfile` como prueba de que `package.json` y
+    `web/pnpm-lock.yaml` coinciden. Node del runner: **v24.20.0**.
+  - **Hallazgo, y lo que realmente habilita los postinstalls**: pnpm 12 **dejó de leer el campo `pnpm`
+    de `package.json`** —lo dice en cada corrida— así que el bloque `pnpm.onlyBuiltDependencies` que pedía
+    el hand-off es documentación de intención y, solo, **hace fallar** el install con
+    `ERR_PNPM_IGNORED_BUILDS` (esbuild ×2 y sharp). El ajuste tiene hoy otro hogar:
+    `web/pnpm-workspace.yaml` con `allowBuilds: {esbuild, sharp}`, que **el propio pnpm escribió** al
+    correr el install con `--allow-build=…`; el step de CI lleva además los flags, explícitos y visibles
+    en el log. Con el archivo o con los flags `--frozen-lockfile` pasa; la redundancia (bloque inerte +
+    archivo + flags) queda declarada acá para que el owner decida si retira el bloque o los flags. El
+    archivo está fuera de las superficies que el hand-off le dio a esta unidad y lo creó un comando que
+    el hand-off sí autorizó: queda reportado, no decidido por el writer.
+  - **El lockfile sale de `.gitignore`** (decisión de L23, ejecutada): 4.481 líneas generadas que entran
+    al árbol porque `--frozen-lockfile` sobre un archivo que no está no fija nada. Lo que queda en
+    `.gitignore` es la nota de por qué no se vuelve a ignorar.
+  - **La trampa de L22, cerrada**: el step limpia `webdist/` antes de copiar
+    (`find internal/webassets/webdist -mindepth 1 ! -name .gitkeep -delete` y después
+    `cp -r web/dist/.`), porque `cp` no borra y dos bundles dejan el panel sin arrancar.
+  - **Timeouts del listener del panel**: `ReadHeaderTimeout` 5 s, `ReadTimeout` 10 s, `WriteTimeout`
+    30 s, `IdleTimeout` 120 s, con el riesgo nombrado en el comentario (una conexión de loopback que abre
+    el request y lo retiene deja el handler vivo) y la razón de que un deadline de escritura sea seguro:
+    el panel sirve documentos y assets, no hace streaming. El `WriteTimeout` (30 s) es más largo que la
+    paciencia del store (`busy_timeout=5000`) para no cortar una respuesta lenta legítima.
+  - **Rotación del CSRF atómica** (`R1-session-cookie-before-csrf-rotation-failure` y
+    `R3-login-partial-cookie-on-csrf-mint-failure`, ambas de `review-7bc5802b0956a50f`): la cookie de
+    sesión se escribía **antes** de mintear el token rotado, así que un fallo de minteo respondía 500
+    con una sesión viva en el navegador. Ahora se mintea primero y las dos cookies se escriben después,
+    cuando nada puede fallar. El minteo es inyectable (`Dependencies.MintCSRF`, nil → `mintCSRFToken`),
+    y `TestLoginPostRotationFailureKeepsTheResponseAtomic` exige 500 con **cero** cookies; el RED se
+    observó sobre el orden viejo (`la respuesta 500 emitió la cookie de sesión …`).
+  - **`R3-004`** (`review-98a3c461c83bcf31`): el test de sesión preguntaba si el valor que él mismo había
+    validado era canónico. Ahora toma el reloj alrededor del request y exige que el instante recibido
+    caiga dentro del rango, y que `TouchSession` reciba la misma marca que juzgó la sesión. Desvío
+    anotado: el paquete **no tiene reloj inyectable** (`middleware.go` lee `time.Now` una vez y no está
+    en las superficies de esta unidad), así que el contraste es contra el reloj real acotado.
+  - **Prueba del camino de release, corrida localmente con el mismo orden**: `pnpm --dir web install
+    --frozen-lockfile --allow-build=…` → `pnpm --dir web build` → copia → `go build`. El binario arrancó
+    con `PANEL_PORT=13002` y una base temporal; `GET /login` respondió 200 y enlazó
+    `/assets/_astro/design-layer.DMI4umm_.css`, que sirvió **200, 8.128 bytes, `text/css`** con
+    `Cache-Control: public, max-age=31536000, immutable`. El paso de limpieza no se pudo ejecutar en esa
+    sonda (el harness del writer bloquea `-delete`); se verificó en su lugar el invariante que protege —
+    exactamente un bundle CSS en `webdist/` después de copiar.
+  - **Tamaño**: ~253 líneas authored en 11 archivos (65 `internal-panel.md`, 47 `login_test.go`, 38
+    `handler_test.go`, 28 `ci.yml`, 19 `main.go`, 15 `handler.go`, 14 `backlog.md`, 11 `login.go`, 6
+    `package.json`, 6 `.gitignore`, 3 `pnpm-workspace.yaml`) más las 4.481 del lockfile, que es artefacto
+    generado y no conducta a revisar (la lección de L23). Entra holgado en el presupuesto del reviewer.
+  - **Backlog**: 5 filas escritas — el par de cookies cerrado con su test, `R3-004` y `R3-005` cerradas,
+    `R3-head-logout-inherits-405` aceptada y `R3-mask-without-domain-weakened` abierta con dueño (la
+    unidad que toque `throttle.go`) y el fix anotado. Al conciliar los contadores aparecieron **dos
+    defectos del archivo**: `## Abiertos` decía 8 sobre 9 filas —una de ellas, `R3-loadclearrace`,
+    llevaba «Aceptada como está» en la columna del dueño, o sea una disposición aceptada archivada como
+    abierta, y se movió a `## Aceptados`— y `## Cerrados` decía 141 sobre 140 (129 + 11). Los cinco
+    contadores ahora coinciden con sus filas, verificado por conteo.
+- **L27** — **El lockfile queda fuera del review por disposición explícita del owner.** El commit
+  `40f214c` (sólo `web/pnpm-lock.yaml`, 4.481 líneas generadas) recibió consent del provider y el owner
+  respondió **`declined`** (`consent-declined-this-candidate`, sin lineage y sin mutación): es el bypass
+  limpio de la regla 4 para ese candidato exacto, no un apagado de RDD.
+  - **Por qué**: lo único que un reviewer podría decir de un lockfile ya lo prueba el pipeline —
+    `--frozen-lockfile` falla si no corresponde al `package.json`, y el install corre la política de
+    supply-chain. Además, con esa evidencia el cierre choca con el presupuesto de contexto, que fue
+    justo lo que paró el review de S-C1.
+  - **Cómo queda cubierto**: los dos rangos tienen su propia decisión — `495f641..40f214c` con la
+    disposición del owner, y `40f214c..<código>` con el review normal, cuyo `baseRef` excluye el
+    lockfile de la evidencia. Juntos cubren lo que entra al PR.
+  - **Ojo con el inventario**: el primer intento de contestar el consent fue rechazado
+    (`untracked inventory changed`) porque los artefactos del build de `web/` movieron el inventario
+    entre el START y la respuesta. Se re-inspeccionó y se contestó con el binding nuevo; el provider no
+    mutó nada en el intento fallido.

@@ -44,6 +44,6 @@ internal/webassets/webdist/*
 # `server` pattern also swallowed the cmd/server/ package and silently ignored
 # every new file in it).
 /server
-# The Astro project's lockfile is generated and 4.5k lines of reviewer evidence inside a
-# transport slice: S-D adds it together with the CI step that pins it (--frozen-lockfile).
-web/pnpm-lock.yaml
+# web/pnpm-lock.yaml is COMMITTED on purpose (S-D, odd/tasks/internal-panel.md L26): the CI
+# step installs with `pnpm --dir web install --frozen-lockfile`, and a lockfile that is not in
+# the tree pins nothing. Do not re-ignore it.

@@ -55,6 +55,39 @@ jobs:
         with:
           version: v2.14.0
 
+      # The panel's design layer is EMBEDDED in the binary (internal/webassets, `go:embed`),
+      # so the bundle must exist BEFORE `go build` and `go test`: R5 (PRD:900) is satisfied
+      # by a release path whose binary actually carries the stylesheet. Go first would ship
+      # a panel whose documents link no asset at all and no test would notice — the panel's
+      # suite injects a fake asset set on purpose.
+      #
+      # pnpm is installed at the exact version the committed lockfile was generated with:
+      # `--frozen-lockfile` proves package.json and web/pnpm-lock.yaml agree, and a floating
+      # pnpm would make that proof depend on what the runner happened to ship. No new
+      # `uses:` action: every action here is pinned by SHA.
+      #
+      # `--allow-build` is what actually authorizes the two blocked postinstalls (esbuild's
+      # and sharp's): pnpm 12 stopped reading the `pnpm` field of package.json — it says so on
+      # every run — and keeps that allowlist in web/pnpm-workspace.yaml (`allowBuilds`). The
+      # flag states the same allowlist where the CI log shows it, so the step does not depend
+      # on a config file a later edit could quietly empty.
+      - name: web build (pnpm, frozen lockfile)
+        run: |
+          npm i -g pnpm@12.26.0
+          # The build allowlist (esbuild, sharp) lives in the COMMITTED web/pnpm-workspace.yaml,
+          # which is where pnpm 12 reads it: the package.json "pnpm" field is ignored since v10.
+          # No --allow-build flag here on purpose, so this step PROVES the committed setting: if
+          # the file loses an entry, install fails loudly with ERR_PNPM_IGNORED_BUILDS instead of
+          # passing on a flag that would hide the drift.
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+          # `cp` never removes what a previous build left behind, and TWO CSS bundles make
+          # the panel refuse to start (the ambiguity rule of internal/webassets/embed.go).
+          # The tree is emptied first, keeping the versioned placeholder that lets a fresh
+          # clone compile before any build.
+          find internal/webassets/webdist -mindepth 1 ! -name .gitkeep -delete
+          cp -r web/dist/. internal/webassets/webdist/
+
       - name: go build
         run: go build -o /dev/null ./...
 

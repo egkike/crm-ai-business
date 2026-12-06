@@ -355,13 +355,23 @@ func TestDocumentRoutes(t *testing.T) {
 }
 
 // TestSessionReadUsesTheDigestAndTouchesOnce pins C5's arithmetic at the transport: the
-// store receives the sha256 hex of the cookie (never the token) and the canonical instant,
-// and one document costs exactly one activity write.
+// store receives the sha256 hex of the cookie (never the token) and the ONE canonical instant
+// the whole request is judged and stamped with, and one document costs exactly one activity
+// write.
+//
+// The instant is compared against the CLOCK, not against itself (advisory R3-004,
+// review-98a3c461c83bcf31): asking `mustCanonical` whether its own answer is canonical proves
+// the shape and says nothing about which mark was used. This package has no injectable clock
+// (middleware.go reads time.Now once per request), so the honest check is the bracketing one:
+// the instant must fall between a read taken before the request and one taken after it, and
+// the activity write must carry the very same mark the session read was judged with.
 func TestSessionReadUsesTheDigestAndTouchesOnce(t *testing.T) {
 	sessions := &stubSessions{session: activeSession(time.Now()), found: true, touchFound: true}
 	panel := buildPanel(t, sessions, Assets{})
 
+	before := time.Now().UTC().Format(domain.InstantLayout)
 	get(panel, "/", "127.0.0.1:3002", authenticated())
+	after := time.Now().UTC().Format(domain.InstantLayout)
 
 	wantDigest := sha256.Sum256([]byte("cookie-token"))
 	want := hex.EncodeToString(wantDigest[:])
@@ -372,11 +382,21 @@ func TestSessionReadUsesTheDigestAndTouchesOnce(t *testing.T) {
 	if hash != want {
 		t.Fatalf("el store recibió %q, se espera el sha256 hex del token", hash)
 	}
-	if instant != mustCanonical(t, instant) {
-		t.Fatalf("el instante %q no está en la forma canónica", instant)
+	if !domain.IsCanonicalInstant(instant) {
+		t.Fatalf("el instante %q no está en la forma canónica %q", instant, domain.InstantLayout)
+	}
+	// Lexicographic order is chronological order: InstantLayout is fixed-width and padded.
+	if instant < before || instant > after {
+		t.Fatalf("el instante %q queda fuera del reloj del request [%s, %s]", instant, before, after)
 	}
 	if len(sessions.touches) != 1 {
 		t.Fatalf("TouchSession corrió %d veces en un documento, se espera 1", len(sessions.touches))
+	}
+	// One clock read for the request (middleware.go): the mark that JUDGED the session and the
+	// one that STAMPED its activity cannot be two different instants.
+	_, touched, _ := strings.Cut(sessions.touches[0], "@")
+	if touched != instant {
+		t.Fatalf("la actividad se selló con %q y la sesión se juzgó con %q; debe ser una sola marca", touched, instant)
 	}
 }
 
@@ -643,14 +663,4 @@ func TestNewHandlerRefusesIncompleteWiring(t *testing.T) {
 			}
 		})
 	}
-}
-
-// mustCanonical returns value when it already is the canonical instant, so the assertion
-// above reads as "the transport formatted with InstantLayout" instead of "it is not empty".
-func mustCanonical(t *testing.T, value string) string {
-	t.Helper()
-	if !domain.IsCanonicalInstant(value) {
-		t.Fatalf("el instante %q no es canónico", value)
-	}
-	return value
 }
