@@ -502,8 +502,10 @@ func (h *Handler) workflowNoticeOr500(w http.ResponseWriter, view *workflowView,
 // sentence: a copy of the rule here would be the second owner of a decision that already exists
 // one layer in (L32), and the page shows the sentence verbatim.
 //
-// A submission that names no action — or one this route does not have — is refused with the
-// panel's Spanish 405, never guessed into a save.
+// A submission that names no action — or one this route does not have — is a malformed submission and
+// not a method problem: the verb is the one the route accepts, so it answers this same document (200)
+// with the panel's sentence and executes and reads NOTHING. The 405 stays for a verb the route does
+// not accept (T5's open R3-001, the same defect the catalog screen had).
 func (h *Handler) handleSaveWorkflow(w http.ResponseWriter, r *http.Request, session sessionState) {
 	// The method is already POST: handleWorkflows dispatched here on it. beginBoardAction
 	// re-checks it (its own prologue starts with requireMethod) and that check is what keeps the
@@ -520,8 +522,20 @@ func (h *Handler) handleSaveWorkflow(w http.ResponseWriter, r *http.Request, ses
 	case actionAddWorkflowState, actionAddWorkflowTransition, actionRemoveWorkflowState, actionRemoveWorkflowTransition:
 		h.rerenderWorkflowRows(w, r, caller, action, row)
 	default:
-		h.methodNotAllowed(w, http.MethodPost)
+		h.showWorkflowSentence(w, r, caller, msgUnknownAction)
 	}
+}
+
+// showWorkflowSentence renders the editor's document with a sentence and NO read: it is the answer to a
+// submission that named no action of this route.
+//
+// It is deliberately the one document path of this file that skips the type list. A submission nobody
+// can attribute asked no question about a type, so reading the configuration (or even the discovery
+// list) would answer something the person did not ask, and a selector built from a zero-value read
+// would look like a different answer to the same page. The sentence is the whole response, the shape a
+// refused read takes (R2-001).
+func (h *Handler) showWorkflowSentence(w http.ResponseWriter, r *http.Request, caller auth.Caller, sentence string) {
+	h.renderWorkflowsPage(w, r, &workflowView{CannotEdit: caller.Role != auth.RoleOwner}, sentence)
 }
 
 // saveWorkflowConfiguration is RF6's whole-configuration save (S3a), unchanged in its order: the

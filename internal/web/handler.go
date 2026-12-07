@@ -52,6 +52,14 @@ const (
 	msgNotFound         = "no encontramos esa página."
 	msgMethodNotAllowed = "esta página no acepta ese método; los cambios se envían con el formulario."
 	msgInternal         = "no pudimos completar la operación. volvé a intentar."
+
+	// msgUnknownAction answers a POST whose hidden `accion` field names no action of the route. It
+	// is NOT a method problem — the verb is the one the route accepts — so the answer is the
+	// document itself (200) with this sentence and nothing executed, and the 405 stays for a verb
+	// the route does not accept. The two pages that dispatch on `accion` (the catalog screen and
+	// the workflow editor) share this one sentence (advisory R2-001 of review-7b3bf86d7f351168, and
+	// T5's R3-001): the same situation reads the same way in both.
+	msgUnknownAction = "el formulario no dice qué acción querés hacer; volvé a enviarlo con uno de sus botones."
 )
 
 // LoginAuthenticator is the login use case as this transport needs it: one call per
@@ -121,8 +129,9 @@ type Dependencies struct {
 
 	// Settings is the business settings surface (T6 of odd/tasks/internal-panel.md). One value for
 	// the whole surface, validated together, and extended by each of its slices: S1 wires the
-	// catalog's three use cases (SettingsDependencies, settings.go) and the screens that follow add
-	// their own ports to the same struct instead of one field per screen here.
+	// catalog's three use cases and S2 the four of the areas (SettingsDependencies, settings.go), and
+	// the screens that follow add their own ports to the same struct instead of one field per screen
+	// here.
 	Settings *SettingsDependencies
 
 	// MintCSRF mints the token that ROTATES the double-submit after an authenticated login
@@ -234,6 +243,10 @@ func (h *Handler) routes() *http.ServeMux {
 	// T6's catalog screen (S1): ONE route, two methods — its document (GET) and the save of one item
 	// (POST) — and the method is decided inside the handler, for the same reason the editor's is.
 	mux.Handle(pathSettingsCatalog, h.withSession(h.handleSettingsCatalog))
+
+	// T6's areas screen (S2): one route, two methods as well — its document (GET) and the single
+	// dispatcher of its four actions (POST), for the same reason.
+	mux.Handle(pathSettingsAreas, h.withSession(h.handleSettingsAreas))
 
 	mux.Handle("/", h.withSession(h.handleDocument))
 	return mux
@@ -387,6 +400,11 @@ type pageData struct {
 	// Catalog is the state of the catalog screen (T6 S1): the search it was read with, the items it
 	// lists, and the form of the item it edits. It is nil for every other document.
 	Catalog *catalogView
+
+	// Areas is the state of the areas screen (T6 S2): the areas it lists with their staff, the form
+	// that creates one, the row form that renames one and the confirmation of a delete. It is nil
+	// for every other document.
+	Areas *areasView
 
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix

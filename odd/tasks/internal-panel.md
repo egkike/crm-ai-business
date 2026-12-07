@@ -1242,3 +1242,29 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   reglas y no se reestiló una página ya entregada (deuda registrada con dueño explícito).
 - **Diferido a los slices siguientes**: paginación del listado, navegación entre las pantallas de settings,
   y las cinco pantallas restantes.
+
+**L37 — T6 S2: las áreas, y el 405 que no era un 405** (2026-12-06)
+
+- **S2 entregado** (`/settings/areas`): listado con sus miembros, alta, renombrado y baja. La baja es el
+  **gate de doble POST** del panel: la primera acción le pide al caso de uso con `confirm=false` (no escribe
+  nada) y renderiza la sentencia de consecuencia nombrando el área, con el botón de la segunda; la segunda
+  ejecuta una vez y contesta 303 con aviso. Owner edita; el Admin ve las filas y la nota de sólo lectura,
+  **sin un solo formulario ni el campo del token**. El transporte no re-implementa la regla del Owner: la
+  mutación de un admin llega al caso de uso y el documento muestra su sentencia.
+- **Se difirió a S5** (decisión de composición del padre): asignar/quitar staff a un área necesita la lectura
+  de cuentas con nombres que S5 construye. Acá no se agregó una segunda lectura de cuentas ni se acepta un id
+  tipeado a mano; el listado muestra los miembros con la lectura del propio caso de uso, que alcanza para
+  mostrar y no para elegir.
+- **El advisory de S1 quedó cerrado acá, y con él la misma clase que T5 había dejado abierta**: un POST cuyo
+  campo de acción falta o nombra algo desconocido respondía 405 con `Allow: POST` cuando el método sí estaba
+  permitido. Ahora renderiza el documento con `msgUnknownAction` (200) y no ejecuta nada, en el catálogo y en
+  el editor de workflows; el 405 quedó sólo para un verbo realmente equivocado. Cierra `R2-001` (S1) y
+  `R3-001` (S3b).
+- **Hallazgo nuevo, al backlog**: la sentencia de confirmación de `AreaAdmin.Delete` termina en vocabulario de
+  agente («Volvé a llamar con confirm=true…») y el panel la muestra verbatim porque tiene un solo dueño. En el
+  chat está bien; en una pantalla es ruido. Fila propia con dueño: la unidad que toque ese caso de uso.
+- **Un detalle que el worker reportó y conviene saber**: la página del admin no trae el campo del token, pero
+  `ensureCSRF` igual emite la cookie en esa respuesta (mismo comportamiento que el editor de workflows). Es
+  inofensivo y reusa el double-submit, pero «sin campo» no significa «sin cookie».
+- **Tamaño de los slices**: el harness midió 1805 líneas en S1 y 1367 en S2. Se registra, no se reescribe la
+  historia.

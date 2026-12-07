@@ -86,21 +86,28 @@ func (s *stubCatalogUpdate) Execute(_ context.Context, caller auth.Caller, id st
 }
 
 // panelSettingsFakes is the zero-value settings wiring every panel literal starts from: a catalog
-// that reads nothing, creates nothing and edits nothing. A test scripts the field it needs.
+// that reads nothing, creates nothing and edits nothing, and the areas screen's four ports. A test
+// scripts the field it needs.
 func panelSettingsFakes() *SettingsDependencies {
 	return &SettingsDependencies{
 		CatalogSearch: &stubCatalogSearch{},
 		CatalogCreate: &stubCatalogCreate{},
 		CatalogUpdate: &stubCatalogUpdate{},
+		AreaList:      &stubAreaList{},
+		AreaCreate:    &stubAreaCreate{},
+		AreaRename:    &stubAreaRename{},
+		AreaDelete:    &stubAreaDelete{},
 	}
 }
 
 // catalogSettings is the settings wiring of the catalog suite: the three doubles, addressable by the
-// test that scripts them.
+// test that scripts them. The area ports keep their zero-value doubles: the catalog screen never
+// calls them, and NewHandler refuses a partial surface.
 func catalogSettings() (*SettingsDependencies, *stubCatalogSearch, *stubCatalogCreate, *stubCatalogUpdate) {
 	search, create, update := &stubCatalogSearch{}, &stubCatalogCreate{}, &stubCatalogUpdate{}
-	return &SettingsDependencies{CatalogSearch: search, CatalogCreate: create, CatalogUpdate: update},
-		search, create, update
+	settings := panelSettingsFakes()
+	settings.CatalogSearch, settings.CatalogCreate, settings.CatalogUpdate = search, create, update
+	return settings, search, create, update
 }
 
 // buildCatalogPanel wires a panel over the settings wiring and the ANSWER of the identity read — the
@@ -187,6 +194,142 @@ func catalogSaveForm() url.Values {
 	form.Set(formCatalogPriceCents, "150000")
 	form.Set(formCatalogSalesURL, "https://example.com/corte")
 	form.Set(formCatalogDurationMin, "30")
+	return form
+}
+
+// --- doubles and fixtures of the areas screen (T6 S2) ---------------------
+
+// stubAreaList is RF7's areas read: it records the caller of every call and answers the areas a test
+// scripts. An empty list is a business with no areas yet, which is a valid answer and never an error.
+type stubAreaList struct {
+	callers []auth.Caller
+	areas   []dto.AreaRecord
+	err     error
+}
+
+func (s *stubAreaList) List(_ context.Context, caller auth.Caller) (dto.AreaListResult, error) {
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.AreaListResult{}, s.err
+	}
+	return dto.AreaListResult{Areas: s.areas}, nil
+}
+
+// stubAreaCreate is RF7's creation: the NAME the transport built is what the suite reads, verbatim,
+// because the trimming and the idempotence by name are the use case's.
+type stubAreaCreate struct {
+	names   []string
+	callers []auth.Caller
+	result  dto.AreaRecord
+	err     error
+}
+
+func (s *stubAreaCreate) Create(_ context.Context, caller auth.Caller, name string) (dto.AreaRecord, error) {
+	s.names = append(s.names, name)
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.AreaRecord{}, s.err
+	}
+	return s.result, nil
+}
+
+// stubAreaRename is RF7's rename: the two names are recorded apart, because the old one resolves the
+// row and the new one is what gets written.
+type stubAreaRename struct {
+	names    []string
+	newNames []string
+	callers  []auth.Caller
+	result   dto.AreaRecord
+	err      error
+}
+
+func (s *stubAreaRename) Rename(_ context.Context, caller auth.Caller, name, newName string) (dto.AreaRecord, error) {
+	s.names = append(s.names, name)
+	s.newNames = append(s.newNames, newName)
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.AreaRecord{}, s.err
+	}
+	return s.result, nil
+}
+
+// stubAreaDelete is RF7's delete BEHIND its double gate. The gate is the use case's, so the double has
+// to reproduce it: an unconfirmed call writes nothing and answers the `confirmation_required`
+// rejection with the consequence sentence, and only a confirmed one answers the deletion. A test that
+// scripted the gate away would pin nothing about the transport.
+type stubAreaDelete struct {
+	names    []string
+	confirms []bool
+	callers  []auth.Caller
+	result   dto.AreaDeletion
+	// err, when set, is the store failing on EVERY call.
+	err error
+}
+
+func (s *stubAreaDelete) Delete(_ context.Context, caller auth.Caller, name string, confirm bool) (dto.AreaDeletion, error) {
+	s.names = append(s.names, name)
+	s.confirms = append(s.confirms, confirm)
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.AreaDeletion{}, s.err
+	}
+	if !confirm {
+		return dto.AreaDeletion{}, domain.NewSemanticError(usecase.CodeConfirmationRequired, areaDeletionPending(name))
+	}
+	return s.result, nil
+}
+
+// areaDeletionPending is the sentence the real use case composes for the first gate, in the shape that
+// matters here: it NAMES the area and its consequence, and it asks for the confirmation.
+func areaDeletionPending(name string) string {
+	return "eliminar el área '" + name + "' afecta lo siguiente: 3 ticket(s) quedarán sin área " +
+		"(los tickets no se eliminan). Volvé a llamar con confirm=true para eliminarla definitivamente."
+}
+
+// areasSettings is the settings wiring of the areas suite: the four doubles, addressable by the test
+// that scripts them. The catalog keeps its zero-value doubles for the same reason as above.
+func areasSettings() (*SettingsDependencies, *stubAreaList, *stubAreaCreate, *stubAreaRename, *stubAreaDelete) {
+	list, create, rename, remove := &stubAreaList{}, &stubAreaCreate{}, &stubAreaRename{}, &stubAreaDelete{}
+	settings := panelSettingsFakes()
+	settings.AreaList, settings.AreaCreate = list, create
+	settings.AreaRename, settings.AreaDelete = rename, remove
+	return settings, list, create, rename, remove
+}
+
+// buildAreasPanelForRole is the areas suite's panel: the panel's real identity chain (session →
+// Accounts.AccountEligibility → auth.Caller) with the settings wiring of the screen.
+func buildAreasPanelForRole(t *testing.T, settings *SettingsDependencies, role auth.Role) *Handler {
+	t.Helper()
+	return buildCatalogPanelForRole(t, settings, role)
+}
+
+// areaRecord is one area with its membership, built from the display names the suite then asserts.
+func areaRecord(name string, members ...string) dto.AreaRecord {
+	record := dto.AreaRecord{Area: domain.Area{ID: "area-" + name, Name: name}}
+	for _, member := range members {
+		record.Members = append(record.Members, domain.AreaMember{
+			AccountID:   "cuenta-" + member,
+			DisplayName: member,
+		})
+	}
+	return record
+}
+
+// areaRejection is a semantic failure of the areas use case, built through the domain's own
+// constructor: the transport's rule is "whatever the use case wrote, verbatim", so a test of it has to
+// carry the same TYPE the use case returns (a plain error would take the 500 branch).
+func areaRejection(sentence string) error {
+	return domain.NewSemanticError(domain.CodeInvalidArea, sentence)
+}
+
+// areaForm is one of the screen's submissions, with the double-submit token attached unless a test
+// removes it.
+func areaForm(action string) url.Values {
+	form := url.Values{}
+	form.Set(formFieldCSRF, testCSRFToken)
+	if action != "" {
+		form.Set(formAreaAction, action)
+	}
 	return form
 }
 
@@ -800,6 +943,635 @@ func TestCatalogSaveRendersTheConfirmationWhenTheFlashCannotBeMinted(t *testing.
 	}
 }
 
+// A submission that names no action is NOT a method problem: the catalog's dispatcher answers this
+// same document (200) with the panel's sentence and executes nothing, and the 405 stays for a verb the
+// route does not accept (advisory R2-001 of review-7b3bf86d7f351168).
+func TestCatalogRefusesAnUnknownAction(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(url.Values)
+	}{
+		{name: "sin accion", mutate: func(form url.Values) { form.Del(formCatalogAction) }},
+		{name: "una acción que no existe", mutate: func(form url.Values) { form.Set(formCatalogAction, "borrar_todo") }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, _, create, update := catalogSettings()
+			panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+			form := catalogSaveForm()
+			tc.mutate(form)
+
+			rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), form)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST %s = %d, se espera 200 con la frase del panel", tc.name, rec.Code)
+			}
+			if got := rec.Header().Get("Allow"); got != "" {
+				t.Fatalf("Allow = %q, se espera vacío: el verbo es el que la ruta acepta", got)
+			}
+			if !strings.Contains(rec.Body.String(), msgUnknownAction) {
+				t.Fatalf("el documento no dice %q; el cuerpo es\n%s", msgUnknownAction, rec.Body.String())
+			}
+			if len(create.inputs) != 0 || len(update.ids) != 0 {
+				t.Fatalf("un envío sin acción llegó a un caso de uso: %d altas, %d ediciones",
+					len(create.inputs), len(update.ids))
+			}
+		})
+	}
+}
+
+// --- GET /settings/areas: who reads it and how it is drawn ----------------
+
+// TestAreasListRendersForOwnerAndAdmin pins the document of RF7's areas: the Owner and the Admin see the
+// list, one row per area with the area's members read through the use case, and the Owner — and only
+// the Owner — gets the three controls. The admin's page carries no form, no token and no button, plus
+// the sentence that says why: the page is drawn from the role and authorizes nothing.
+func TestAreasListRendersForOwnerAndAdmin(t *testing.T) {
+	t.Run(string(auth.RoleOwner), func(t *testing.T) {
+		settings, list, _, _, _ := areasSettings()
+		list.areas = []dto.AreaRecord{
+			areaRecord("Ventas", "Ana Pérez", "Bruno Díaz"),
+			areaRecord("Soporte"),
+		}
+		panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+		rec := get(panel, pathSettingsAreas, "127.0.0.1:3002", authenticated())
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s como Owner = %d, se espera 200", pathSettingsAreas, rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			// Las áreas y su membresía, leídas del caso de uso.
+			"Ventas", "Ana Pérez", "Bruno Díaz", "Soporte",
+			// Las tres acciones del Owner.
+			`name="accion" value="crear"`,
+			`name="accion" value="renombrar"`,
+			`name="accion" value="eliminar"`,
+			// El token de cada formulario.
+			`name="csrf"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("el documento no muestra %q; el cuerpo es\n%s", want, body)
+			}
+		}
+		if strings.Contains(body, "Solo el Owner administra las áreas") {
+			t.Fatalf("la página del Owner se anuncia como de solo lectura; el cuerpo es\n%s", body)
+		}
+		if len(list.callers) != 1 {
+			t.Fatalf("lecturas = %d, se espera una", len(list.callers))
+		}
+		if list.callers[0].Role != auth.RoleOwner {
+			t.Fatalf("la lectura viajó con el rol %q, se espera %q", list.callers[0].Role, auth.RoleOwner)
+		}
+	})
+
+	t.Run(string(auth.RoleAdmin), func(t *testing.T) {
+		settings, list, _, _, _ := areasSettings()
+		list.areas = []dto.AreaRecord{areaRecord("Ventas", "Ana Pérez"), areaRecord("Soporte")}
+		panel := buildAreasPanelForRole(t, settings, auth.RoleAdmin)
+
+		rec := get(panel, pathSettingsAreas, "127.0.0.1:3002", authenticated())
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s como Admin = %d, se espera 200", pathSettingsAreas, rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{"Ventas", "Ana Pérez", "Soporte", "Solo el Owner administra las áreas"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("el documento del admin no muestra %q; el cuerpo es\n%s", want, body)
+			}
+		}
+		// Sin formularios, sin token y sin un solo botón: el caso de uso le rechazaría cada escritura,
+		// así que la página no le ofrece ninguna.
+		for _, unwanted := range []string{`name="accion"`, `name="csrf"`, "<form", "<button"} {
+			if strings.Contains(body, unwanted) {
+				t.Fatalf("la página del admin ofrece %q; el cuerpo es\n%s", unwanted, body)
+			}
+		}
+		if len(list.callers) != 1 || list.callers[0].Role != auth.RoleAdmin {
+			t.Fatalf("la lectura del admin viajó como %+v, se espera una con su rol", list.callers)
+		}
+	})
+}
+
+// TestAreasRefusesEveryRoleBelowOwnerAndAdmin pins the gate of the document: a staff member, a client,
+// an unrecognized role and an account that may no longer act all answer the login, and NO use case is
+// called, because a refused page has nothing to read.
+func TestAreasRefusesEveryRoleBelowOwnerAndAdmin(t *testing.T) {
+	cases := []struct {
+		name     string
+		standing dto.AccountEligibility
+	}{
+		{name: "staff", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleStaff)}},
+		{name: "cliente", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleClient)}},
+		{name: "rol desconocido", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: "fantasma"}},
+		{name: "la cuenta ya no existe", standing: dto.AccountEligibility{}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, list, create, rename, remove := areasSettings()
+			panel := buildCatalogPanel(t, settings, tc.standing)
+
+			rec := get(panel, pathSettingsAreas, "127.0.0.1:3002", authenticated())
+
+			if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+				t.Fatalf("GET %s = %d → %q, se espera 303 /login",
+					pathSettingsAreas, rec.Code, rec.Header().Get("Location"))
+			}
+			if len(list.callers) != 0 || len(create.names) != 0 || len(rename.names) != 0 || len(remove.names) != 0 {
+				t.Fatalf("un rol sin permiso llegó a un caso de uso: %d lecturas, %d altas, %d renombrados, %d bajas",
+					len(list.callers), len(create.names), len(rename.names), len(remove.names))
+			}
+		})
+	}
+}
+
+// --- POST /settings/areas: the three actions ------------------------------
+
+// TestAreasCreatePostsTheExactName pins the create half: the name reaches the use case EXACTLY as the
+// person wrote it — the trimming and the idempotence by name are the use case's rules — and the answer
+// is a 303 back to the list with the confirmation parked as an opaque token.
+func TestAreasCreatePostsTheExactName(t *testing.T) {
+	settings, _, create, rename, _ := areasSettings()
+	panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+	form := areaForm(actionCreateArea)
+	form.Set(formAreaName, "  Ventas  ")
+
+	rec := post(panel, pathSettingsAreas, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST de alta = %d, se espera 303", rec.Code)
+	}
+	if got, want := rec.Header().Get("Location"), pathSettingsAreas; got != want {
+		t.Fatalf("Location = %q, se espera %q", got, want)
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie == nil {
+		t.Fatal("el alta no aparcó la confirmación")
+	}
+	if len(create.names) != 1 || create.names[0] != "  Ventas  " {
+		t.Fatalf("nombres = %q, se espera el texto tipeado sin recortar: el caso de uso es el que recorta", create.names)
+	}
+	if len(rename.names) != 0 {
+		t.Fatalf("un alta llamó al renombrado: %v", rename.names)
+	}
+	if create.callers[0].Role != auth.RoleOwner {
+		t.Fatalf("el alta viajó con el rol %q", create.callers[0].Role)
+	}
+}
+
+// TestAreasRenameCarriesTheOldAndTheNewName pins the rename: the row's form posts the name it is
+// renaming and the new one, and the use case receives both — the old name resolves the row, so the
+// transport may not send the new one alone.
+func TestAreasRenameCarriesTheOldAndTheNewName(t *testing.T) {
+	settings, list, create, rename, _ := areasSettings()
+	list.areas = []dto.AreaRecord{areaRecord("Ventas")}
+	panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+	form := areaForm(actionRenameArea)
+	form.Set(formAreaName, "Ventas")
+	form.Set(formAreaNewName, "Comercial")
+
+	rec := post(panel, pathSettingsAreas, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST de renombrado = %d, se espera 303", rec.Code)
+	}
+	if len(rename.names) != 1 || rename.names[0] != "Ventas" {
+		t.Fatalf("nombres viejos = %q, se espera [Ventas]", rename.names)
+	}
+	if len(rename.newNames) != 1 || rename.newNames[0] != "Comercial" {
+		t.Fatalf("nombres nuevos = %q, se espera [Comercial]", rename.newNames)
+	}
+	if len(create.names) != 0 {
+		t.Fatalf("un renombrado llamó al alta: %v", create.names)
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie == nil {
+		t.Fatal("el renombrado no aparcó la confirmación")
+	}
+}
+
+// TestAreasDeleteRendersTheConfirmationWithoutExecuting pins the first gate of the double gate (B6):
+// the POST that names a deletion does NOT execute it — the use case is asked without its confirmation,
+// writes nothing and answers what the deletion would affect — and the page renders that sentence with
+// the area named and the second POST's button. A confirmation is never a redirect.
+func TestAreasDeleteRendersTheConfirmationWithoutExecuting(t *testing.T) {
+	settings, _, _, _, remove := areasSettings()
+	panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+	form := areaForm(actionDeleteArea)
+	form.Set(formAreaName, "Ventas")
+
+	rec := post(panel, pathSettingsAreas, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("primer POST de eliminación = %d, se espera 200 con la confirmación", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("la confirmación redirigió a %q: un redirect descarta la consecuencia que hay que leer", got)
+	}
+	if len(remove.names) != 1 || remove.names[0] != "Ventas" {
+		t.Fatalf("el área consultada = %q, se espera [Ventas]", remove.names)
+	}
+	if len(remove.confirms) != 1 || remove.confirms[0] {
+		t.Fatalf("confirmaciones = %v, se espera [false]: el primer POST no ejecuta la baja", remove.confirms)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		html.EscapeString(areaDeletionPending("Ventas")),
+		`value="eliminar-confirmado"`,
+		`name="nombre" value="Ventas"`,
+		"Eliminar «Ventas»",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("la confirmación no muestra %q; el cuerpo es\n%s", want, body)
+		}
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+		t.Fatalf("la confirmación aparcó un aviso: %+v", cookie)
+	}
+}
+
+// TestAreasDeleteExecutesOnTheSecondAction pins the second gate: its own action executes the deletion
+// once — with the confirmation — and answers Post/Redirect/Get with the flash.
+func TestAreasDeleteExecutesOnTheSecondAction(t *testing.T) {
+	settings, _, _, _, remove := areasSettings()
+	remove.result = dto.AreaDeletion{Name: "Ventas", DetachedTickets: 3}
+	panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+	form := areaForm(actionConfirmDeleteArea)
+	form.Set(formAreaName, "Ventas")
+
+	rec := post(panel, pathSettingsAreas, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("segundo POST de eliminación = %d, se espera 303", rec.Code)
+	}
+	if got, want := rec.Header().Get("Location"), pathSettingsAreas; got != want {
+		t.Fatalf("Location = %q, se espera %q", got, want)
+	}
+	if len(remove.names) != 1 || remove.names[0] != "Ventas" {
+		t.Fatalf("bajas = %q, se espera una sola de [Ventas]", remove.names)
+	}
+	if len(remove.confirms) != 1 || !remove.confirms[0] {
+		t.Fatalf("confirmaciones = %v, se espera [true]", remove.confirms)
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie == nil {
+		t.Fatal("la baja no aparcó la confirmación")
+	}
+}
+
+// TestAreasSemanticRejectionKeepsTheTypedValues pins the rejections the use case writes — the Owner
+// rule, the ambiguous name, the not-found area — on the page: 200, the sentence verbatim, and the
+// values the person typed back where they typed them, so a fix does not need retyping.
+func TestAreasSemanticRejectionKeepsTheTypedValues(t *testing.T) {
+	t.Run("alta", func(t *testing.T) {
+		const sentence = "el nombre del área es obligatorio."
+
+		settings, list, create, _, _ := areasSettings()
+		list.areas = []dto.AreaRecord{areaRecord("Soporte")}
+		create.err = areaRejection(sentence)
+		panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+		form := areaForm(actionCreateArea)
+		form.Set(formAreaName, "Ventas")
+
+		rec := post(panel, pathSettingsAreas, "127.0.0.1:3002", boardCookies(), form)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("rechazo semántico = %d, se espera 200", rec.Code)
+		}
+		body := rec.Body.String()
+		if count := strings.Count(body, html.EscapeString(sentence)); count != 1 {
+			t.Fatalf("la sentencia del caso de uso aparece %d veces, se espera una", count)
+		}
+		if !strings.Contains(body, `name="nombre" type="text" maxlength="50" value="Ventas"`) {
+			t.Fatalf("el formulario no devuelve el nombre tipeado; el cuerpo es\n%s", body)
+		}
+		if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+			t.Fatalf("un rechazo aparcó un aviso: %+v", cookie)
+		}
+		if len(list.callers) != 1 {
+			t.Fatalf("lecturas = %d, se espera una: el rechazo no reemplaza la lista", len(list.callers))
+		}
+	})
+
+	t.Run("renombrado", func(t *testing.T) {
+		const sentence = "hay más de un área que coincide con 'Ventas': usá el nombre exacto del área."
+
+		settings, list, _, rename, _ := areasSettings()
+		list.areas = []dto.AreaRecord{areaRecord("Ventas")}
+		rename.err = areaRejection(sentence)
+		panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+		form := areaForm(actionRenameArea)
+		form.Set(formAreaName, "Ventas")
+		form.Set(formAreaNewName, "Comercial")
+
+		rec := post(panel, pathSettingsAreas, "127.0.0.1:3002", boardCookies(), form)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("rechazo del renombrado = %d, se espera 200", rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, html.EscapeString(sentence)) {
+			t.Fatalf("el documento no lleva la sentencia del caso de uso; el cuerpo es\n%s", body)
+		}
+		// El valor tipeado vuelve a la fila que se estaba renombrando, no a otra.
+		if !strings.Contains(body, `value="Comercial"`) {
+			t.Fatalf("el renombrado perdió el nombre nuevo tipeado; el cuerpo es\n%s", body)
+		}
+		if got := strings.Count(body, `name="nombre" value="Ventas"`); got != 2 {
+			t.Fatalf("la fila «Ventas» tiene %d formularios, se esperan dos (renombrar y eliminar)", got)
+		}
+	})
+}
+
+// TestAreasStoreFailuresAre500 pins S-C2's rule on this screen: a broken store is the one 500 — never
+// an empty list dressed as "no hay áreas" and never a redirect that would disguise it.
+func TestAreasStoreFailuresAre500(t *testing.T) {
+	t.Run("la lectura", func(t *testing.T) {
+		settings, list, _, _, _ := areasSettings()
+		list.err = errors.New("disco lleno")
+		panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+		logs := captureLog(t)
+
+		rec := get(panel, pathSettingsAreas, "127.0.0.1:3002", authenticated())
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("GET con el almacén roto = %d, se espera 500", rec.Code)
+		}
+		if got := rec.Header().Get("Location"); got != "" {
+			t.Fatalf("un almacén roto redirigió a %q", got)
+		}
+		if !strings.Contains(rec.Body.String(), msgInternal) {
+			t.Fatalf("el 500 no dice %q", msgInternal)
+		}
+		if !strings.Contains(logs.String(), "no se pudieron leer las áreas") {
+			t.Fatalf("no se registró la causa; el log es %q", logs.String())
+		}
+	})
+
+	cases := []struct {
+		name   string
+		action string
+		build  func(*stubAreaCreate, *stubAreaRename, *stubAreaDelete)
+	}{
+		{
+			name:   "el alta",
+			action: actionCreateArea,
+			build: func(create *stubAreaCreate, _ *stubAreaRename, _ *stubAreaDelete) {
+				create.err = errors.New("disco lleno")
+			},
+		},
+		{
+			name:   "el renombrado",
+			action: actionRenameArea,
+			build: func(_ *stubAreaCreate, rename *stubAreaRename, _ *stubAreaDelete) {
+				rename.err = errors.New("disco lleno")
+			},
+		},
+		{
+			name:   "la baja confirmada",
+			action: actionConfirmDeleteArea,
+			build: func(_ *stubAreaCreate, _ *stubAreaRename, remove *stubAreaDelete) {
+				remove.err = errors.New("disco lleno")
+			},
+		},
+		{
+			name:   "la medición de la baja",
+			action: actionDeleteArea,
+			build: func(_ *stubAreaCreate, _ *stubAreaRename, remove *stubAreaDelete) {
+				remove.err = errors.New("disco lleno")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, _, create, rename, remove := areasSettings()
+			tc.build(create, rename, remove)
+			panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+			logs := captureLog(t)
+
+			form := areaForm(tc.action)
+			form.Set(formAreaName, "Ventas")
+			form.Set(formAreaNewName, "Comercial")
+
+			rec := post(panel, pathSettingsAreas, "127.0.0.1:3002", boardCookies(), form)
+
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("POST %s con el almacén roto = %d, se espera 500", tc.action, rec.Code)
+			}
+			if got := rec.Header().Get("Location"); got != "" {
+				t.Fatalf("un almacén roto redirigió a %q; no puede disfrazarse de 303", got)
+			}
+			if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+				t.Fatalf("un 500 aparcó un aviso: %+v", cookie)
+			}
+			if !strings.Contains(logs.String(), "la acción sobre las áreas falló") &&
+				!strings.Contains(logs.String(), "no se pudo medir la eliminación del área") {
+				t.Fatalf("no se registró la causa; el log es %q", logs.String())
+			}
+		})
+	}
+}
+
+// TestAreasPostWithoutCSRFIs403 pins B1's "403 sin efectos" on this screen: the double-submit is
+// verified BEFORE any use case, so a submission with a missing or mismatched token cannot read, write
+// or disclose anything.
+func TestAreasPostWithoutCSRFIs403(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func() url.Values
+	}{
+		{
+			name: "sin token en el formulario",
+			build: func() url.Values {
+				form := areaForm(actionDeleteArea)
+				form.Del(formFieldCSRF)
+				return form
+			},
+		},
+		{
+			name: "token distinto del de la cookie",
+			build: func() url.Values {
+				form := areaForm(actionConfirmDeleteArea)
+				form.Set(formFieldCSRF, strings.Repeat("b", 43))
+				return form
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, list, create, rename, remove := areasSettings()
+			panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+			rec := post(panel, pathSettingsAreas, "127.0.0.1:3002", boardCookies(), tc.build())
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("POST sin CSRF válido = %d, se espera 403", rec.Code)
+			}
+			if got := rec.Header().Get("Location"); got != "" {
+				t.Fatalf("el 403 redirigió a %q", got)
+			}
+			if len(list.callers) != 0 || len(create.names) != 0 || len(rename.names) != 0 || len(remove.names) != 0 {
+				t.Fatalf("un POST sin token llegó a un caso de uso: %d lecturas, %d altas, %d renombrados, %d bajas",
+					len(list.callers), len(create.names), len(rename.names), len(remove.names))
+			}
+		})
+	}
+}
+
+// TestAreasRefusesAnotherVerb pins the Spanish 405 of the route: the method is decided inside the
+// document's handler, and the refusal names BOTH methods the route accepts instead of the half a mux
+// pattern happened to match.
+func TestAreasRefusesAnotherVerb(t *testing.T) {
+	settings, list, create, rename, remove := areasSettings()
+	panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := issue(panel, http.MethodPut, pathSettingsAreas, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT %s = %d, se espera 405", pathSettingsAreas, rec.Code)
+	}
+	if got, want := rec.Header().Get("Allow"), "POST, GET"; got != want {
+		t.Fatalf("Allow = %q, se espera %q", got, want)
+	}
+	if !strings.Contains(rec.Body.String(), msgMethodNotAllowed) {
+		t.Fatalf("el 405 no es un documento en español con la frase del panel; el cuerpo es\n%s", rec.Body.String())
+	}
+	if len(list.callers) != 0 || len(create.names) != 0 || len(rename.names) != 0 || len(remove.names) != 0 {
+		t.Fatal("un método que la ruta no acepta llegó a un caso de uso")
+	}
+}
+
+// TestAreasRefusesAnUnknownAction pins the dispatcher's refusal: a POST that names no action — or one
+// this route does not have — is NOT a method problem. It answers the document (200) with the panel's
+// sentence and executes nothing; the 405 is reserved for a verb the route does not accept (advisory
+// R2-001 of review-7b3bf86d7f351168).
+func TestAreasRefusesAnUnknownAction(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(url.Values)
+	}{
+		{name: "sin accion", mutate: func(form url.Values) { form.Del(formAreaAction) }},
+		{name: "una acción que no existe", mutate: func(form url.Values) { form.Set(formAreaAction, "borrar_todo") }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, list, create, rename, remove := areasSettings()
+			list.areas = []dto.AreaRecord{areaRecord("Ventas")}
+			panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+			form := areaForm(actionConfirmDeleteArea)
+			tc.mutate(form)
+
+			rec := post(panel, pathSettingsAreas, "127.0.0.1:3002", boardCookies(), form)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST %s = %d, se espera 200 con la frase del panel", tc.name, rec.Code)
+			}
+			if got := rec.Header().Get("Allow"); got != "" {
+				t.Fatalf("Allow = %q, se espera vacío: el verbo es el que la ruta acepta", got)
+			}
+			if !strings.Contains(rec.Body.String(), msgUnknownAction) {
+				t.Fatalf("el documento no dice %q; el cuerpo es\n%s", msgUnknownAction, rec.Body.String())
+			}
+			// El documento se arma igual que cualquier otro —la lista es su cuerpo— pero no se ejecuta
+			// ninguna operación.
+			if len(list.callers) != 1 {
+				t.Fatalf("lecturas = %d, se espera una: el documento muestra la lista del negocio", len(list.callers))
+			}
+			if len(create.names) != 0 || len(rename.names) != 0 || len(remove.names) != 0 {
+				t.Fatalf("un envío sin acción ejecutó algo: %d altas, %d renombrados, %d bajas",
+					len(create.names), len(rename.names), len(remove.names))
+			}
+		})
+	}
+}
+
+// TestAreasAdminMutationIsRefusedByTheUseCase pins where the Owner rule lives: the transport has no
+// second copy of it, so an admin's mutation REACHES the use case and the page renders the sentence the
+// use case wrote — over a document with no forms, because the page is drawn for a reader.
+func TestAreasAdminMutationIsRefusedByTheUseCase(t *testing.T) {
+	const sentence = "solo el Owner puede administrar las áreas del negocio."
+
+	settings, _, create, _, _ := areasSettings()
+	create.err = domain.NewSemanticError(domain.CodeRoleNotAllowed, sentence)
+	panel := buildAreasPanelForRole(t, settings, auth.RoleAdmin)
+
+	form := areaForm(actionCreateArea)
+	form.Set(formAreaName, "Ventas")
+
+	rec := post(panel, pathSettingsAreas, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("un admin que intenta administrar = %d, se espera 200 con la sentencia", rec.Code)
+	}
+	if len(create.callers) != 1 || create.callers[0].Role != auth.RoleAdmin {
+		t.Fatalf("la escritura del admin no llegó al caso de uso: %+v", create.callers)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, html.EscapeString(sentence)) {
+		t.Fatalf("el documento no lleva la sentencia del caso de uso; el cuerpo es\n%s", body)
+	}
+	if strings.Contains(body, `name="accion"`) || strings.Contains(body, `name="csrf"`) {
+		t.Fatalf("la página del admin devolvió formularios que el caso de uso rechaza; el cuerpo es\n%s", body)
+	}
+}
+
+// TestAreasFlashIsShownOnce pins B5's one-shot rule on this screen: the confirmation is a
+// server-authored sentence behind an opaque token, shown by exactly one load — the load that shows it
+// also deletes the cookie, so the next one is silent.
+func TestAreasFlashIsShownOnce(t *testing.T) {
+	settings, _, _, _, remove := areasSettings()
+	remove.result = dto.AreaDeletion{Name: "Ventas"}
+	panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+	form := areaForm(actionConfirmDeleteArea)
+	form.Set(formAreaName, "Ventas")
+
+	saved := post(panel, pathSettingsAreas, "127.0.0.1:3002", boardCookies(), form)
+
+	if saved.Code != http.StatusSeeOther {
+		t.Fatalf("POST de baja = %d, se espera 303", saved.Code)
+	}
+	cookie := responseCookie(t, saved, flashCookieName)
+	if cookie == nil {
+		t.Fatal("el 303 no aparcó la confirmación")
+	}
+	if strings.Contains(cookie.Value, " ") || strings.Contains(cookie.Value, msgOperationDone) {
+		t.Fatalf("la cookie lleva el TEXTO del aviso (%q): el cliente nunca sostiene la frase", cookie.Value)
+	}
+
+	withFlash := map[string]string{
+		sessionCookieName: "cookie-token",
+		flashCookieName:   cookie.Value,
+	}
+	shown := get(panel, pathSettingsAreas, "127.0.0.1:3002", withFlash)
+	if shown.Code != http.StatusOK {
+		t.Fatalf("GET con el aviso = %d, se espera 200", shown.Code)
+	}
+	if count := strings.Count(shown.Body.String(), msgOperationDone); count != 1 {
+		t.Fatalf("la confirmación aparece %d veces, se espera una", count)
+	}
+	if deletion := responseCookie(t, shown, flashCookieName); deletion == nil || deletion.MaxAge >= 0 {
+		t.Fatal("la carga que mostró el aviso no lo borró: se vería dos veces")
+	}
+
+	again := get(panel, pathSettingsAreas, "127.0.0.1:3002", withFlash)
+	if strings.Contains(again.Body.String(), msgOperationDone) {
+		t.Fatal("el aviso se mostró dos veces: el token debe ser de un solo uso")
+	}
+}
+
 // --- composition ----------------------------------------------------------
 
 // TestNewHandlerRefusesAnIncompleteSettingsSurface pins the fail-closed wiring: the settings surface
@@ -813,6 +1585,10 @@ func TestNewHandlerRefusesAnIncompleteSettingsSurface(t *testing.T) {
 		{name: "sin búsqueda", mutate: func(d *SettingsDependencies) { d.CatalogSearch = nil }},
 		{name: "sin alta", mutate: func(d *SettingsDependencies) { d.CatalogCreate = nil }},
 		{name: "sin edición", mutate: func(d *SettingsDependencies) { d.CatalogUpdate = nil }},
+		{name: "sin listado de áreas", mutate: func(d *SettingsDependencies) { d.AreaList = nil }},
+		{name: "sin alta de áreas", mutate: func(d *SettingsDependencies) { d.AreaCreate = nil }},
+		{name: "sin renombrado de áreas", mutate: func(d *SettingsDependencies) { d.AreaRename = nil }},
+		{name: "sin baja de áreas", mutate: func(d *SettingsDependencies) { d.AreaDelete = nil }},
 	}
 
 	for _, tc := range cases {

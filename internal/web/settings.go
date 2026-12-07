@@ -15,9 +15,11 @@ import (
 	"github.com/egkike/crm-ai-business/internal/domain"
 )
 
-// This file is the catalog screen of the business settings (odd/tasks/internal-panel.md, T6 S1): the
-// list of catalog items searched with RF4's own full-text read, and the form that creates and edits
-// one item.
+// This file holds the business settings screens (odd/tasks/internal-panel.md, T6): the catalog (S1)
+// and the areas (S2). The first is the list of catalog items searched with RF4's own full-text read
+// and the form that creates and edits one item; the second is RF7's areas with the four operations
+// that reshape them. Each screen keeps its own section below, and the two share the panels of this
+// file (the ports, the wiring and the Spanish sentences of the panel itself).
 //
 // The boundaries that shape it, because each one is easy to move by accident:
 //
@@ -118,11 +120,38 @@ type (
 	CatalogUpdater interface {
 		Execute(ctx context.Context, caller auth.Caller, id string, item dto.CatalogItemInput) (dto.CatalogItemRecord, error)
 	}
+
+	// AreaLister is RF7's read of the areas: each one with its staff membership, ordered by name.
+	// *usecase.AreaAdmin satisfies it.
+	AreaLister interface {
+		List(ctx context.Context, caller auth.Caller) (dto.AreaListResult, error)
+	}
+
+	// AreaCreator is RF7's "el Owner crea áreas". Its idempotence by name and its validation are the
+	// use case's, and so is its refusal — "solo el Owner puede administrar las áreas del negocio."
+	// — which is why this page carries no second owner gate. *usecase.AreaAdmin satisfies it.
+	AreaCreator interface {
+		Create(ctx context.Context, caller auth.Caller, name string) (dto.AreaRecord, error)
+	}
+
+	// AreaRenamer is RF7's rename: the old name resolves the row and the new one is validated
+	// before anything is written. *usecase.AreaAdmin satisfies it.
+	AreaRenamer interface {
+		Rename(ctx context.Context, caller auth.Caller, name, newName string) (dto.AreaRecord, error)
+	}
+
+	// AreaDeleter is RF7's delete WITH its double gate (RF6): confirm=false writes nothing and
+	// answers the consequence of the deletion in the use case's own sentence, confirm=true executes.
+	// *usecase.AreaAdmin satisfies it.
+	AreaDeleter interface {
+		Delete(ctx context.Context, caller auth.Caller, name string, confirm bool) (dto.AreaDeletion, error)
+	}
 )
 
 // SettingsDependencies is the wiring of the business settings screens (T6). One value for the whole
 // surface, validated at composition, so the pieces that must arrive together are validated
-// together; the slices after S1 add their own ports to this same struct.
+// together; each slice of T6 adds its own ports to this same struct (S1 the catalog, S2 the areas,
+// and the screens that follow add theirs here instead of another field of Dependencies).
 type SettingsDependencies struct {
 	// CatalogSearch is the catalog's read: the list this screen shows and the item an edit link
 	// names, because one record carries every field the form needs.
@@ -132,6 +161,14 @@ type SettingsDependencies struct {
 	// submission carried an id.
 	CatalogCreate CatalogCreator
 	CatalogUpdate CatalogUpdater
+
+	// AreaList, AreaCreate, AreaRename and AreaDelete are RF7's area administration (S2). All four
+	// are answered by the SAME usecase.AreaAdmin the MCP tools already use: a second instance would
+	// be a second wiring of one set of ports and of one permission rule.
+	AreaList   AreaLister
+	AreaCreate AreaCreator
+	AreaRename AreaRenamer
+	AreaDelete AreaDeleter
 }
 
 // validate refuses partial settings wiring, one missing port per message: a screen missing one
@@ -144,6 +181,14 @@ func (d *SettingsDependencies) validate() error {
 		return errors.New("panel web: se requiere la creación de ítems del catálogo")
 	case d.CatalogUpdate == nil:
 		return errors.New("panel web: se requiere la edición de ítems del catálogo")
+	case d.AreaList == nil:
+		return errors.New("panel web: se requiere el listado de las áreas")
+	case d.AreaCreate == nil:
+		return errors.New("panel web: se requiere la creación de áreas")
+	case d.AreaRename == nil:
+		return errors.New("panel web: se requiere el renombrado de áreas")
+	case d.AreaDelete == nil:
+		return errors.New("panel web: se requiere la eliminación de áreas")
 	}
 	return nil
 }
@@ -374,8 +419,10 @@ func (h *Handler) catalogFlash(w http.ResponseWriter, r *http.Request, view *cat
 // disclose anything (403 sin efectos); the caller last, whose role the rows answer. Every action goes
 // through it, and the form's echo of the submitted values is only safe because of it.
 //
-// A submission that names no action — or one this route does not have — is refused with the panel's
-// Spanish 405, never guessed into a save.
+// A submission that names no action — or one this route does not have — is a malformed submission,
+// not a method problem: the verb is the one the route accepts, so it answers this same document with
+// the panel's sentence and executes nothing. The 405 stays for a verb the route does not accept
+// (advisory R2-001 of review-7b3bf86d7f351168).
 func (h *Handler) handleSaveCatalogItem(w http.ResponseWriter, r *http.Request, session sessionState) {
 	caller, ok := h.beginBoardAction(w, r, session)
 	if !ok {
@@ -383,7 +430,11 @@ func (h *Handler) handleSaveCatalogItem(w http.ResponseWriter, r *http.Request, 
 	}
 
 	if action := strings.TrimSpace(r.PostForm.Get(formCatalogAction)); action != actionSaveCatalogItem {
-		h.methodNotAllowed(w, http.MethodPost)
+		// The document comes back with the sentence over the values this request submitted, exactly
+		// as a refused save does. The list is read again because the page's body IS that list: an
+		// empty one under this sentence would answer «el catálogo está vacío», which is a different
+		// — and false — answer to a malformed request.
+		h.showCatalogSubmission(w, r, caller, msgUnknownAction)
 		return
 	}
 
@@ -649,4 +700,391 @@ func catalogItemLocation(search, id string) string {
 	}
 	query.Set(fieldCatalogItem, id)
 	return pathSettingsCatalog + "?" + query.Encode()
+}
+
+// --- T6 S2: the areas screen (GET and POST /settings/areas) ----------------
+
+// The areas screen is the second slice of the business settings, and it follows the catalog's shape:
+// ONE route, the method decided inside the handler, and a POST dispatcher on the form's hidden
+// `accion` field.
+//
+// Two decisions shape it, and each one is easy to move by accident:
+//
+//   - Nothing here decides who may reshape the business. RF7 gives the areas to the Owner, and the
+//     sentence that says so — "solo el Owner puede administrar las áreas del negocio." — is
+//     usecase.AreaAdmin's own, re-asserted inside each of its methods. This file only decides how the
+//     page is DRAWN: the Owner gets the forms, and an admin — who is admitted to read the screen —
+//     gets the same list without a single control the use case would refuse.
+//
+//   - Deleting an area is destructive, so it travels the double gate the use case already owns (RF6).
+//     The first POST asks the use case WITHOUT its confirmation: it writes nothing and answers what
+//     the deletion would affect, and this page renders that sentence with the second POST's button. The
+//     second POST executes. A confirmation is never a redirect, and a delete is never silent.
+//
+// What this screen does NOT do is hand out or take away staff (RF7's "les asigna staff"). That needs
+// the internal-account read that names the people, which S5 builds; accepting a hand-typed account id
+// here would be a second, weaker authority over the membership.
+
+// pathSettingsAreas is the screen's single route: GET answers the list and the Owner's forms, POST is
+// the dispatcher of its four actions. The method is decided inside the handler, exactly as the
+// catalog's and the editor's are, because a refusal must be a Spanish document with its `Allow`.
+const pathSettingsAreas = "/settings/areas"
+
+// The hidden field that makes the route a dispatcher — the panel's one name for it, shared with the
+// catalog screen and the workflow editor — and the four actions of this screen.
+const (
+	formAreaAction = "accion"
+
+	// actionCreateArea and actionRenameArea are the two edits that execute on the POST that names
+	// them: neither is destructive.
+	actionCreateArea = "crear"
+	actionRenameArea = "renombrar"
+
+	// actionDeleteArea is the FIRST gate: it names the deletion and executes nothing, so the page can
+	// state the consequence and offer the second POST. actionConfirmDeleteArea is that second POST, and
+	// it is its own action on purpose — the confirmation is a document the person saw, never the same
+	// submission sent twice.
+	actionDeleteArea        = "eliminar"
+	actionConfirmDeleteArea = "eliminar-confirmado"
+)
+
+// The two fields the area actions post: the area an action names (the old name of a rename, the name
+// of a create or of a delete) and, for a rename only, the new name.
+//
+// They are the panel's own names rather than a DTO's wire vocabulary because no DTO carries an area
+// form: dto.AreaStaffInput is the only area input and it belongs to the assignment S5 brings.
+const (
+	formAreaName    = "nombre"
+	formAreaNewName = "nuevo_nombre"
+)
+
+// areasView is everything the areas document renders. It is built by the handler and read by the
+// template, and it carries no container and no use case.
+type areasView struct {
+	// Rows are the areas the read answered, in the read's own order (by name).
+	Rows []areaRow
+
+	// CanEdit reports that the page renders the Owner's forms. It authorizes NOTHING: it is how the
+	// document is drawn, and every write is refused by the use case in its own sentence.
+	CanEdit bool
+
+	// Notice is the sentence of a read the use case refused, rendered above the list. Empty when there
+	// is nothing to say.
+	Notice string
+
+	// Create is the "área nueva" form's state: the name the person typed, echoed when a create was
+	// refused, and empty on the first paint.
+	Create string
+
+	// RenameTarget is the area a refused rename named, so the page can echo the typed new name in THAT
+	// row, and RenameValue is the new name exactly as it was typed. Both are empty unless a rename was
+	// refused.
+	RenameTarget string
+	RenameValue  string
+
+	// Confirm is the delete's first gate: set only when the use case answered `confirmation_required`,
+	// so the document names the area and offers the second POST. Nil for every other state.
+	Confirm *areaConfirm
+}
+
+// areaRow is one area of the list: the facts a person needs to recognise it.
+type areaRow struct {
+	// Name is the stored name, and the name every action posts back.
+	Name string
+
+	// Members is the membership as the list reads it: the display names of the internal accounts, or
+	// empty when nobody belongs to the area yet.
+	Members string
+}
+
+// areaConfirm is the delete's confirmation state: the area the first POST named, not deleted.
+type areaConfirm struct {
+	Name string
+}
+
+// handleSettingsAreas answers the screen's ONE route, and the METHOD decides which half runs: POST is
+// the dispatcher, GET is the document.
+//
+// The method is checked inside the handler and never as two mux patterns, and the refusal names both
+// methods: a PUT or a DELETE is answered with `Allow: POST, GET`, not with the half of the route a
+// pattern happened to match.
+func (h *Handler) handleSettingsAreas(w http.ResponseWriter, r *http.Request, session sessionState) {
+	if r.Method == http.MethodPost {
+		h.handleAreaAction(w, r, session)
+		return
+	}
+	if r.Method != http.MethodGet {
+		h.methodNotAllowed(w, http.MethodPost, http.MethodGet)
+		return
+	}
+
+	// The document's order is the panel's:
+	//
+	//  1. the session: without one, the login;
+	//  2. the caller, whose ROLE is read from the rows on every request, and the Owner/Admin gate. A
+	//     staff member, a client, an unrecognized role or an account that may no longer act answers the
+	//     login, because there is nothing to tell apart for the person — and no use case is called,
+	//     because a refused page has nothing to read;
+	//  3. the read, which is showAreas.
+	if !session.Active {
+		redirectToLogin(w, r)
+		return
+	}
+
+	caller, ok, err := h.panelCaller(r.Context(), session)
+	if err != nil {
+		log.Printf("panel: no se pudo resolver el caller de las áreas: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+	// CanManageWorkflows is owner and admin, and it answers false for an unrecognized role: the gate
+	// fails closed. What the AUTHORIZATION of a write is, and who may reshape the business, is the use
+	// case's — this gate only decides who may see the screen.
+	if !ok || !caller.Role.CanManageWorkflows() {
+		redirectToLogin(w, r)
+		return
+	}
+
+	h.showAreas(w, r, caller, areasView{}, "")
+}
+
+// showAreas reads the list and renders the document. Every path that answers the page comes through
+// here — the GET, a refused action and a confirmation that could not be parked — so the list a person
+// sees is always the store's, never an echo of the submission.
+//
+// alert is the sentence THIS request produced: the use case's rejection, the confirmation of a delete
+// it could not park, or the refusal of a submission that named no action. It is never set by the GET,
+// whose sentence comes from the cookie.
+func (h *Handler) showAreas(w http.ResponseWriter, r *http.Request, caller auth.Caller, view areasView, alert string) {
+	// The role decides how the page is DRAWN, never what is allowed: the Owner gets the forms and the
+	// admin gets the same list without them, the shape the workflow editor uses for CannotEdit.
+	view.CanEdit = caller.Role == auth.RoleOwner
+
+	result, err := h.deps.Settings.AreaList.List(r.Context(), caller)
+	if err != nil {
+		var semantic *domain.SemanticError
+		if !errors.As(err, &semantic) {
+			// A broken store is the panel's one 500: an empty list dressed as "no hay áreas" would be a
+			// different and false answer (S-C2's rule).
+			log.Printf("panel: no se pudieron leer las áreas: %v", err)
+			h.renderError(w, http.StatusInternalServerError, msgInternal)
+			return
+		}
+		view.Notice = semantic.Message()
+	} else {
+		view.Rows = areaRowsOf(result.Areas)
+	}
+
+	h.renderAreasPage(w, r, &view, alert)
+}
+
+// renderAreasPage writes the document: the flash of a previous load and the sentence of this one, both
+// decided BEFORE the body — a Set-Cookie after WriteHeader is ignored, and the deletion of a flash must
+// travel with the very body that shows it (B5).
+func (h *Handler) renderAreasPage(w http.ResponseWriter, r *http.Request, view *areasView, alert string) {
+	flash := h.areasFlash(w, r, view, alert)
+
+	// The token is minted after the reads and before the body: every form of this document repeats it,
+	// and a Set-Cookie written after WriteHeader is ignored.
+	csrfValue, err := h.ensureCSRF(w, r)
+	if err != nil {
+		log.Printf("panel: no se pudo emitir el token CSRF de las áreas: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+
+	h.render(w, http.StatusOK, templateSettingsAreas, pageData{
+		Stylesheet: h.stylesheetURL(),
+		CSRF:       csrfValue,
+		Flash:      flash,
+		Alert:      alert,
+		Areas:      view,
+	})
+}
+
+// areasFlash answers the sentence a PREVIOUS load parked, and only when the page has nothing of its own
+// to say: an alert belongs to this request and a notice to a read this request ran, while the flash
+// belongs to the load before, so the two never share the document. A refused read does not consume it
+// either (the board's rider R3-001 rule).
+func (h *Handler) areasFlash(w http.ResponseWriter, r *http.Request, view *areasView, alert string) string {
+	if alert != "" || view.Notice != "" {
+		return ""
+	}
+	return h.takeFlashSentence(w, r)
+}
+
+// handleAreaAction answers POST /settings/areas. It is a DISPATCHER: the form's hidden `accion` field
+// says which of the page's buttons sent it.
+//
+// The prologue is the board's POST prologue, reused rather than copied (beginBoardAction): the session
+// first, because "sin sesión → 303 /login" holds for every POST of the panel; the double-submit token
+// second, BEFORE any use case, so a request without it cannot read, write or disclose anything; the
+// caller last, whose role the rows answer.
+//
+// There is NO Owner gate here on purpose: the write authority and its sentence are the use case's, so an
+// admin who submits a mutation reads exactly the refusal the use case writes instead of a copy of it in
+// this file.
+//
+// A submission that names no action — or one this route does not have — is a malformed submission and not
+// a method problem: the answer is this document (200) with the panel's sentence and nothing executed,
+// which is the catalog's and the editor's rule (advisory R2-001 of review-7b3bf86d7f351168).
+func (h *Handler) handleAreaAction(w http.ResponseWriter, r *http.Request, session sessionState) {
+	caller, ok := h.beginBoardAction(w, r, session)
+	if !ok {
+		return
+	}
+
+	switch strings.TrimSpace(r.PostForm.Get(formAreaAction)) {
+	case actionCreateArea:
+		h.createArea(w, r, caller)
+	case actionRenameArea:
+		h.renameArea(w, r, caller)
+	case actionDeleteArea:
+		h.askDeleteArea(w, r, caller)
+	case actionConfirmDeleteArea:
+		h.deleteArea(w, r, caller)
+	default:
+		// The document is read and rendered like any other: the page's body IS the list, and an empty one
+		// under this sentence would claim the business has no areas.
+		h.showAreas(w, r, caller, areasView{}, msgUnknownAction)
+	}
+}
+
+// createArea is RF7's "el Owner crea áreas". The name crosses exactly as the person wrote it: the use
+// case trims and validates it, and its idempotence by name is its own rule (a repeated create answers
+// the existing area).
+func (h *Handler) createArea(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	name := r.PostForm.Get(formAreaName)
+	if _, err := h.deps.Settings.AreaCreate.Create(r.Context(), caller, name); err != nil {
+		h.areaActionError(w, r, caller, areasView{Create: name}, err)
+		return
+	}
+	h.areasSaved(w, r, caller)
+}
+
+// renameArea is RF7's rename: the row's form posts the old name it is renaming and the new one the
+// person typed, and both reach the use case — it resolves the row by the old name and validates the new
+// one before anything is written.
+func (h *Handler) renameArea(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	name := r.PostForm.Get(formAreaName)
+	newName := r.PostForm.Get(formAreaNewName)
+
+	if _, err := h.deps.Settings.AreaRename.Rename(r.Context(), caller, name, newName); err != nil {
+		// The row is matched by the name the form carried, TRIMMED: it is the stored name the row renders,
+		// and the echo belongs in that row. The typed new name is echoed verbatim.
+		h.areaActionError(w, r, caller, areasView{
+			RenameTarget: strings.TrimSpace(name),
+			RenameValue:  newName,
+		}, err)
+		return
+	}
+	h.areasSaved(w, r, caller)
+}
+
+// askDeleteArea is B6's first gate on this screen: the POST that NAMES a deletion.
+//
+// It asks the use case WITHOUT its confirmation, and that is the whole point: the use case writes nothing
+// and answers what the deletion would affect, in its own sentence. The page renders it with the second
+// POST's button. A refusal of any other kind — the area does not exist, the caller is not the Owner — is
+// a refusal with nothing to confirm, so the page shows the sentence alone.
+func (h *Handler) askDeleteArea(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	name := r.PostForm.Get(formAreaName)
+
+	deletion, err := h.deps.Settings.AreaDelete.Delete(r.Context(), caller, name, false)
+	if err == nil {
+		// The port answered a deletion nobody confirmed: it executed, and the honest answer is the one a
+		// confirmed delete gets — the flash — never a second gate over a row that is gone.
+		h.areasDeleted(w, r, caller, deletion)
+		return
+	}
+
+	var semantic *domain.SemanticError
+	if !errors.As(err, &semantic) {
+		log.Printf("panel: no se pudo medir la eliminación del área: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+
+	view := areasView{}
+	if semantic.Code() == usecase.CodeConfirmationRequired {
+		view.Confirm = &areaConfirm{Name: strings.TrimSpace(name)}
+	}
+	h.showAreas(w, r, caller, view, semantic.Message())
+}
+
+// deleteArea is the second gate. It executes ONCE and answers Post/Redirect/Get, so a reload never
+// repeats a deletion.
+func (h *Handler) deleteArea(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	deletion, err := h.deps.Settings.AreaDelete.Delete(r.Context(), caller, r.PostForm.Get(formAreaName), true)
+	if err != nil {
+		h.areaActionError(w, r, caller, areasView{}, err)
+		return
+	}
+	h.areasDeleted(w, r, caller, deletion)
+}
+
+// areasSaved is the shape of a write that destroys nothing: the confirmation travels as an opaque token
+// and the browser is sent back to the list (Post/Redirect/Get).
+//
+// A store that cannot mint the token does NOT lose the confirmation (the rider the board, the editor and
+// the catalog already follow): it is rendered on the document this request answers instead.
+func (h *Handler) areasSaved(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	if h.setFlashText(w, r, msgOperationDone) {
+		seeOther(w, r, pathSettingsAreas)
+		return
+	}
+	h.showAreas(w, r, caller, areasView{}, msgOperationDone)
+}
+
+// areasDeleted is areasSaved for the deletion: the use case already reported what the deletion would take
+// with it at the first gate, so the confirmation of the second one is the panel's own sentence, exactly
+// as the board's actions answer it.
+func (h *Handler) areasDeleted(w http.ResponseWriter, r *http.Request, caller auth.Caller, _ dto.AreaDeletion) {
+	if h.setFlashText(w, r, msgOperationDone) {
+		seeOther(w, r, pathSettingsAreas)
+		return
+	}
+	h.showAreas(w, r, caller, areasView{}, msgOperationDone)
+}
+
+// areaActionError maps a failed action onto this page's answer. A *domain.SemanticError is the business
+// answer and becomes the page's alert with the sentence the use case wrote — never a copy of it here —
+// and the values the person submitted come back with it. Anything else is the store failing: the panel's
+// generic 500, never a redirect that would disguise it.
+func (h *Handler) areaActionError(w http.ResponseWriter, r *http.Request, caller auth.Caller, view areasView, err error) {
+	var semantic *domain.SemanticError
+	if errors.As(err, &semantic) {
+		// Nothing was written: the use case re-asserts the Owner rule and validates before it persists.
+		h.showAreas(w, r, caller, view, semantic.Message())
+		return
+	}
+	log.Printf("panel: la acción sobre las áreas falló: %v", err)
+	h.renderError(w, http.StatusInternalServerError, msgInternal)
+}
+
+// areaRowsOf maps the read's areas onto the list. It decides nothing: every value is the row's.
+func areaRowsOf(areas []dto.AreaRecord) []areaRow {
+	rows := make([]areaRow, 0, len(areas))
+	for _, area := range areas {
+		rows = append(rows, areaRow{
+			Name:    area.Area.Name,
+			Members: areaMemberNames(area.Members),
+		})
+	}
+	return rows
+}
+
+// areaMemberNames reads the membership as a list of people: the display names of the internal accounts,
+// joined. An account with no display name is still a member, and the list says what it knows instead of
+// showing the UUID it does not need.
+func areaMemberNames(members []domain.AreaMember) string {
+	names := make([]string, 0, len(members))
+	for _, member := range members {
+		name := strings.TrimSpace(member.DisplayName)
+		if name == "" {
+			name = "cuenta sin nombre"
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, ", ")
 }

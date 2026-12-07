@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Áreas · Panel interno</title>
+  {{if .Stylesheet}}<link rel="stylesheet" href="{{.Stylesheet}}">{{end}}
+</head>
+<body>
+  <main class="board">
+    <header class="board-header">
+      <h1 class="board-title">Áreas</h1>
+      <p class="board-meta">Las áreas del negocio y quién trabaja en cada una: Hermes las usa para repartir los tickets nuevos y para la visibilidad del equipo, así que el nombre con el que las nombra el cliente importa.</p>
+    </header>
+
+    <!-- B5: el aviso de una sola vez. El texto lo escribió el servidor —la confirmación de una
+         operación, o el aviso de sesión vencida— y esta misma respuesta borra la cookie, así la
+         próxima carga ya no lo ve. Nunca se ecoa un valor del request. -->
+    {{if .Flash}}<div class="form-error" role="alert"><p>{{.Flash}}</p></div>{{end}}
+
+    <!-- El aviso que ESTA respuesta acaba de producir: la sentencia del caso de uso que rechazó la
+         operación, la consecuencia de la eliminación que el primer POST no ejecutó, o el envío que no
+         dice qué acción es. Esta página no la reescribe nunca. -->
+    {{if .Alert}}<div class="form-error" role="alert"><p>{{.Alert}}</p></div>{{end}}
+
+    <!-- El aviso de la lectura que el caso de uso rechazó. La sentencia es del servidor. -->
+    {{if .Areas.Notice}}<div class="form-error" role="alert"><p>{{.Areas.Notice}}</p></div>{{end}}
+
+    <!-- Solo el Owner administra las áreas (RF7). El admin las lee, y la página se lo dice en vez de
+         ofrecerle un control que el caso de uso le va a rechazar. -->
+    {{if not .Areas.CanEdit}}<p class="card-meta">Solo el Owner administra las áreas del negocio: con tu rol podés leerlas.</p>{{end}}
+
+    <!-- B6: el primer POST de una eliminación no ejecuta nada. La página dice qué se lleva el área
+         —la sentencia es del caso de uso, que la construyó con lo que la fila tiene— y ofrece el
+         segundo POST, que es otra acción. Nunca es un redirect y nunca borra en silencio. -->
+    {{if .Areas.Confirm}}
+    <section class="area-confirm" aria-labelledby="area-confirm-title">
+      <h2 class="board-section-title" id="area-confirm-title">Eliminar «{{.Areas.Confirm.Name}}»</h2>
+      <p>Eliminar el área no se puede deshacer. El aviso de arriba dice qué se lleva; los tickets no se eliminan: quedan sin área.</p>
+      <form method="post" action="/settings/areas" class="area-row-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="nombre" value="{{.Areas.Confirm.Name}}">
+        <button type="submit" name="accion" value="eliminar-confirmado" class="area-danger-button">Eliminar definitivamente</button>
+      </form>
+    </section>
+    {{end}}
+
+    <section class="board-tickets" aria-labelledby="areas-list-title">
+      <h2 class="board-section-title" id="areas-list-title">Áreas</h2>
+      <table class="board-table">
+        <thead>
+          <tr>
+            <th scope="col">Área</th>
+            <th scope="col">Staff</th>
+            {{if .Areas.CanEdit}}<th scope="col">Acciones</th>{{end}}
+          </tr>
+        </thead>
+        <tbody>
+          {{range $index, $row := .Areas.Rows}}
+          <tr>
+            <td><span class="area-name">{{$row.Name}}</span></td>
+            <td>{{if $row.Members}}<span class="area-members">{{$row.Members}}</span>{{else}}<span class="area-members">nadie del equipo todavía</span>{{end}}</td>
+            {{if $.Areas.CanEdit}}
+            <!-- Renombrar y eliminar son dos POST de la misma ruta: el `nombre` oculto dice a qué
+                 área se refiere la fila y `accion` qué se hace. Sin JS y sin estilo en línea. -->
+            <td>
+              <form method="post" action="/settings/areas" class="area-row-form">
+                <input type="hidden" name="csrf" value="{{$.CSRF}}">
+                <input type="hidden" name="nombre" value="{{$row.Name}}">
+                <label class="area-row-label" for="area-rename-{{$index}}">Nuevo nombre</label>
+                <input id="area-rename-{{$index}}" name="nuevo_nombre" type="text" maxlength="50"
+                       value="{{if eq $row.Name $.Areas.RenameTarget}}{{$.Areas.RenameValue}}{{else}}{{$row.Name}}{{end}}"
+                       autocomplete="off">
+                <button type="submit" name="accion" value="renombrar">Renombrar</button>
+              </form>
+              <form method="post" action="/settings/areas" class="area-row-form">
+                <input type="hidden" name="csrf" value="{{$.CSRF}}">
+                <input type="hidden" name="nombre" value="{{$row.Name}}">
+                <button type="submit" name="accion" value="eliminar" class="area-danger-button">Eliminar</button>
+              </form>
+            </td>
+            {{end}}
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="{{if .Areas.CanEdit}}3{{else}}2{{end}}">El negocio todavía no tiene áreas.</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </section>
+
+    {{if .Areas.CanEdit}}
+    <section class="area-form-section" aria-labelledby="area-create-title">
+      <h2 class="board-section-title" id="area-create-title">Área nueva</h2>
+      <form method="post" action="/settings/areas" class="board-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <div class="field">
+          <label for="area-create-name">Nombre</label>
+          <input id="area-create-name" name="nombre" type="text" maxlength="50" value="{{.Areas.Create}}" required>
+          <span class="help">El nombre con el que el equipo la reconoce, por ejemplo «Ventas». Crear un área que ya existe devuelve la existente en vez de duplicarla.</span>
+        </div>
+        <button type="submit" name="accion" value="crear" class="button-primary">Crear el área</button>
+      </form>
+    </section>
+    {{end}}
+  </main>
+</body>
+</html>

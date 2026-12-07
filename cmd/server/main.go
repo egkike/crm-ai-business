@@ -568,11 +568,17 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 		},
 		// Los settings del negocio (F4 T6). La pantalla del catálogo reusa los tres casos de uso de
 		// RF4 que los tools MCP ya usan: la misma decisión, alcanzada desde dos adaptadores, con su
-		// re-afirmación de rol dentro del caso de uso intacta.
+		// re-afirmación de rol dentro del caso de uso intacta. La pantalla de áreas (S2) reusa el
+		// `areaAdmin` que los tools MCP de RF7 ya tienen: construir un segundo sería cablear dos
+		// veces los mismos puertos y la misma regla de permiso.
 		Settings: &web.SettingsDependencies{
 			CatalogSearch: searchCatalog,
 			CatalogCreate: createCatalogItem,
 			CatalogUpdate: updateCatalogItem,
+			AreaList:      areaAdmin,
+			AreaCreate:    areaAdmin,
+			AreaRename:    areaAdmin,
+			AreaDelete:    areaAdmin,
 		},
 	})
 	if err != nil {

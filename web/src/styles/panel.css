@@ -346,6 +346,90 @@ a {
     padding-top: var(--space-5);
     border-top: var(--border-surface);
   }
+
+  /* Áreas de los settings (T6 S2). Clases propias de esta pantalla, igual que las del catálogo: no
+     se cambia el estilo de ninguna página ya entregada. El nombre del área lleva el peso fuerte; la
+     membresía, el tamaño meta y el color --muted del sistema, sin sombras ni colores nuevos. */
+  .area-name {
+    display: block;
+    font-weight: var(--weight-strong);
+  }
+
+  .area-members {
+    display: block;
+    color: var(--muted);
+    font-size: var(--text-meta);
+    line-height: var(--leading-label);
+  }
+
+  /* Las dos acciones de una fila: el formulario de renombrado y el de eliminación. Se reacomodan
+     solos cuando el ancho de la celda deja de alcanzar, sin media query. */
+  .area-row-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    margin: 0 0 var(--space-2);
+  }
+
+  .area-row-label {
+    color: var(--muted);
+    font-size: var(--text-meta);
+  }
+
+  /* El campo del renombrado vive dentro de una celda, así que no extiende .field (que ocupa todo el
+     ancho): mismo borde, radio y tipografía, con un ancho acotado. */
+  .area-row-form input {
+    min-width: 140px;
+    max-width: 220px;
+    padding: var(--space-1) var(--space-2);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+  }
+
+  .area-row-form button {
+    padding: var(--space-2) var(--space-3);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  /* La eliminación es la única acción destructiva del panel: usa el par de peligro del sistema, y
+     nunca el botón primario de un guardado. */
+  .area-danger-button {
+    border: 1px solid var(--danger);
+    background: var(--danger-bg);
+    color: var(--danger);
+    font-weight: var(--weight-strong);
+  }
+
+  /* La confirmación de la eliminación: el primer POST no ejecutó nada, así que la página la muestra
+     con el aviso del sistema en vez de con el error de un rechazo. */
+  .area-confirm {
+    margin: var(--space-6) 0;
+    padding: var(--space-4) var(--space-5);
+    border: 1px solid var(--warn);
+    border-left: 3px solid var(--warn);
+    border-radius: var(--radius);
+    background: var(--warn-bg);
+  }
+
+  .area-confirm p {
+    margin: 0 0 var(--space-3);
+    font-size: var(--text-label);
+  }
+
+  .area-form-section {
+    margin-top: var(--space-6);
+    padding-top: var(--space-5);
+    border-top: var(--border-surface);
+  }
 }
 
 @media (max-width: 880px) {
