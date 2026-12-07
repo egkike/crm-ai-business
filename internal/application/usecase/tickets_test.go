@@ -2088,6 +2088,146 @@ func TestGetBoardTicketMarksOnlyTheTransitionsThatNotify(t *testing.T) {
 	}
 }
 
+// TestGetBoardTicketOffersOnlyTheTransitionsTheCallerMayExecute pins rider
+// R1-board-transitions-no-role-filter: the detail offers ONLY the transitions the caller
+// may execute, with the same predicate the execute path enforces (the "rol autorizado
+// por transición" of RF6). A role below a transition's minimum role does not receive it,
+// so the panel can neither render a button that always fails nor disclose the restricted
+// shape of the workflow to a role that may not run it. B6's flag survives the filter: the
+// owner's only notifying transition is marked, and the staff's list never carries a
+// transition it does not offer.
+func TestGetBoardTicketOffersOnlyTheTransitionsTheCallerMayExecute(t *testing.T) {
+	ctx := context.Background()
+
+	const ticketID = "ffffffff-ffff-4fff-8fff-000000000011"
+
+	escalera := domain.WorkflowConfig{
+		TypeName:     "escalera",
+		InitialState: "nuevo",
+		States: []domain.StateConfig{
+			{Name: "nuevo"},
+			{Name: "de-staff"},
+			{Name: "de-admin"},
+			{Name: "de-owner", OnEnterAlert: true},
+		},
+		Transitions: []domain.TransitionConfig{
+			{From: "nuevo", To: "de-staff", MinRole: domain.TransitionRoleStaff},
+			{From: "nuevo", To: "de-admin", MinRole: domain.TransitionRoleAdmin},
+			{From: "nuevo", To: "de-owner", MinRole: domain.TransitionRoleOwner},
+		},
+	}
+
+	store := newFakeTickets()
+	store.workflows = newFakeWorkflows(escalera)
+	store.seed(dto.TicketRecord{ID: ticketID, ClientID: clientA, TicketType: "escalera"})
+	uc := boardTicketUC(t, store)
+
+	cases := []struct {
+		name   string
+		caller auth.Caller
+		want   []dto.BoardTransition
+	}{
+		{
+			name:   "staff",
+			caller: ticketCaller(staffID, auth.RoleStaff),
+			want:   []dto.BoardTransition{{State: "de-staff"}},
+		},
+		{
+			name:   "admin",
+			caller: ticketCaller(adminID, auth.RoleAdmin),
+			want:   []dto.BoardTransition{{State: "de-staff"}, {State: "de-admin"}},
+		},
+		{
+			// The only transition that notifies is the owner-only one: the flag is
+			// computed for what the caller may actually execute.
+			name:   "owner",
+			caller: ticketCaller(ownerID, auth.RoleOwner),
+			want: []dto.BoardTransition{
+				{State: "de-staff"},
+				{State: "de-admin"},
+				{State: "de-owner", Notifies: true},
+			},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			detail, err := uc.Execute(ctx, testCase.caller, ticketID)
+			if err != nil {
+				t.Fatalf("Execute() error inesperado: %v", err)
+			}
+			if len(detail.Transitions) != len(testCase.want) {
+				t.Fatalf("transiciones = %+v, se esperaban %+v", detail.Transitions, testCase.want)
+			}
+			for index, want := range testCase.want {
+				if detail.Transitions[index] != want {
+					t.Fatalf("transición %d = %+v, se esperaba %+v (sin filtrar por rol quedaría ofrecida)",
+						index, detail.Transitions[index], want)
+				}
+			}
+		})
+	}
+}
+
+// TestGetBoardTicketFailsClosedOnAConfigThatContradictsTheTicket pins rider R3-001: the
+// two branches that prevent a silent Notifies=false — a ticket sitting in a state its
+// type no longer declares, and a declared transition pointing at an undeclared
+// destination — are INTERNAL errors. Either of them answered as an empty list would let
+// the panel skip B6's confirmation for every transition of that ticket.
+func TestGetBoardTicketFailsClosedOnAConfigThatContradictsTheTicket(t *testing.T) {
+	ctx := context.Background()
+	owner := ticketCaller(ownerID, auth.RoleOwner)
+
+	t.Run("el ticket está en un estado que el tipo no declara", func(t *testing.T) {
+		store := newFakeTickets()
+		store.workflows = newFakeWorkflows(domain.ConsultaTemplate())
+		store.seed(dto.TicketRecord{ID: "ticket-fantasma", ClientID: clientA, State: "desaparecido"})
+		uc := boardTicketUC(t, store)
+
+		detail, err := uc.Execute(ctx, owner, "ticket-fantasma")
+		if err == nil {
+			t.Fatalf("Execute() = %+v, se esperaba el error interno del estado no declarado", detail)
+		}
+		assertInternalError(t, err)
+		if !strings.Contains(err.Error(), "desaparecido") {
+			t.Fatalf("err = %v, debe nombrar el estado que la config no declara (diagnóstico del operador)", err)
+		}
+		if len(detail.Transitions) != 0 {
+			t.Fatalf("transiciones = %+v, una config contradictoria no puede responder transiciones", detail.Transitions)
+		}
+	})
+
+	t.Run("una transición apunta a un estado que el tipo no declara", func(t *testing.T) {
+		// The store persists what it is given, so a hand-edited file can hold this
+		// contradiction even though Validate would refuse it.
+		roto := domain.WorkflowConfig{
+			TypeName:     "roto",
+			InitialState: "nuevo",
+			States:       []domain.StateConfig{{Name: "nuevo"}},
+			Transitions: []domain.TransitionConfig{
+				{From: "nuevo", To: "fantasma", MinRole: domain.TransitionRoleStaff},
+			},
+		}
+
+		store := newFakeTickets()
+		store.workflows = newFakeWorkflows(roto)
+		store.seed(dto.TicketRecord{ID: "ticket-roto", ClientID: clientA, TicketType: "roto"})
+		uc := boardTicketUC(t, store)
+
+		detail, err := uc.Execute(ctx, owner, "ticket-roto")
+		if err == nil {
+			t.Fatalf("Execute() = %+v, se esperaba el error interno del destino no declarado", detail)
+		}
+		assertInternalError(t, err)
+		if !strings.Contains(err.Error(), "fantasma") {
+			t.Fatalf("err = %v, debe nombrar el destino que la config no declara (diagnóstico del operador)", err)
+		}
+		if len(detail.Transitions) != 0 {
+			t.Fatalf("transiciones = %+v, una config contradictoria no puede responder transiciones", detail.Transitions)
+		}
+	})
+}
+
 // TestGetBoardTicketFailsClosedWithoutAReadableConfiguration pins that a ticket whose
 // type configuration cannot be read answers an INTERNAL error: a detail with no
 // transitions would silently skip B6's gate for every transition of that ticket, and a

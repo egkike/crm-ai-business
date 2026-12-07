@@ -92,6 +92,7 @@ func buildPanelWith(t *testing.T, sessions *stubSessions, login LoginAuthenticat
 		Login:    login,
 		Lockout:  stubLockout{},
 		Assets:   Assets{},
+		Board:    panelBoardFakes(),
 	})
 }
 
@@ -228,6 +229,7 @@ func TestLoginPostRotationFailureKeepsTheResponseAtomic(t *testing.T) {
 		Sessions: &stubSessions{},
 		Login:    login,
 		Lockout:  stubLockout{},
+		Board:    panelBoardFakes(),
 		MintCSRF: func() (string, error) { return "", errors.New("sin entropía") },
 	})
 	logs := captureLog(t)

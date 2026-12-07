@@ -499,12 +499,19 @@ type BoardTicketDetail struct {
 	Ticket TicketView
 
 	// Transitions are the transitions the type declares FROM the ticket's current
-	// state, in the configuration's declaration order (the order the panel renders).
+	// state **that the caller is allowed to execute** (the same role rule the
+	// transition use case enforces at execution time), in the configuration's
+	// declaration order (the order the panel renders).
 	//
-	// An empty list is a real answer — the ticket sits in a terminal state, so no
-	// action is offered — and it is deliberately distinguishable from a failed read:
-	// a type configuration that cannot be read is an internal error, because an
-	// empty list would silently skip B6's gate.
+	// The role filter is a filter and never an authorization: execution still
+	// re-asserts it. It is here so the panel never offers a button that can only
+	// fail, and so a reader below a transition's minimum role does not learn that
+	// the transition exists.
+	//
+	// An empty list is a real answer — the ticket sits in a terminal state, or no
+	// transition above the caller's role is declared — and it is deliberately
+	// distinguishable from a failed read: a type configuration that cannot be read
+	// is an internal error, because an empty list would silently skip B6's gate.
 	Transitions []BoardTransition
 }
 

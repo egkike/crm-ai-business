@@ -86,14 +86,29 @@ func TestFlashCookieCarriesTheB5Attributes(t *testing.T) {
 }
 
 // TestTheExpiredSessionRedirectCarriesTheFlashAndTheLoginShowsIt pins the emission point of
-// C3/B5: the 303 that sends a document without a session to /login hands the notice over, and
-// the login form renders it.
+// C3/B5 — and, from rider R3-flash-first-visit-copy, its CONDITION: the 303 hands the notice over
+// only when the request arrived with a session cookie that no longer resolves. A first visit is
+// not an expiry, so the same redirect says nothing to a browser that never signed in.
 func TestTheExpiredSessionRedirectCarriesTheFlashAndTheLoginShowsIt(t *testing.T) {
 	panel := buildPanel(t, &stubSessions{}, Assets{})
 
-	redirect := get(panel, "/", "127.0.0.1:3002", nil)
+	t.Run("una visita sin sesión no recibe el aviso", func(t *testing.T) {
+		first := get(panel, "/", "127.0.0.1:3002", nil)
+		if first.Code != http.StatusSeeOther || first.Header().Get("Location") != "/login" {
+			t.Fatalf("GET / sin sesión = %d → %q, se espera 303 /login",
+				first.Code, first.Header().Get("Location"))
+		}
+		if cookie := responseCookie(t, first, wantFlashCookieName); cookie != nil {
+			t.Fatalf("una primera visita recibió el aviso de sesión vencida (%q): no hubo sesión que venciera",
+				cookie.Value)
+		}
+	})
+
+	// The same redirect, for a browser that DID present a session cookie: now the notice is the
+	// truth about what happened.
+	redirect := get(panel, "/", "127.0.0.1:3002", authenticated())
 	if redirect.Code != http.StatusSeeOther || redirect.Header().Get("Location") != "/login" {
-		t.Fatalf("GET / sin sesión = %d → %q, se espera 303 /login",
+		t.Fatalf("GET / con una sesión que no resuelve = %d → %q, se espera 303 /login",
 			redirect.Code, redirect.Header().Get("Location"))
 	}
 	cookie := responseCookie(t, redirect, wantFlashCookieName)
@@ -131,6 +146,14 @@ func TestTheFlashIsShownOnceAndTheNextLoadSeesNothing(t *testing.T) {
 		t.Fatalf("cookiejar.New() = %v", err)
 	}
 	client := &http.Client{Jar: jar}
+
+	// The browser presents a session cookie that no longer authenticates: that is the case B5's
+	// notice describes (rider R3-flash-first-visit-copy keeps it off a first visit).
+	serverURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("url.Parse(%q) = %v", server.URL, err)
+	}
+	jar.SetCookies(serverURL, []*http.Cookie{{Name: sessionCookieName, Value: "token-que-ya-no-resuelve", Path: "/"}})
 
 	// The redirect is followed, exactly as a browser does: / → 303 /login → the form.
 	first, err := client.Get(server.URL + "/")
@@ -204,7 +227,7 @@ func TestNoFlashCookieRendersNothingAndDeletesNothing(t *testing.T) {
 			if strings.Contains(body, `role="alert"`) {
 				t.Fatalf("GET %s renderizó una alerta sin aviso pendiente; el cuerpo es %q", tc.path, body)
 			}
-			for _, sentence := range []string{msgSessionExpired, msgOperationDone, msgOperationRejected} {
+			for _, sentence := range []string{msgSessionExpired, msgOperationDone} {
 				if strings.Contains(body, sentence) {
 					t.Fatalf("GET %s muestra %q sin que ningún estado la provocara", tc.path, sentence)
 				}
@@ -274,9 +297,12 @@ func TestEachKindOfTheFlashHasOneSentence(t *testing.T) {
 		want string
 	}{
 		{name: "sesión vencida", got: expiredFlash(), want: "tu sesión venció. volvé a iniciar sesión."},
-		{name: "operación realizada", got: doneFlash(), want: "listo, la operación se completó."},
-		{name: "operación rechazada", got: rejectedFlash(), want: "no se pudo completar la operación. volvé a intentar."},
 		{name: "sin tipo", got: flashMessage{}, want: ""},
+		// El vocabulario cerrado tiene UN tipo desde R1-flash-kind-forgeable: la confirmación y
+		// el rechazo de una acción los redacta un caso de uso y viajan como token, así que un
+		// cookie con esos nombres no rinde sentencia alguna.
+		{name: "el tipo que ya no existe", got: flashMessage{kind: "done"}, want: ""},
+		{name: "el rechazo como tipo", got: flashMessage{kind: "rejected"}, want: ""},
 		{name: "tipo ajeno al vocabulario", got: flashMessage{kind: "otro"}, want: ""},
 	}
 
@@ -304,45 +330,53 @@ func TestSetFlashRefusesATypeOutsideTheVocabulary(t *testing.T) {
 	}
 }
 
-// TestTheBoardKindsRenderOnTheSessionDocument covers the kinds the board's POSTs use in the
-// next slice: the confirmation and the refusal both land on the document the 303 redirects to,
-// and both disappear with the load that shows them.
-func TestTheBoardKindsRenderOnTheSessionDocument(t *testing.T) {
-	cases := []struct {
-		name    string
-		message flashMessage
-		want    string
-	}{
-		{name: "operación realizada", message: doneFlash(), want: msgOperationDone},
-		{name: "operación rechazada", message: rejectedFlash(), want: msgOperationRejected},
+// TestTheBoardsAnswerTravelsAsAnOpaqueTokenAndIsShownOnce is B5 as amended by rider
+// R1-flash-kind-forgeable: the sentence of a completed action is authored by the SERVER, parked
+// under an opaque token, and rendered once by the load that redeems it. The cookie never carries
+// the text, so nothing a person can type into their own cookie jar makes the board claim an
+// operation that did not happen.
+func TestTheBoardsAnswerTravelsAsAnOpaqueTokenAndIsShownOnce(t *testing.T) {
+	board := panelBoardFakes()
+	board.Take = &stubTake{}
+	panel := buildBoardPanel(t, signedIn(t), board)
+
+	const ticket = "11111111-1111-4111-8111-111111111111"
+	redirect := post(panel, "/tickets/"+ticket+"/tomar", "127.0.0.1:3002", boardCookies(), boardForm(nil))
+	if redirect.Code != http.StatusSeeOther {
+		t.Fatalf("POST tomar = %d, se espera 303", redirect.Code)
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			sessions := &stubSessions{session: activeSession(time.Now()), found: true, touchFound: true}
-			panel := buildPanel(t, sessions, Assets{})
+	cookie := responseCookie(t, redirect, wantFlashCookieName)
+	if cookie == nil {
+		t.Fatal("la acción no dejó aviso")
+	}
+	if cookie.Value == msgOperationDone || strings.Contains(cookie.Value, " ") {
+		t.Fatalf("la cookie lleva el TEXTO del aviso (%q): el cliente nunca sostiene la frase", cookie.Value)
+	}
+	if cookie.MaxAge != wantFlashCookieMaxAge || !cookie.HttpOnly {
+		t.Fatalf("atributos del aviso = Max-Age %d, HttpOnly %v", cookie.MaxAge, cookie.HttpOnly)
+	}
 
-			redirect := httptest.NewRecorder()
-			setFlash(redirect, httptest.NewRequest(http.MethodPost, "/", nil), tc.message)
-			cookie := responseCookie(t, redirect, wantFlashCookieName)
-			if cookie == nil {
-				t.Fatalf("setFlash no emitió la cookie de %s", tc.name)
-			}
+	presented := map[string]string{sessionCookieName: "cookie-token", wantFlashCookieName: cookie.Value}
+	shown := get(panel, "/", "127.0.0.1:3002", presented)
 
-			rec := get(panel, "/", "127.0.0.1:3002", map[string]string{
-				sessionCookieName:   "cookie-token",
-				wantFlashCookieName: cookie.Value,
-			})
+	body := shown.Body.String()
+	if !strings.Contains(body, msgOperationDone) {
+		t.Fatalf("el documento no muestra %q; el cuerpo es %q", msgOperationDone, body)
+	}
+	if count := strings.Count(body, msgOperationDone); count != 1 {
+		t.Fatalf("la sentencia aparece %d veces en el documento, se espera una", count)
+	}
+	deletion := responseCookie(t, shown, wantFlashCookieName)
+	if deletion == nil || deletion.MaxAge >= 0 {
+		t.Fatal("la carga que muestra el aviso no borró la cookie")
+	}
 
-			body := rec.Body.String()
-			if !strings.Contains(body, tc.want) {
-				t.Fatalf("el documento no muestra %q; el cuerpo es %q", tc.want, body)
-			}
-			deletion := responseCookie(t, rec, wantFlashCookieName)
-			if deletion == nil || deletion.MaxAge >= 0 {
-				t.Fatalf("la carga que muestra %s no borró la cookie", tc.name)
-			}
-		})
+	// The token was redeemed: presenting it again renders nothing, which is the other half of
+	// "un solo uso" even if a browser somehow kept the cookie.
+	again := get(panel, "/", "127.0.0.1:3002", presented)
+	if strings.Contains(again.Body.String(), msgOperationDone) {
+		t.Fatal("el token rindió su sentencia dos veces")
 	}
 }
 

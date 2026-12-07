@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -524,5 +526,101 @@ func TestComposedScheduleAdminSurfaceIsOwnerOnly(t *testing.T) {
 	}
 	if len(readResult.StructuredContent.Windows) != 1 {
 		t.Fatalf("horario tras el intento del staff = %+v, el rechazo no debía tocarlo", readResult.StructuredContent)
+	}
+}
+
+// The identifiers of the composed panel's fixture. The e-mail is the fake shape the rest of the
+// suite uses (never a real identifier: the CI scan covers the tracked tree).
+const (
+	panelAccountID  = "99999999-9999-4999-8999-999999999999"
+	panelSessionID  = "88888888-8888-4888-8888-888888888888"
+	panelSessionKey = "sesion-del-panel-0123456789abcdefghijkl"
+	panelEmail      = "panel@ejemplo.com"
+)
+
+// TestTheComposedPanelServesTheBoardOverTheRealRepositories pins the board's wiring at the
+// composition root (F4 T4, B1).
+//
+// The proof has two halves. First, web.NewHandler REFUSES a panel missing any of the board's
+// eight ports, so a composed app with a panel is already evidence that the eight arrived wired —
+// a nil one would have failed buildMCPHandler with a Spanish message instead of returning.
+// Second, the composed panel is exercised once over the REAL schema: the session resolves through
+// the sessions adapter, the panel's identity read resolves the account's role from the accounts
+// row, and the board read (list + count + areas) runs against the migrated file. An empty board
+// is a real answer here: there are no tickets in this fixture, which is exactly what the header
+// must say.
+func TestTheComposedPanelServesTheBoardOverTheRealRepositories(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wiring.db")
+	seedPanelSession(t, path)
+	t.Setenv(db.EnvPath, path)
+
+	composed, err := buildMCPHandler(60 * time.Second)
+	if err != nil {
+		t.Fatalf("buildMCPHandler() = %v; el panel se arma con el board o la composición se rehúsa", err)
+	}
+	if composed.panel == nil {
+		t.Fatal("la composición no armó el panel")
+	}
+
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.Host = "127.0.0.1:3002"
+	// The cookie name is spelled out: it is what the browser sends, not a value this test may
+	// read off the panel's private constants.
+	request.AddCookie(&http.Cookie{Name: "crm_panel_session", Value: panelSessionKey})
+	rec := httptest.NewRecorder()
+
+	composed.panel.ServeHTTP(rec, request)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / del panel compuesto = %d (cuerpo: %s)", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "board-table") {
+		t.Fatalf("el panel compuesto no sirvió el board (B1): el cuerpo es\n%s", body)
+	}
+	if !strings.Contains(body, "0 tickets") {
+		t.Fatalf("el board compuesto no muestra el conteo de su predicado: el cuerpo es\n%s", body)
+	}
+	if strings.Contains(body, "Tu sesión está activa") {
+		t.Fatalf("el panel compuesto sigue sirviendo la página mínima que B1 reemplazó")
+	}
+}
+
+// seedPanelSession creates the migrated file at path with one internal staff account and one
+// active session whose token hash is the sha256 of panelSessionKey — exactly what the panel's
+// authenticated read looks for.
+func seedPanelSession(t *testing.T, path string) {
+	t.Helper()
+
+	handle, err := db.Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("db.Open(%q) error inesperado: %v", path, err)
+	}
+	defer func() {
+		if err := handle.Close(); err != nil {
+			t.Fatalf("cerrar la base sembrada: %v", err)
+		}
+	}()
+
+	if _, err := handle.Exec(
+		`INSERT INTO accounts (id, email, role, is_active, display_name) VALUES (?, ?, 'staff', 1, ?)`,
+		panelAccountID, panelEmail, "Panel"); err != nil {
+		t.Fatalf("sembrar la cuenta del panel: %v", err)
+	}
+
+	now := time.Now().UTC()
+	layout := "2006-01-02T15:04:05.000Z"
+	digest := sha256.Sum256([]byte(panelSessionKey))
+	if _, err := handle.Exec(
+		`INSERT INTO sessions (id, account_id, token_hash, created_at, expires_at, last_seen_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		panelSessionID,
+		panelAccountID,
+		hex.EncodeToString(digest[:]),
+		now.Add(-time.Minute).Format(layout),
+		now.Add(time.Hour).Format(layout),
+		now.Add(-time.Second).Format(layout),
+	); err != nil {
+		t.Fatalf("sembrar la sesión del panel: %v", err)
 	}
 }

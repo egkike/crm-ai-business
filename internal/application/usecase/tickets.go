@@ -917,7 +917,7 @@ func (uc *GetBoardTicket) Execute(ctx context.Context, caller auth.Caller, ticke
 	if err != nil {
 		return dto.BoardTicketDetail{}, err
 	}
-	transitions, err := boardTransitions(config, ticket)
+	transitions, err := boardTransitions(config, ticket, caller)
 	if err != nil {
 		return dto.BoardTicketDetail{}, err
 	}
@@ -966,11 +966,20 @@ func boardWorkflow(ctx context.Context, workflows domain.WorkflowConfigStore, ti
 // An empty result is a real answer: the ticket's state declares no outgoing
 // transition, so it is terminal and the board offers nothing.
 //
+// Only the transitions the CALLER may execute are offered (rider
+// R1-board-transitions-no-role-filter). The predicate is the one the execute path
+// already enforces (TransitionConfig.CanBeExecutedBy, the "rol autorizado por
+// transición" of RF6), read here from the same config: a panel that rendered a
+// transition the role cannot perform would show a button that always fails, and it
+// would disclose the restricted shape of the workflow to a role that may not run it.
+// The execution path still re-asserts it, so this list is a filter and never an
+// authorization.
+//
 // A state the configuration does not declare is refused as an internal error instead
 // of being treated as "does not notify": that case means the ticket (or a transition
 // of its type) points at a state the type no longer declares, and answering
 // Notifies=false for it would be a silent authorization of an unconfirmed action.
-func boardTransitions(config domain.WorkflowConfig, ticket dto.TicketRecord) ([]dto.BoardTransition, error) {
+func boardTransitions(config domain.WorkflowConfig, ticket dto.TicketRecord, caller auth.Caller) ([]dto.BoardTransition, error) {
 	from := string(ticket.State)
 	source, declared := config.State(from)
 	if !declared {
@@ -978,6 +987,11 @@ func boardTransitions(config domain.WorkflowConfig, ticket dto.TicketRecord) ([]
 			"tickets: el ticket %s está en el estado %q, que el workflow del tipo %q no declara",
 			ticket.ID, from, config.TypeName)
 	}
+
+	// One mapping for the whole list: the caller's resolved role, in the transition
+	// vocabulary of the domain (a client or an unknown role ranks 0 and executes
+	// nothing, which is the same fail-closed answer CanBeExecutedBy gives).
+	role := transitionRoleOf(caller.Role)
 
 	transitions := make([]dto.BoardTransition, 0, len(config.Transitions))
 	for _, transition := range config.Transitions {
@@ -989,6 +1003,12 @@ func boardTransitions(config domain.WorkflowConfig, ticket dto.TicketRecord) ([]
 			return nil, fmt.Errorf(
 				"tickets: el workflow del tipo %q declara la transición %q → %q hacia un estado que no declara",
 				config.TypeName, transition.From, transition.To)
+		}
+		// The role filter comes AFTER the config-integrity checks: a broken config is a
+		// broken database for every caller, not only for the ones allowed to run that
+		// edge.
+		if !transition.CanBeExecutedBy(role) {
+			continue
 		}
 		transitions = append(transitions, dto.BoardTransition{
 			State:    transition.To,

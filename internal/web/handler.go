@@ -1,12 +1,11 @@
-// Package web is the panel's HTTP transport adapter (F4 T2 of
-// odd/tasks/internal-panel.md): the login page, the minimal session document, the static
-// assets of the compiled design layer, and the middleware that decides C7's headers and
-// the session of every document.
+// Package web is the panel's HTTP transport adapter (F4 T2 and T4 of
+// odd/tasks/internal-panel.md): the login page, the board of tickets with its four actions,
+// the static assets of the compiled design layer, and the middleware that decides C7's
+// headers and the session of every document.
 //
-// Scope of this slice: the transport of C2 — the login page and its POST (C3's states, C4's
-// order), logout, the CSRF verification of C6, the Spanish refusals and the middleware that
-// decides C7's headers and the session of every document. The board and the settings screens
-// (T4-T8) add their own handlers and templates here.
+// Scope: the transport of C2 — the login page and its POST (C3's states, C4's order), logout,
+// the CSRF verification of C6, the Spanish refusals — plus the board of B1 (one document at
+// `/`, four POSTs per ticket) and the settings screens the next slices add here.
 //
 // The use cases those verbs need are wired at composition (C8 item 7): a missing dependency
 // must refuse to start with a Spanish message, never panic on the first form submission.
@@ -106,6 +105,11 @@ type Dependencies struct {
 	// Assets is the embedded design layer, plus the stylesheet resolved for it.
 	Assets Assets
 
+	// Board is the board of tickets (B1 of odd/tasks/internal-panel.md): the filtered list,
+	// the ticket detail B6's confirmation reads, and the four actions. It is one value
+	// instead of eight fields so the wiring that must arrive together is validated together.
+	Board *BoardDependencies
+
 	// MintCSRF mints the token that ROTATES the double-submit after an authenticated login
 	// (C6). It is an injectable seam, not a configuration knob: crypto/rand cannot be asked to
 	// fail, and the failure of exactly this mint is the one that must be provable — the
@@ -121,6 +125,11 @@ type Handler struct {
 	deps      Dependencies
 	templates *template.Template
 	mux       *http.ServeMux
+
+	// flash is B5's store of server-authored sentences, addressable only by the opaque token
+	// the browser was handed. It lives in the Handler (never in a package variable) so two
+	// handlers in one process cannot redeem each other's tokens.
+	flash *flashStore
 }
 
 // NewHandler builds the panel. It refuses to be built incomplete: each dependency answers
@@ -138,6 +147,11 @@ func NewHandler(deps Dependencies) (*Handler, error) {
 		// A resolved stylesheet without a tree cannot be served: the document would link a
 		// URL that answers 404 forever. Fail closed at composition, not at first paint.
 		return nil, errors.New("panel web: hay una hoja de estilo resuelta sin árbol de recursos embebido")
+	case deps.Board == nil:
+		return nil, errors.New("panel web: se requieren los casos de uso del board de tickets")
+	}
+	if err := deps.Board.validate(); err != nil {
+		return nil, err
 	}
 
 	templates, err := parseTemplates()
@@ -151,27 +165,38 @@ func NewHandler(deps Dependencies) (*Handler, error) {
 		deps.MintCSRF = mintCSRFToken
 	}
 
-	handler := &Handler{deps: deps, templates: templates}
+	handler := &Handler{deps: deps, templates: templates, flash: newFlashStore()}
 	handler.mux = handler.routes()
 	return handler, nil
 }
 
-// routes mounts the surface of C2.
+// routes mounts the surface of C2 and B1.
 //
 // The method is checked INSIDE each handler instead of in the pattern (ServeMux's
 // `GET /login`): a refusal must be a Spanish document, and the mux's own 405 is a bare
-// English line with no body to style.
+// English line with no body to style. The ticket routes DO use the wildcard pattern, which
+// names the segment rather than parsing a URL: a path that is not one of the four is not a
+// route at all, and falls to the document handler's Spanish 404.
 func (h *Handler) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("/login", h.withSession(h.handleLogin))
 	mux.Handle("/logout", h.withSession(h.handleLogout))
 	mux.Handle(AssetsPrefix, http.HandlerFunc(h.handleAssets))
+
+	// B1's four actions, one POST each. Every one of them verifies the double-submit token
+	// before it touches a use case, and every one of them answers a 303 back to the board it
+	// came from.
+	mux.Handle(pathTicketTransition, h.withSession(h.handleTransitionTicket))
+	mux.Handle(pathTicketComment, h.withSession(h.handleCommentTicket))
+	mux.Handle(pathTicketTake, h.withSession(h.handleTakeTicket))
+	mux.Handle(pathTicketAssign, h.withSession(h.handleAssignTicket))
+
 	mux.Handle("/", h.withSession(h.handleDocument))
 	return mux
 }
 
-// handleDocument is the document catch-all of C2: "/" is the session page, every other path
-// is the Spanish 404, and an unauthenticated "/" is a 303 to the login.
+// handleDocument is the document catch-all: "/" is the BOARD (B1), every other path is the
+// Spanish 404, and an unauthenticated document is a 303 to the login.
 func (h *Handler) handleDocument(w http.ResponseWriter, r *http.Request, session sessionState) {
 	if !h.requireMethod(w, r, http.MethodGet) {
 		return
@@ -185,13 +210,7 @@ func (h *Handler) handleDocument(w http.ResponseWriter, r *http.Request, session
 		return
 	}
 
-	// The flash is taken BEFORE rendering: its deletion header has to travel with the very body
-	// that shows the sentence (B5), and a Set-Cookie written after WriteHeader is ignored.
-	flash, _ := takeFlash(w, r)
-	h.render(w, http.StatusOK, templateSession, pageData{
-		Stylesheet: h.stylesheetURL(),
-		Flash:      flash.sentence(),
-	})
+	h.renderBoard(w, r, session)
 }
 
 // handleAssets serves the compiled design layer (C2). It requires NO session: the tokens
@@ -265,8 +284,17 @@ type pageData struct {
 	// Flash is B5's one-shot sentence of this load — C3's expired session, or the result of a
 	// board action — and it is EMPTY unless the request brought a flash cookie, because that
 	// cookie is deleted by the load that shows it. It carries the sentence, never the request:
-	// the text is the one the kind names in flash.go.
+	// the text is either the one the closed kind names in flash.go or the one a use case
+	// authored and the server kept under an opaque token.
 	Flash string
+
+	// Board is the state of B1's document: the filter it was read with, the page it renders and
+	// the actions it offers. It is nil for every other document.
+	Board *boardView
+
+	// Confirm is B6's confirmation state: a transition that notifies was submitted and NOT
+	// executed, and the document asks for the second POST. It is nil for the board itself.
+	Confirm *boardConfirm
 
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix
@@ -314,15 +342,21 @@ func seeOther(w http.ResponseWriter, r *http.Request, location string) {
 	http.Redirect(w, r, location, http.StatusSeeOther)
 }
 
-// redirectToLogin is B1's "sin sesión → 303 /login" for a document that needs a session, and
-// the ONLY place the expired-session flash is emitted: C3 promises the notice and, until this
-// slice, no mechanism transported it (`flash-caducidad`).
+// redirectToLogin is B1's "sin sesión → 303 /login" for a document that needs a session.
+//
+// It is the ONLY place the expired-session flash is emitted, and the flash is emitted ONLY
+// when the request ARRIVED with a session cookie (rider R3-flash-first-visit-copy): a first
+// visit is not an expiry. A stranger who has never signed in is sent to the form with nothing
+// said, while a person whose cookie no longer resolves is told what happened — the two cases
+// share this redirect, and the incoming cookie is the only thing that tells them apart.
 //
 // It is one function rather than a line repeated per route because the board's four POSTs
 // answer this exact 303 too (B1), and a flash that one route forgets is a person told nothing
 // while the sentence they needed was sitting in the contract.
 func redirectToLogin(w http.ResponseWriter, r *http.Request) {
-	setFlash(w, r, expiredFlash())
+	if _, err := r.Cookie(sessionCookieName); err == nil {
+		setFlash(w, r, expiredFlash())
+	}
 	seeOther(w, r, "/login")
 }
 
