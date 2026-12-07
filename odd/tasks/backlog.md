@@ -16,7 +16,7 @@
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (32)
+## Abiertos (33)
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
@@ -54,7 +54,7 @@
 | R3-5 (review-68f3ef68636ecdaa) | La tabla de hashes ilegibles duplica dos casos de `TestVerifyRejectsForeignParameters`; con dos suites separadas los bordes (vacío, campos de más, base64 roto, largos, cola truncada) pueden derivar | **Próxima unidad que toque `password_test.go`** — consolidar en una sola tabla sin perder ningún borde |
 | R4-001 (review-a66bc54473160a48) | Con la escalera como única regla, un atacante que falla una vez por ventana mantiene al identificador en denegación indefinida (RF13 prohíbe el lock-out permanente); las salidas son un login exitoso o el comando del operador, y hoy no hay handler que llame al gate | **T2** — al conectar el handler: emitir la alerta de `SustainedThrottle` y documentar la receta del operador en el README de instalación. Decisión del owner registrada en L15 |
 
-## Aceptados (41)
+## Aceptados (40)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
