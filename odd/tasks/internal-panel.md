@@ -1193,3 +1193,23 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
 - **T5 completa, con un receipt por slice**: S1 `review-3da88629e5cb2f13`, S2
   `review-69804dd8c025db50`, S3a `review-c89517f6ea1d16b0`, S3b `review-dba424551b9930f6`. El de S4 se
   registra en el cuerpo del PR porque se emite después de este commit.
+
+**L35 — Cierre documental de T5: receipts, advisories y forma de entrega** (2026-12-06)
+
+- **El receipt de S4**: `review-4506cc823a8449d0`, tier medium, lentes `risk` + `reliability`, aprobado y
+  acknowledgeado (authority burned). El reviewer de `reliability` fue rechazado una vez en admisión
+  (`findings` como array donde el schema espera objeto, runbook regla 5): el slot no se consumió, se pidió
+  STATUS fresco y se corrió SÓLO el slot reofrecido; el segundo run se admitió. Los bytes rechazados
+  quedaron en `.git/gentle-ai/rejected-results/review-4506cc823a8449d0/` y no se reenviaron.
+- **Receipts de la fase completa, un slice cada uno**: S1 `review-3da88629e5cb2f13`, S2
+  `review-69804dd8c025db50`, S3a `review-c89517f6ea1d16b0`, S3b `review-dba424551b9930f6`, S4
+  `review-4506cc823a8449d0`. Los cinco aprobados, los cinco burned. Corrige lo que L34 anticipó: el
+  receipt de S4 quedó acá, no en el cuerpo del PR.
+- **Advisories de S4 y observaciones del verificador**: cuatro filas nuevas en `odd/tasks/backlog.md`
+  (asignar sin pin de CSRF, las cuatro acciones contra la ruta comodín, la ventana 500/200 del detalle y
+  el pin del enlace del board que vive en `ticket_test.go`) y dos aceptadas (la regla de log del panel y
+  el parseo de filtros antes del caller).
+- **Forma de entrega (decisión del owner)**: un solo PR con los cinco slices, `Closes #188`, como T4.
+  Los PRs encadenados exigirían un issue aprobado por PR y quedan descartados para una sola feature.
+- **Lo que T5 NO hace, por decisión registrada**: crear un tipo de ticket nuevo desde el panel (fila
+  `RF6-ticket-type-creation-missing`, dueño T6) y el JS de cliente para agregar/quitar filas (L33).
