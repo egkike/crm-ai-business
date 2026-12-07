@@ -1047,3 +1047,27 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
     (gofmt, vet, `golangci-lint`, `web build` con lockfile congelado, build, `test -race` en los once
     paquetes, ceiling probe y el guard de identificadores con su self-test). Issue #184 cerrada. Los cuatro
     advisories del review de cierre quedan como filas de backlog con dueño T5 (#186).
+
+**L32 — T5 abierta: el editor de workflows (issue #188), con S1 cerrando los tres riders de T4** (2026-12-06)
+
+- **Decisiones del owner que fijan la pantalla**: tablas estructuradas de estados y transiciones con un
+  script mínimo para agregar/quitar filas (no un textarea JSON); la página de detalle por ticket con
+  `select` de transiciones **entra** en T5; **Owner escribe, Admin lee en sólo-lectura**. El gate de
+  escritura de la página es el rol Owner, NO `CanManageWorkflows()` (owner|admin), porque
+  `SaveWorkflowConfig` es Owner-only (`internal/application/usecase/workflow_admin.go:99`): la
+  divergencia queda escrita en el código y pinneada por test, en vez de relajar el caso de uso.
+- **S1 entregado** — los tres riders con dueño T5 (`odd/tasks/backlog.md`, review-dde2ed2bc15869ee):
+  - `R1-transition-empty-state-skips-detail-gate` + `R3-002`: el `state` vacío o sólo espacios se
+    rechaza con `msgTransitionEmpty` **antes** de pedir el detalle, así que el gate de B6 ya no se
+    saltea dejando el campo en blanco.
+  - `R3-001`: el flash se toma **después** de que `readBoard` sale bien; un 500 ya no pierde la frase.
+  - `R1-flash-claim-loss-on-mint-failure`: `setFlashText` informa si pudo aparcar el aviso y
+    `boardRedirect` renderiza el board con la sentencia en `.Alert` cuando no pudo. `board.html` gana
+    ese slot, que nunca convive con `.Flash` (uno viene de la cookie anterior, el otro de esta
+    respuesta).
+- **Seam introducido**: `flashAnnouncer` (`internal/web/flash.go`) es el tipo del campo `Handler.flash`,
+  para que el fallo de minteo sea probable en un test — `crypto/rand` no se puede hacer fallar, mismo
+  criterio que `Dependencies.MintCSRF`.
+- **RED observado sobre el código viejo**: `un estado vacío llegó al caso de uso: [{... State:}]`, `el 500
+  consumió el aviso (crm_panel_flash=; Max-Age=0)`, y los dos `= 303, se espera 200 con la frase`.
+- **Siguiente**: S2 (GET del editor), S3 (POST de guardado), S4 (detalle por ticket).

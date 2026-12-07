@@ -129,7 +129,11 @@ type Handler struct {
 	// flash is B5's store of server-authored sentences, addressable only by the opaque token
 	// the browser was handed. It lives in the Handler (never in a package variable) so two
 	// handlers in one process cannot redeem each other's tokens.
-	flash *flashStore
+	//
+	// It is an interface because the two failures the store can have are the ones the riders
+	// name: a mint that cannot draw bytes (crypto/rand offers no injectable failure, same seam
+	// as Dependencies.MintCSRF) and a redeem of an unknown token.
+	flash flashAnnouncer
 }
 
 // NewHandler builds the panel. It refuses to be built incomplete: each dependency answers

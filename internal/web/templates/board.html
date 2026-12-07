@@ -18,6 +18,13 @@
          próxima carga ya no lo ve. Nunca se ecoa un valor del request. -->
     {{if .Flash}}<div class="form-error" role="alert"><p>{{.Flash}}</p></div>{{end}}
 
+    <!-- El aviso de la acción que ESTA respuesta acaba de ejecutar pero no pudo aparcar: el
+         almacén no pudo emitir el token, así que no hay cookie que la próxima carga muestre, y
+         el board es la única respuesta que se la puede decir (rider
+         R1-flash-claim-loss-on-mint-failure). Nunca convive con .Flash: uno viene de la cookie
+         de la carga anterior y el otro de esta respuesta. -->
+    {{if .Alert}}<div class="form-error" role="alert"><p>{{.Alert}}</p></div>{{end}}
+
     {{if .Confirm}}
     <!-- B6: una transición que avisa NO se ejecutó en este POST. La confirmación nombra la
          transición, su destino y su consecuencia, y el segundo formulario repite la misma
