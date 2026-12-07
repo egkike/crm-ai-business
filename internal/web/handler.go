@@ -5,7 +5,7 @@
 //
 // Scope: the transport of C2 — the login page and its POST (C3's states, C4's order), logout,
 // the CSRF verification of C6, the Spanish refusals — plus the board of B1 (one document at
-// `/`, four POSTs per ticket), the read side of the workflow editor (`/workflows`) and the
+// `/`, four POSTs per ticket), the workflow editor (`/workflows`: its document and its save) and the
 // settings screens the next slices add here.
 //
 // The use cases those verbs need are wired at composition (C8 item 7): a missing dependency
@@ -111,10 +111,10 @@ type Dependencies struct {
 	// instead of eight fields so the wiring that must arrive together is validated together.
 	Board *BoardDependencies
 
-	// Workflow is the read side of the workflow editor (T5 S2 of odd/tasks/internal-panel.md):
-	// the configured pipeline of one ticket type and the discovery read its selector is built
-	// from. It is one value for the same reason Board is — the two reads are the page, and one
-	// without the other is a document that cannot be completed.
+	// Workflow is the workflow editor (T5 of odd/tasks/internal-panel.md). It is one value for
+	// the same reason Board is: the pieces that make one document arrive together and are
+	// validated together — WorkflowDependencies (workflows.go) documents each of them, and the
+	// transport file is the one owner of that rationale.
 	Workflow *WorkflowDependencies
 
 	// MintCSRF mints the token that ROTATES the double-submit after an authenticated login
@@ -207,8 +207,10 @@ func (h *Handler) routes() *http.ServeMux {
 	mux.Handle(pathTicketTake, h.withSession(h.handleTakeTicket))
 	mux.Handle(pathTicketAssign, h.withSession(h.handleAssignTicket))
 
-	// T5's editor. The read side of this slice answers one document; the method is checked
-	// inside it, exactly as the login's is, because a refusal must be Spanish.
+	// T5's editor: one route, two methods. It answers its document (GET) and the save of the
+	// configuration it shows (POST), and the method is decided INSIDE the handler, exactly as
+	// the login's is — a refusal must be Spanish, and it must name both methods the route
+	// accepts.
 	mux.Handle(pathWorkflows, h.withSession(h.handleWorkflows))
 
 	mux.Handle("/", h.withSession(h.handleDocument))

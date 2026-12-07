@@ -167,6 +167,9 @@ func TestEveryResponseCarriesTheSecurityHeaders(t *testing.T) {
 	}{
 		{name: "acceso", path: "/login", cache: "no-store"},
 		{name: "documento sin sesión", path: "/", cache: "no-store"},
+		// El editor de workflows es un documento como cualquier otro: sus cabeceras se aplican en
+		// ServeHTTP, antes del mux, y también en el 303 que un visitante sin sesión recibe.
+		{name: "workflows", path: "/workflows", cache: "no-store"},
 		{name: "inexistente", path: "/no-existe", cache: "no-store"},
 		{name: "logout", path: "/logout", cache: "no-store"},
 		{name: "recurso", path: "/assets/_astro/app.css", cache: "public, max-age=31536000, immutable"},

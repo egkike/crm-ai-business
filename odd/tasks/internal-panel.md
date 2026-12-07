@@ -1105,3 +1105,26 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   desconocido, y `board_test.go:607` la cubre en el board), y
   `TestEveryResponseCarriesTheSecurityHeaders` no enumera `/workflows` (las cabeceras se aplican en
   `ServeHTTP`, antes del mux).
+- **S3a entregado — el guardado** (mismo commit que cierra los tres advisories de S2 y las dos
+  observaciones del verificador): `POST /workflows` en la MISMA ruta, con dispatch por método dentro
+  del handler (PUT/DELETE siguen 405 con `Allow: POST, GET`), prólogo `beginBoardAction` (sesión →
+  CSRF antes de tocar el caso de uso) y `usecase.SaveWorkflowConfig` como única autoridad: el rechazo
+  del admin vuelve como la sentencia del caso de uso, no como una regla re-implementada en el
+  transporte.
+  - Un solo formulario para el Owner (el admin sigue con las tablas de sólo lectura): `tipo` oculto,
+    `area` por NOMBRE, `inicial`, filas `estado_*` y `trans_*` alineadas por índice y una fila en
+    blanco al final que se descarta. Los checkboxes llevan el índice de su fila como valor: es la
+    única codificación que los mantiene alineados con las columnas de texto.
+  - El transporte rechaza SÓLO la forma: desalineación, deadline no entero o negativo, y conteos
+    sobre los topes del dominio. Nombres, unicidad, inicial, self-loop, vocabulario de rol, transición
+    a un estado no declarado y atomicidad son `Validate()` dentro del caso de uso.
+  - El flash del guardado se toma DESPUÉS de que las lecturas salen bien, y si el minteo falla la
+    sentencia se renderiza en el documento de esta respuesta (el mismo arreglo de S1, reusado).
+- **Limitación declarada de S3a**: un guardado rechazado no devuelve las filas al formulario; la
+  persona reabre lo guardado. Se resuelve en S3b junto con agregar/quitar filas, porque sin esa
+  affordance una tabla re-poblada y no editable es peor que la guardada.
+- **Tamaño de S3a**: ~1180 líneas autoradas. El camino de guardado, su matriz de rechazos de forma y
+  los 13 tests son un mismo comportamiento: separar la matriz del código dejaría código sin probar en
+  el commit anterior. Se registra el límite en vez de reescribir la historia.
+- **Siguiente**: S3b (JS mínimo mismo origen + agregar/quitar filas + crear un tipo nuevo), S4
+  (detalle por ticket con `select` de transiciones).

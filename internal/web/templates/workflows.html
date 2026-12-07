@@ -13,8 +13,20 @@
       <p class="board-meta">La configuración de cada tipo de ticket: estados, transiciones y reglas.</p>
     </header>
 
+    <!-- B5: el aviso de una sola vez. El texto lo escribió el servidor — la sentencia de un caso
+         de uso, o el aviso de sesión vencida — y esta misma respuesta borra la cookie, así la
+         próxima carga ya no lo ve. Nunca se ecoa un valor del request. -->
+    {{if .Flash}}<div class="form-error" role="alert"><p>{{.Flash}}</p></div>{{end}}
+
+    <!-- El aviso del guardado que ESTA respuesta acaba de ejecutar (o de rechazar) pero no pudo
+         aparcar: el almacén no pudo emitir el token, así que no hay cookie que la próxima carga
+         muestre, y este documento es la única respuesta que se la puede decir (rider
+         R1-flash-claim-loss-on-mint-failure). Nunca convive con .Flash. -->
+    {{if .Alert}}<div class="form-error" role="alert"><p>{{.Alert}}</p></div>{{end}}
+
     <!-- El aviso de la lectura que el caso de uso rechazó: un tipo en blanco, un tipo que nadie
-         configuró. La sentencia la escribió el caso de uso y esta página no la reescribe (B5). -->
+         configuró, un listado que no se pudo leer. La sentencia la escribió el caso de uso y esta
+         página no la reescribe (B5). -->
     {{if .Workflow.Notice}}<div class="form-error" role="alert"><p>{{.Workflow.Notice}}</p></div>{{end}}
 
     <!-- Solo el Owner edita la configuración (RF6). Un admin la lee, y la página se lo dice en
@@ -67,10 +79,12 @@
     </section>
 
     {{if .Workflow.Config}}
-    <!-- Solo lectura en S2: acá no hay campos editables ni formulario que guarde nada. La
-         edición y su validación íntegra son la unidad siguiente (S3). -->
     <section class="board-tickets" aria-labelledby="config-title">
       <h2 class="board-section-title" id="config-title">Tipo «{{.Workflow.Config.TypeName}}»</h2>
+
+      {{if .Workflow.CannotEdit}}
+      <!-- El admin no edita (RF6): lee las mismas tablas, sin un solo control que el caso de uso
+           le vaya a rechazar. -->
       <table class="board-table">
         <thead>
           <tr>
@@ -135,6 +149,89 @@
           {{end}}
         </tbody>
       </table>
+      {{else}}
+      <!-- El formulario del Owner (S3a): un solo POST con la configuración ENTERA, porque RF6 la
+           edita y la rechaza como un todo. Cada columna repetida viaja paralela, una entrada por
+           fila, y los dos checkbox llevan el ÍNDICE de su fila como valor: un checkbox sin marcar
+           no se envía, así que el índice es la única forma de que quede alineado con las celdas
+           de texto de su propia fila.
+           Sin JS y sin estilo en línea (C7: script-src 'self'): agregar y quitar filas es la
+           unidad siguiente (S3b), y esta tabla se limita a lo que el navegador ya sabe hacer. -->
+      <form method="post" action="/workflows" class="board-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="tipo" value="{{.Workflow.Config.TypeName}}">
+
+        <div class="field">
+          <label for="workflow-initial">Estado inicial</label>
+          <input id="workflow-initial" name="inicial" type="text" value="{{.Workflow.Config.InitialState}}">
+        </div>
+        <div class="field">
+          <label for="workflow-area">Área por defecto (nombre, o vacío para no fijar área)</label>
+          <input id="workflow-area" name="area" type="text" value="{{.Workflow.Config.DefaultAreaName}}">
+        </div>
+
+        <h3 class="board-section-title">Estados</h3>
+        <table class="board-table">
+          <thead>
+            <tr>
+              <th scope="col">Estado</th>
+              <th scope="col">Deadline (horas)</th>
+              <th scope="col">Avisa al entrar</th>
+              <th scope="col">Avisa al salir</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range $index, $state := .Workflow.Config.States}}
+            <tr>
+              <td><input name="estado_nombre" type="text" value="{{$state.Name}}" aria-label="Nombre del estado"></td>
+              <td><input name="estado_deadline" type="text" inputmode="numeric" value="{{$state.DeadlineHours}}" aria-label="Deadline en horas"></td>
+              <td><input name="estado_on_enter" type="checkbox" value="{{$index}}"{{if $state.OnEnter}} checked{{end}} aria-label="Avisa al entrar"></td>
+              <td><input name="estado_on_exit" type="checkbox" value="{{$index}}"{{if $state.OnExit}} checked{{end}} aria-label="Avisa al salir"></td>
+            </tr>
+            {{end}}
+            <!-- Una fila vacía, para agregar un estado. Una fila sin un solo campo cargado no es
+                 un estado y el formulario la descarta: es el único hueco que esta unidad deja
+                 para escribir uno nuevo. -->
+            <tr>
+              <td><input name="estado_nombre" type="text" value="" aria-label="Nombre del estado nuevo"></td>
+              <td><input name="estado_deadline" type="text" inputmode="numeric" value="" aria-label="Deadline del estado nuevo"></td>
+              <td><input name="estado_on_enter" type="checkbox" value="{{len .Workflow.Config.States}}" aria-label="Avisa al entrar el estado nuevo"></td>
+              <td><input name="estado_on_exit" type="checkbox" value="{{len .Workflow.Config.States}}" aria-label="Avisa al salir el estado nuevo"></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3 class="board-section-title">Transiciones</h3>
+        <table class="board-table">
+          <thead>
+            <tr>
+              <th scope="col">Desde</th>
+              <th scope="col">Hasta</th>
+              <th scope="col">Rol mínimo</th>
+              <th scope="col">Round-robin</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range $index, $transition := .Workflow.Config.Transitions}}
+            <tr>
+              <td><input name="trans_desde" type="text" value="{{$transition.From}}" aria-label="Estado de origen"></td>
+              <td><input name="trans_hacia" type="text" value="{{$transition.To}}" aria-label="Estado de destino"></td>
+              <td><input name="trans_rol" type="text" value="{{$transition.MinRole}}" aria-label="Rol mínimo"></td>
+              <td><input name="trans_round_robin" type="checkbox" value="{{$index}}"{{if $transition.RoundRobin}} checked{{end}} aria-label="Auto-asignación round-robin"></td>
+            </tr>
+            {{end}}
+            <tr>
+              <td><input name="trans_desde" type="text" value="" aria-label="Origen de la transición nueva"></td>
+              <td><input name="trans_hacia" type="text" value="" aria-label="Destino de la transición nueva"></td>
+              <td><input name="trans_rol" type="text" value="" aria-label="Rol mínimo de la transición nueva"></td>
+              <td><input name="trans_round_robin" type="checkbox" value="{{len .Workflow.Config.Transitions}}" aria-label="Auto-asignación de la transición nueva"></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <button type="submit">Guardar la configuración</button>
+      </form>
+      {{end}}
     </section>
     {{end}}
   </main>

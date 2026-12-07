@@ -557,11 +557,14 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			Accounts: ticketsRepo,
 			Areas:    areas,
 		},
-		// The workflow editor's read side (F4 T5 S2). Both use cases are the ones the MCP tools
-		// already use: a second pair would be a second wiring of the same two reads.
+		// The workflow editor (F4 T5). The three use cases are the ones the MCP tools already
+		// use: a second set would be a second wiring of the same reads and of the same save. The
+		// save is the Owner-only use case, wired ONCE — the panel carries no role gate of its own
+		// and shows the refusal this instance writes.
 		Workflow: &web.WorkflowDependencies{
 			Config: getWorkflowConfig,
 			Types:  listTicketTypes,
+			Save:   saveWorkflowConfig,
 		},
 	})
 	if err != nil {

@@ -78,12 +78,15 @@
 | R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
 | loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | **Aceptado (verificado 2026-11-29)** — el servicio no tiene logger estructurado (no hay slog/zap; `log.Printf` es la convención); la condición del advisory («si el servicio usa uno») es falsa. Se revisita cuando exista una fachada de logging |
 
-## Cerrados (153)
+## Cerrados (156)
 
-### Fixed (142)
+### Fixed (145)
 
 | ID | Evidencia |
 |---|---|
+| R2-001 (review-69804dd8c025db50) | **Fixed — T5, slice S3a**: `showWorkflows` (`internal/web/workflows.go`) sale temprano cuando el listado de tipos falla con una sentencia semántica: renderiza el aviso SIN construir un selector desde un resultado cero y sin pedir la configuración. Pinned por `TestWorkflowsListLevelRejectionIsTheNoticeAndReadsNoConfig`: 200 con la sentencia del caso de uso y cero lecturas de config |
+| R2-002 (review-69804dd8c025db50) | **Fixed — T5, slice S3a**: las dos razones para omitir la lectura de la configuración quedaron en un solo local nombrado (`asksNoType`), así que agregar caminos de fallo en S3 no puede romper la intención en silencio |
+| R2-003 (review-69804dd8c025db50) | **Fixed — T5, slice S3a**: el comentario del campo `Workflow` en `internal/web/handler.go` remite a `WorkflowDependencies` (`internal/web/workflows.go`) en vez de repetir la razón de los puertos; un solo archivo tiene la justificación del wiring |
 | R1-transition-empty-state-skips-detail-gate + R3-002 (review-dde2ed2bc15869ee) | **Fixed — T5, slice S1**: `handleTransitionTicket` (`internal/web/board.go`) rechaza un `state` vacío o sólo espacios con `msgTransitionEmpty` **antes** de pedir el detalle, así que el gate de B6 ya no tiene puerta lateral. Pinned por `TestTransitionWithAnEmptyStateIsRejectedWithoutReadingTheDetail` (`internal/web/board_rider_test.go`): 303, cero `Transition.Execute`, cero `Detail.Execute` y el aviso en la cookie, con `confirm=1` incluido |
 | R3-001 (review-dde2ed2bc15869ee) | **Fixed — T5, slice S1**: `renderBoard` (`internal/web/board.go`) toma el flash **después** de que `readBoard` sale bien, así que un 500 no consume el token de una frase que nadie vio. Pinned por `TestFlashIsNotConsumedWhenTheBoardReadFails` (`internal/web/board_rider_test.go`): el 500 no emite Set-Cookie de borrado y la MISMA cookie, con el almacén sano, todavía muestra la frase |
 | R1-flash-claim-loss-on-mint-failure (review-dde2ed2bc15869ee) | **Fixed — T5, slice S1**: `setFlashText` (`internal/web/flash.go`) informa si pudo aparcar la frase y `boardRedirect` (`internal/web/board.go`) renderiza el board con la sentencia en `.Alert` cuando no pudo, en vez de un 303 mudo; `flashAnnouncer` es el seam que hace probable el fallo de minteo. Pinned por `TestTheActionConfirmationIsRenderedWhenTheFlashCannotBeMinted` y `TestTheRejectionSentenceIsRenderedWhenTheFlashCannotBeMinted` (`internal/web/board_rider_test.go`) |
