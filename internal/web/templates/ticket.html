@@ -28,7 +28,7 @@
           <tr><th scope="row">Tipo</th><td>{{.Ticket.TypeName}}</td></tr>
           <tr><th scope="row">Estado</th><td class="board-state">{{.Ticket.State}}</td></tr>
           <tr><th scope="row">Área</th><td>{{if .Ticket.AreaName}}{{.Ticket.AreaName}}{{else}}sin área{{end}}</td></tr>
-          <tr><th scope="row">Asignado</th><td>{{if .Ticket.Unassigned}}sin asignar{{else if .Ticket.IsMine}}vos{{else}}{{.Ticket.AssigneeID}}{{end}}</td></tr>
+          <tr><th scope="row">Asignado</th><td>{{if .Ticket.Unassigned}}sin asignar{{else if .Ticket.IsMine}}vos{{else if .Ticket.AssigneeName}}{{.Ticket.AssigneeName}}{{else}}{{.Ticket.AssigneeID}}{{end}}</td></tr>
           <tr><th scope="row">Vence</th><td>{{if .Ticket.DeadlineAt}}<time datetime="{{.Ticket.DeadlineAt}}">{{.Ticket.DeadlineAt}}</time>{{else}}sin vencimiento{{end}}</td></tr>
           {{if .Ticket.ClosedAt}}<tr><th scope="row">Cerrado</th><td><time datetime="{{.Ticket.ClosedAt}}">{{.Ticket.ClosedAt}}</time></td></tr>{{end}}
         </tbody>

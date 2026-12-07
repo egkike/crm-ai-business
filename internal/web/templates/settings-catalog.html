@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Catálogo · Panel interno</title>
+  {{if .Stylesheet}}<link rel="stylesheet" href="{{.Stylesheet}}">{{end}}
+</head>
+<body>
+  <main class="board">
+    <header class="board-header">
+      <h1 class="board-title">Catálogo</h1>
+      <p class="board-meta">Lo que el negocio vende y reserva: es lo que Hermes busca cuando un cliente pregunta. Describí cada ítem con las palabras que usaría el cliente, no sólo con su nombre.</p>
+    </header>
+
+    <!-- B5: el aviso de una sola vez. El texto lo escribió el servidor —la confirmación de un
+         guardado, o el aviso de sesión vencida— y esta misma respuesta borra la cookie, así la
+         próxima carga ya no lo ve. Nunca se ecoa un valor del request. -->
+    {{if .Flash}}<div class="form-error" role="alert"><p>{{.Flash}}</p></div>{{end}}
+
+    <!-- El aviso que ESTA respuesta acaba de producir: la sentencia del caso de uso que rechazó el
+         guardado, o la confirmación que no se pudo aparcar porque el almacén no pudo emitir el
+         token. Nunca convive con .Flash. -->
+    {{if .Alert}}<div class="form-error" role="alert"><p>{{.Alert}}</p></div>{{end}}
+
+    <!-- El aviso de la lectura que el caso de uso rechazó, o de un ítem que esta página no trajo.
+         La sentencia es del servidor y esta página no la reescribe. -->
+    {{if .Catalog.Notice}}<div class="form-error" role="alert"><p>{{.Catalog.Notice}}</p></div>{{end}}
+
+    <section class="board-filters" aria-labelledby="catalog-search-title">
+      <h2 class="board-section-title" id="catalog-search-title">Buscar</h2>
+      <!-- El buscador es GET: buscar no cambia nada, y un cambio de estado que un enlace puede
+           disparar es un defecto. Un término que no encuentra nada no es un error: devuelve la
+           lista vacía con su encabezado, nunca un 500. -->
+      <form method="get" action="/settings/catalogo" class="board-filter-form">
+        <div class="field">
+          <label for="catalog-q">Qué estás buscando</label>
+          <input id="catalog-q" name="q" type="search" value="{{.Catalog.Query}}" autocomplete="off"
+                 placeholder="por ejemplo, corte de pelo">
+          <span class="help">Buscá por lo que diría el cliente: se mira el nombre, la descripción, los casos de uso y las limitaciones. Dejalo vacío para ver el catálogo completo.</span>
+        </div>
+        <button type="submit">Buscar</button>
+      </form>
+    </section>
+
+    <section class="board-tickets" aria-labelledby="catalog-list-title">
+      <h2 class="board-section-title" id="catalog-list-title">Ítems</h2>
+      <table class="board-table">
+        <thead>
+          <tr>
+            <th scope="col">Ítem</th>
+            <th scope="col">Tipo</th>
+            <th scope="col">Precio</th>
+            <th scope="col">Duración</th>
+            <th scope="col">Acciones</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Catalog.Rows}}
+          <tr>
+            <td>
+              <span class="catalog-item-name">{{.Name}}</span>
+              {{if .Description}}<span class="catalog-item-meta">{{.Description}}</span>{{end}}
+              {{if .UseCases}}<span class="catalog-item-meta">Casos de uso: {{.UseCases}}</span>{{end}}
+              {{if .Limitations}}<span class="catalog-item-meta">Limitaciones: {{.Limitations}}</span>{{end}}
+              {{if .SalesURL}}<span class="catalog-item-meta">Venta online: {{.SalesURL}}</span>{{end}}
+            </td>
+            <td>{{.Kind}}</td>
+            <td class="catalog-item-price">{{.Price}}</td>
+            <td>{{.Duration}}</td>
+            <!-- El enlace abre ESTA página con el ítem cargado en el formulario de abajo: el mismo
+                 documento sirve para crear y para editar, así que editar no necesita una ruta ni una
+                 isla. Lleva la búsqueda para volver a la misma vista después de guardar. -->
+            <td><a href="{{.EditURL}}">editar</a></td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="5">
+              {{if .Catalog.Query}}Ningún ítem coincide con «{{.Catalog.Query}}».{{else}}El catálogo está vacío: el primer ítem se carga en el formulario de abajo.{{end}}
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      <p class="card-meta">
+        <a href="{{.Catalog.NewURL}}">Ítem nuevo</a>: abre el formulario vacío. Un ítem se desactiva, nunca se borra, así que los tickets y las reservas que lo nombran siguen siendo válidos.
+      </p>
+    </section>
+
+    <section class="catalog-form-section" aria-labelledby="catalog-form-title">
+      <h2 class="board-section-title" id="catalog-form-title">{{if .Catalog.Form.ID}}Editar el ítem{{else}}Ítem nuevo{{end}}</h2>
+
+      <!-- Un solo POST con el ítem ENTERO, porque el caso de uso lo edita y lo rechaza como un todo.
+           La acción viaja en el botón (`accion=guardar`) y el `id` decide si el guardado crea o
+           edita: vacío crea, presente edita. Sin JS y sin estilo en línea (CSP script-src 'self'). -->
+      <form method="post" action="/settings/catalogo" class="board-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="id" value="{{.Catalog.Form.ID}}">
+        <input type="hidden" name="q" value="{{.Catalog.Form.Query}}">
+
+        <div class="catalog-form-grid">
+          <div class="field">
+            <label for="catalog-name">Nombre</label>
+            <input id="catalog-name" name="name" type="text" value="{{.Catalog.Form.Name}}" maxlength="120" required>
+          </div>
+          <div class="field">
+            <label for="catalog-kind">Tipo</label>
+            <select id="catalog-kind" name="kind">
+              <option value="producto"{{if eq .Catalog.Form.Kind "producto"}} selected{{end}}>producto</option>
+              <option value="servicio"{{if eq .Catalog.Form.Kind "servicio"}} selected{{end}}>servicio</option>
+            </select>
+            <span class="help">Un servicio se reserva y lleva duración; un producto se vende y no se reserva.</span>
+          </div>
+        </div>
+
+        <div class="field catalog-field">
+          <label for="catalog-description">Descripción</label>
+          <textarea id="catalog-description" name="description" rows="2" maxlength="2000">{{.Catalog.Form.Description}}</textarea>
+          <span class="help">Qué es el ítem, en una o dos frases.</span>
+        </div>
+
+        <div class="field catalog-field">
+          <label for="catalog-use-cases">Casos de uso</label>
+          <textarea id="catalog-use-cases" name="use_cases" rows="3" maxlength="2000">{{.Catalog.Form.UseCases}}</textarea>
+          <span class="help">Qué problemas resuelve y para quién. Es lo que permite encontrarlo cuando el cliente describe su problema en vez de nombrarlo.</span>
+        </div>
+
+        <div class="field catalog-field">
+          <label for="catalog-limitations">Limitaciones</label>
+          <textarea id="catalog-limitations" name="limitations" rows="3" maxlength="2000">{{.Catalog.Form.Limitations}}</textarea>
+          <span class="help">Qué NO cubre. Decirlo antes de la venta evita prometer algo que el negocio no puede cumplir.</span>
+        </div>
+
+        <div class="catalog-form-grid">
+          <div class="field">
+            <label for="catalog-price">Precio</label>
+            <input id="catalog-price" name="price_cents" type="text" inputmode="numeric"
+                   value="{{.Catalog.Form.PriceCents}}" autocomplete="off" spellcheck="false">
+            <span class="help">En centavos, entero y sin decimales. Vacío es «a consultar»: no se publica ningún precio.</span>
+          </div>
+          <div class="field">
+            <label for="catalog-duration">Duración</label>
+            <input id="catalog-duration" name="duration_min" type="text" inputmode="numeric"
+                   value="{{.Catalog.Form.DurationMin}}" autocomplete="off" spellcheck="false">
+            <span class="help">En minutos, entero. Sólo para un servicio: un producto no se reserva, así que no lleva duración.</span>
+          </div>
+          <div class="field">
+            <label for="catalog-sales-url">Enlace de venta</label>
+            <input id="catalog-sales-url" name="sales_url" type="text" value="{{.Catalog.Form.SalesURL}}" maxlength="500" autocomplete="off" spellcheck="false">
+            <span class="help">Dónde se compra online, si existe.</span>
+          </div>
+        </div>
+
+        <button type="submit" name="accion" value="guardar" class="button-primary">Guardar el ítem</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

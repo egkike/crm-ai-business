@@ -49,6 +49,13 @@ import (
 //     page renders — the editor's form or the read-only tables — is decided from caller.Role;
 //     that is a RENDERING decision and it authorizes nothing: the write authority stays in the
 //     use case, exactly as S3a put it.
+//
+//   - From S6 the page also DEFINES a type, not only edits one (RF6: "el Owner define por UI
+//     (panel) ... tipos de ticket"; the backlog row RF6-ticket-type-creation-missing). The
+//     create is the SAME editor over a name nobody configured, opened by a GET that names the
+//     new type — so there is one form, one save and one owner of every row control — and the one
+//     thing this mode owns is the collision: the save is a create-or-replace, so a create must
+//     never arrive at the use case carrying a name that already exists.
 
 // pathWorkflows is the editor's document, and queryWorkflowType is the `tipo` field of its
 // selector: a GET form, because reading a configuration changes nothing.
@@ -56,6 +63,13 @@ const (
 	pathWorkflows = "/workflows"
 
 	queryWorkflowType = "tipo"
+
+	// queryWorkflowCreate is the marker that opens the NEW type form: the query key the first
+	// paint's create form carries, and the hidden field of the form it opens (one name for the one
+	// thing both of them say, the choice `tipo` above already makes). Its presence is what tells
+	// the save that this submission means to CREATE, the only fact the collision check needs — and
+	// it authorizes nothing.
+	queryWorkflowCreate = "alta"
 )
 
 // The two fields that are not a row of the editor's form: the one that names the ACTION the
@@ -127,6 +141,18 @@ const (
 	msgWorkflowTransitionsOverLimit = "el workflow declara más transiciones de las que el panel acepta (máximo %d)."
 )
 
+// The copy of the NEW type mode, and why it is this transport's own.
+//
+// The use case answers a save of an existing name with a REPLACEMENT (dto.WorkflowConfigInput is
+// create-or-replace on purpose, and usecase.SaveWorkflowConfig says so), so "this name already
+// exists" is not a workflow rule and has no owner one layer in. It is the panel's reading of the
+// form it rendered, and refusing it here is the only place where a create can be stopped BEFORE
+// it overwrites a whole pipeline.
+const (
+	msgWorkflowCreateNameMissing = "escribí el nombre del tipo de ticket que querés dar de alta."
+	msgWorkflowCreateTypeExists  = "el tipo de ticket '%s' ya existe: abrilo desde el selector para editarlo, o elegí otro nombre para el tipo nuevo."
+)
+
 // The ports the editor consumes: the narrow view of each use case, declared here so the panel's
 // tests exercise the transport and never a use case's own suite (the precedent is
 // LoginAuthenticator in handler.go and BoardLister in board.go).
@@ -191,13 +217,22 @@ type workflowView struct {
 	// AskType is true when the request named NO type: the page lists them and asks which one.
 	AskType bool
 
+	// Creating is true when the page is the NEW type form the Owner opened by naming a type
+	// nobody configured (S6): the same editor, over an empty configuration, with the marker that
+	// tells the save this submission means to create. It is set for the Owner only — the mode
+	// opens the editable form, and a reader who may not edit gets no editor to open — and it
+	// authorizes nothing either: the write authority is still the use case's.
+	Creating bool
+
 	// CannotEdit is true for every viewer that is not the Owner: an admin reads the
 	// configuration and never edits it (RF6: the Owner defines the workflow), so the page says
 	// so and renders the read-only tables instead of a form the use case would refuse.
 	CannotEdit bool
 
-	// Notice is the use case's own sentence when it refused the read — a blank type, a type
-	// nobody configured — rendered above the list. Empty when there is nothing to say.
+	// Notice is the sentence the page shows above the list: the use case's own when it refused
+	// the read — a blank type, a type nobody configured — or, in the create mode, the one thing
+	// this transport could not accept from the form it rendered (a missing name, a name already
+	// in the list). Empty when there is nothing to say.
 	Notice string
 
 	// Config is the selected type's configured pipeline, or nil when no type was read.
@@ -350,7 +385,25 @@ func (h *Handler) handleWorkflows(w http.ResponseWriter, r *http.Request, sessio
 	}
 
 	query := r.URL.Query()
-	h.showWorkflows(w, r, caller, strings.TrimSpace(query.Get(queryWorkflowType)), !query.Has(queryWorkflowType), "")
+	h.showWorkflows(w, r, caller, workflowQuery{
+		Type: strings.TrimSpace(query.Get(queryWorkflowType)),
+		Ask:  !query.Has(queryWorkflowType),
+		// The create mode is the OWNER's, and the role is what decides it here: the mode opens
+		// the editor, so an admin who carries the marker is answered with the ordinary read of
+		// that name — which is exactly the truth of a type nobody configured (the use case says
+		// so in its own sentence) and never a form the save would refuse.
+		Create: query.Has(queryWorkflowCreate) && caller.Role == auth.RoleOwner,
+	}, "")
+}
+
+// workflowQuery is what the editor's GET asked for, after the transport read it: the type the
+// request named (blank included, because the use case answers a blank name in its own words),
+// whether it named no type at all — the selector's first paint — and whether it asked to CREATE
+// that name instead of reading it.
+type workflowQuery struct {
+	Type   string
+	Ask    bool
+	Create bool
 }
 
 // workflowTypeOptions is the selector's model: every configured type, with the one the request
@@ -381,14 +434,69 @@ func withWorkflowBlankRows(config *workflowConfigView) *workflowConfigView {
 	return config
 }
 
+// workflowNewConfigView is the DRAFT of a type nobody configured: the name the request asked to
+// create and no rows at all. The blank row of each table comes from withWorkflowBlankRows, the
+// same one the editor already renders for a stored configuration — the new type is typed into the
+// very machinery that edits an existing one, which is the whole point of not shaping a second
+// form.
+func workflowNewConfigView(typeName string) *workflowConfigView {
+	return &workflowConfigView{TypeName: typeName}
+}
+
+// prepareWorkflowCreate fills the NEW type form (S6), or refuses to open it.
+//
+// The two refusals are this transport's and each has its reason:
+//
+//   - A blank name never becomes a type: the use case would refuse it too, in its own sentence,
+//     but the person is typing a NAME here, not a configuration, and the page can say so at the
+//     step where it is wrong.
+//   - A name that is already configured is REFUSED, never opened for editing under the create
+//     marker: the save is a create-or-replace, so opening it would end in a save that REPLACED a
+//     whole pipeline — a state dropped, its transitions gone — without the person ever having said
+//     they meant to edit that type. The refusal names the way to the type they asked about
+//     instead: the selector opens it as the edit it is.
+//
+// Both refusals leave the FIRST PAINT on the page (the list, the selector and the create form), so
+// the person can pick the existing type or type another name, and neither has read or written
+// anything.
+func (h *Handler) prepareWorkflowCreate(view *workflowView, listed dto.TicketTypeListResult, typeName string) {
+	name := strings.TrimSpace(typeName)
+	switch {
+	case name == "":
+		view.AskType = true
+		view.Notice = msgWorkflowCreateNameMissing
+	case workflowTypeNamed(listed, name):
+		view.AskType = true
+		view.Notice = fmt.Sprintf(msgWorkflowCreateTypeExists, name)
+	default:
+		view.Config = withWorkflowBlankRows(workflowNewConfigView(name))
+	}
+}
+
+// workflowTypeNamed reports whether a configured type already carries that name. The comparison is
+// byte-exact and after a trim, which is the identity the store uses for a type name (a config is
+// looked up by its own name): "consulta" and "Consulta" are two different types there, so they
+// are two different names here, and the collision check must not be stricter than the write it
+// guards.
+func workflowTypeNamed(listed dto.TicketTypeListResult, name string) bool {
+	name = strings.TrimSpace(name)
+	for _, summary := range listed.Types {
+		if summary.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // showWorkflows reads the document's two sources and renders it: the discovery read behind the
 // selector, and — when the request named a type — that type's configured pipeline.
 //
 // alert is the sentence of a save this request already ran but could not park in a flash (see
 // workflowRedirect). It is never set by the GET, whose sentence comes from the cookie.
-func (h *Handler) showWorkflows(w http.ResponseWriter, r *http.Request, caller auth.Caller, selected string, asksNoType bool, alert string) {
+func (h *Handler) showWorkflows(w http.ResponseWriter, r *http.Request, caller auth.Caller, query workflowQuery, alert string) {
 	view := &workflowView{
-		AskType:    asksNoType,
+		AskType:    query.Ask,
+		Creating:   query.Create,
 		CannotEdit: caller.Role != auth.RoleOwner,
 	}
 
@@ -406,7 +514,16 @@ func (h *Handler) showWorkflows(w http.ResponseWriter, r *http.Request, caller a
 		return
 	}
 
-	view.Types = workflowTypeOptions(listed, selected)
+	view.Types = workflowTypeOptions(listed, query.Type)
+
+	// The NEW type form (S6) reads NO configuration: nobody configured that name yet, and asking
+	// the store for it would answer "no existe el tipo" to the person who is in the middle of
+	// defining it. Its two refusals are this transport's, because neither reaches a use case.
+	if query.Create {
+		h.prepareWorkflowCreate(view, listed, query.Type)
+		h.renderWorkflowsPage(w, r, view, alert)
+		return
+	}
 
 	// Advisory R2-002 of S2's review: the read happens for ONE reason, and it is named. The old
 	// `!AskType && Notice == ""` coupled two unrelated things — the request naming no type, and
@@ -417,8 +534,8 @@ func (h *Handler) showWorkflows(w http.ResponseWriter, r *http.Request, caller a
 	// A request that names no type is the selector's first paint: the list and the question. One
 	// that names a type — even a blank one, which the use case refuses in its own words — asks
 	// the read, so the page shows exactly what the use case answered.
-	if !asksNoType {
-		result, err := h.deps.Workflow.Config.Execute(r.Context(), caller, selected)
+	if !query.Ask {
+		result, err := h.deps.Workflow.Config.Execute(r.Context(), caller, query.Type)
 		if err != nil {
 			if !h.workflowNoticeOr500(w, view, "no se pudo leer la configuración del workflow", err) {
 				return
@@ -502,8 +619,10 @@ func (h *Handler) workflowNoticeOr500(w http.ResponseWriter, view *workflowView,
 // sentence: a copy of the rule here would be the second owner of a decision that already exists
 // one layer in (L32), and the page shows the sentence verbatim.
 //
-// A submission that names no action — or one this route does not have — is refused with the
-// panel's Spanish 405, never guessed into a save.
+// A submission that names no action — or one this route does not have — is a malformed submission and
+// not a method problem: the verb is the one the route accepts, so it answers this same document (200)
+// with the panel's sentence and executes and reads NOTHING. The 405 stays for a verb the route does
+// not accept (T5's open R3-001, the same defect the catalog screen had).
 func (h *Handler) handleSaveWorkflow(w http.ResponseWriter, r *http.Request, session sessionState) {
 	// The method is already POST: handleWorkflows dispatched here on it. beginBoardAction
 	// re-checks it (its own prologue starts with requireMethod) and that check is what keeps the
@@ -520,8 +639,47 @@ func (h *Handler) handleSaveWorkflow(w http.ResponseWriter, r *http.Request, ses
 	case actionAddWorkflowState, actionAddWorkflowTransition, actionRemoveWorkflowState, actionRemoveWorkflowTransition:
 		h.rerenderWorkflowRows(w, r, caller, action, row)
 	default:
-		h.methodNotAllowed(w, http.MethodPost)
+		h.showWorkflowSentence(w, r, caller, msgUnknownAction)
 	}
+}
+
+// showWorkflowSentence renders the editor's document with a sentence and NO read: it is the answer to a
+// submission that named no action of this route.
+//
+// It is deliberately the one document path of this file that skips the type list. A submission nobody
+// can attribute asked no question about a type, so reading the configuration (or even the discovery
+// list) would answer something the person did not ask, and a selector built from a zero-value read
+// would look like a different answer to the same page. The sentence is the whole response, the shape a
+// refused read takes (R2-001).
+func (h *Handler) showWorkflowSentence(w http.ResponseWriter, r *http.Request, caller auth.Caller, sentence string) {
+	h.renderWorkflowsPage(w, r, &workflowView{CannotEdit: caller.Role != auth.RoleOwner}, sentence)
+}
+
+// workflowCreateCollision decides whether a create-mode save may reach the use case, and answers
+// the sentence when it may not.
+//
+// The list is the check and it is READ here, on the write, because that is the only moment the
+// question has an answer that still holds: the GET refused the name it was given, and by the time
+// this body arrives the type may exist (a second tab, a Hermes call, the same person twice). The
+// comparison is workflowTypeNamed's — the store's own identity for a type name — so the barrier
+// can never be stricter than the write it guards, and never looser either.
+//
+// A discovery read the use case REFUSES is answered with its sentence and no write: the panel
+// still learned nothing it could check against, and guessing is the one thing this mode must not
+// do. Anything else is a store that cannot answer, which is the panel's plain 500.
+func (h *Handler) workflowCreateCollision(ctx context.Context, caller auth.Caller, typeName string) (string, error) {
+	listed, err := h.deps.Workflow.Types.Execute(ctx, caller)
+	if err != nil {
+		var semantic *domain.SemanticError
+		if errors.As(err, &semantic) {
+			return semantic.Message(), nil
+		}
+		return "", err
+	}
+	if workflowTypeNamed(listed, typeName) {
+		return fmt.Sprintf(msgWorkflowCreateTypeExists, strings.TrimSpace(typeName)), nil
+	}
+	return "", nil
 }
 
 // saveWorkflowConfiguration is RF6's whole-configuration save (S3a), unchanged in its order: the
@@ -540,6 +698,27 @@ func (h *Handler) saveWorkflowConfiguration(w http.ResponseWriter, r *http.Reque
 		// over the rows the lenient reading could rebuild.
 		h.showWorkflowRejection(w, r, caller, refusal)
 		return
+	}
+
+	// The NEW type mode's own barrier (S6). A submission that says it means to CREATE never reaches
+	// the use case carrying a name that is already configured, because the use case would answer
+	// "replaced" and a whole pipeline would be gone. The GET already refuses that name
+	// (prepareWorkflowCreate) — this is the same refusal on the write, for a body composed by hand
+	// and for a page held open while the type was created in another tab.
+	//
+	// Only a create reads the list: the edit path below reaches the use case with the reads it has
+	// always made, and nothing more.
+	if workflowFormIsCreate(r.PostForm) {
+		sentence, err := h.workflowCreateCollision(r.Context(), caller, input.TypeName)
+		if err != nil {
+			log.Printf("panel: no se pudo verificar el tipo nuevo del workflow: %v", err)
+			h.renderError(w, http.StatusInternalServerError, msgInternal)
+			return
+		}
+		if sentence != "" {
+			h.showWorkflowRejection(w, r, caller, sentence)
+			return
+		}
 	}
 
 	// The write authority is the use case's ON PURPOSE: it re-asserts the Owner rule, resolves
@@ -639,7 +818,16 @@ func (h *Handler) showWorkflowRejection(w http.ResponseWriter, r *http.Request, 
 // naming a row that does not exist, a table over the domain's cap): there is then no table to
 // render, and the sentence is the page's whole answer — the same shape a refused read takes.
 func (h *Handler) showWorkflowSubmission(w http.ResponseWriter, r *http.Request, caller auth.Caller, rows *workflowFormRows, sentence string) {
-	view := &workflowView{CannotEdit: caller.Role != auth.RoleOwner}
+	view := &workflowView{
+		CannotEdit: caller.Role != auth.RoleOwner,
+		// The page that answers a submission keeps the SHAPE of the submission, exactly as it
+		// keeps its rows: a create that was refused comes back as a create, with the marker still
+		// on its form, so the second attempt is refused by the same barrier instead of quietly
+		// becoming the replacement the first one was stopped from being. The role is asked again
+		// for the same reason every other rendering decision asks it: the marker opens the editor,
+		// and there is no editor to open for a reader who may not edit.
+		Creating: workflowFormIsCreate(r.PostForm) && caller.Role == auth.RoleOwner,
+	}
 	selected := ""
 	if rows != nil {
 		view.Config = workflowConfigViewFromRows(rows)
@@ -681,6 +869,15 @@ func workflowFormAction(form url.Values) (string, string) {
 	return action, row
 }
 
+// workflowFormIsCreate reads the marker of the editor's NEW type form (S6). Any non-empty value
+// counts: the marker says WHICH form the submission came from — a browser submits "1", a body
+// composed by hand may say anything — and it authorizes nothing, because the write authority is
+// still the use case's. What it buys is the collision check, which is a READING of the form and
+// belongs to the layer that rendered it.
+func workflowFormIsCreate(form url.Values) bool {
+	return strings.TrimSpace(form.Get(queryWorkflowCreate)) != ""
+}
+
 // workflowRowIndex reads a removal's target: an index of THIS table, or nothing. A row the table
 // does not have is refused, never bounded into a neighbour's row.
 func workflowRowIndex(raw string, rows int) (int, bool) {
@@ -708,7 +905,7 @@ func (h *Handler) workflowRedirect(w http.ResponseWriter, r *http.Request, calle
 		seeOther(w, r, workflowsLocation(typeName))
 		return
 	}
-	h.showWorkflows(w, r, caller, typeName, typeName == "", sentence)
+	h.showWorkflows(w, r, caller, workflowQuery{Type: typeName, Ask: typeName == ""}, sentence)
 }
 
 // workflowsLocation is the document of one type. The name is user data — it can carry spaces, a

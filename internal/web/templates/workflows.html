@@ -26,7 +26,8 @@
 
     <!-- El aviso de la lectura que el caso de uso rechazó: un tipo en blanco, un tipo que nadie
          configuró, un listado que no se pudo leer. La sentencia la escribió el caso de uso y esta
-         página no la reescribe (B5). -->
+         página no la reescribe (B5). En el alta de un tipo nuevo el aviso es del transporte: ese
+         formulario no llega a ningún caso de uso, así que no hay otra sentencia que mostrar. -->
     {{if .Workflow.Notice}}<div class="form-error" role="alert"><p>{{.Workflow.Notice}}</p></div>{{end}}
 
     <!-- Solo el Owner edita la configuración (RF6). Un admin la lee, y la página se lo dice en
@@ -76,11 +77,33 @@
         </tbody>
       </table>
       {{end}}{{end}}
+
+      <!-- RF6: el Owner DEFINE los tipos de ticket, no sólo edita los que ya existen (backlog
+           RF6-ticket-type-creation-missing). El alta NO duplica el editor: es un GET que abre el
+           MISMO formulario vacío para el nombre que la persona escribe, así que hay una sola
+           tabla de estados, un solo juego de botones de fila y un solo guardado. El nombre
+           sigue viajando en un campo oculto (`tipo`), y el marcador `alta` es lo que le dice al
+           guardado que esa configuración se está CREANDO: por eso un nombre que ya existe se
+           rechaza antes de escribir en vez de reemplazar el tipo entero en silencio. -->
+      {{if .Workflow.AskType}}{{if not .Workflow.CannotEdit}}
+      <form method="get" action="/workflows" class="board-filter-form">
+        <input type="hidden" name="alta" value="1">
+        <div class="field">
+          <label for="workflow-new-type">Tipo nuevo</label>
+          <input id="workflow-new-type" name="tipo" type="text" value="">
+        </div>
+        <button type="submit">Abrir el editor del tipo nuevo</button>
+      </form>
+      {{end}}{{end}}
     </section>
 
     {{if .Workflow.Config}}
     <section class="board-tickets" aria-labelledby="config-title">
       <h2 class="board-section-title" id="config-title">Tipo «{{.Workflow.Config.TypeName}}»</h2>
+
+      {{if .Workflow.Creating}}
+      <p class="card-meta">Estás dando de alta un tipo nuevo: al guardar, la configuración entera se crea.</p>
+      {{end}}
 
       {{if .Workflow.CannotEdit}}
       <!-- El admin no edita (RF6): lee las mismas tablas, sin un solo control que el caso de uso
@@ -161,6 +184,10 @@
       <form method="post" action="/workflows" class="board-form">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <input type="hidden" name="tipo" value="{{.Workflow.Config.TypeName}}">
+        <!-- El marcador del alta (S6): dice de QUÉ formulario viene este POST. Viaja en el
+             formulario del tipo nuevo — y en la página que responde a un alta rechazada — para
+             que el guardado nunca confunda una creación con la edición de un tipo existente. -->
+        {{if .Workflow.Creating}}<input type="hidden" name="alta" value="1">{{end}}
 
         <!-- El botón por omisión del formulario: escondido y PRIMERO en el orden del documento,
              así escribir en un campo y apretar Enter GUARDA en vez de disparar el primer

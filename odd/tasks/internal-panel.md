@@ -1213,3 +1213,225 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   Los PRs encadenados exigirían un issue aprobado por PR y quedan descartados para una sola feature.
 - **Lo que T5 NO hace, por decisión registrada**: crear un tipo de ticket nuevo desde el panel (fila
   `RF6-ticket-type-creation-missing`, dueño T6) y el JS de cliente para agregar/quitar filas (L33).
+
+**L36 — T6 abierta: settings del negocio (issue #190)** (2026-12-06)
+
+- **Alcance y decisiones del owner**: un issue con slices y **un receipt por slice**; el perfil se edita
+  **por secciones** (datos, canales, dirección, fidelización) para que un rechazo no arrastre el resto;
+  y **S5 incluye crear cuentas de staff desde el panel** con contraseña, en su propio slice y con
+  verificador independiente por ser superficie de credenciales.
+- **Lo que T6 reusa** (no re-implementa reglas): catálogo (`CreateCatalogItem`, `UpdateCatalogItem`,
+  `SearchCatalog`), áreas (`AreaAdmin` con sus cinco métodos) y horarios (`ScheduleAdmin`). Lo nuevo es
+  perfil + umbral de inactividad (caso de uso y puerto de escritura, hoy no existen) y cuentas de staff
+  (hoy el único puerto es `AccountExistsByID`; de ahí el UUID en el board, fila `R3-board-assignee-shows-uuid`).
+- **Corrección de inventario**: el task row citaba `R4-002` (retry-safety de `CreateArea`) como trabajo
+  pendiente y **ya estaba arreglado e idempotente por nombre** (`areas_admin.go:82`, pinned por
+  `TestCreateAreaIsRetrySafe`). Corregido en el row y la fila pasó a cerrada.
+- **S1 entregado — el catálogo** (`/settings/catalogo`): búsqueda por `q`, listado con `kind`, precio,
+  duración de los servicios, `use_cases` y `limitations`, alta y edición en un solo formulario, y un
+  rechazo que vuelve en 200 con lo tipeado y la sentencia del caso de uso. Gate **Owner/Admin** para la
+  página; la escritura conserva la convención del panel (sin segundo gate de rol: la regla y la sentencia
+  son del caso de uso). `SettingsDependencies` se agrega **una sola vez** a `web.Dependencies`, con
+  interfaces angostas y validación fail-closed, y los slices siguientes lo extienden en lugar de tocar el
+  wiring otra vez: los diez literales de `Dependencies` en los tests preexistentes ganaron **una línea
+  cada uno** y nada más.
+- **Detalle de producto que el transporte NO inventa**: el producto es monocurrency y no tiene columna ni
+  formateador de dinero, así que la lista muestra el precio en su unidad (`centavos`, o `a consultar`) y
+  el formulario toma centavos enteros. Imprimir un `$` habría sido un dato de negocio inventado.
+- **CSS**: se agregaron sólo clases nuevas `.catalog-*` en `web/src/styles/panel.css`; `.board*` sigue sin
+  reglas y no se reestiló una página ya entregada (deuda registrada con dueño explícito).
+- **Diferido a los slices siguientes**: paginación del listado, navegación entre las pantallas de settings,
+  y las cinco pantallas restantes.
+
+**L37 — T6 S2: las áreas, y el 405 que no era un 405** (2026-12-06)
+
+- **S2 entregado** (`/settings/areas`): listado con sus miembros, alta, renombrado y baja. La baja es el
+  **gate de doble POST** del panel: la primera acción le pide al caso de uso con `confirm=false` (no escribe
+  nada) y renderiza la sentencia de consecuencia nombrando el área, con el botón de la segunda; la segunda
+  ejecuta una vez y contesta 303 con aviso. Owner edita; el Admin ve las filas y la nota de sólo lectura,
+  **sin un solo formulario ni el campo del token**. El transporte no re-implementa la regla del Owner: la
+  mutación de un admin llega al caso de uso y el documento muestra su sentencia.
+- **Se difirió a S5** (decisión de composición del padre): asignar/quitar staff a un área necesita la lectura
+  de cuentas con nombres que S5 construye. Acá no se agregó una segunda lectura de cuentas ni se acepta un id
+  tipeado a mano; el listado muestra los miembros con la lectura del propio caso de uso, que alcanza para
+  mostrar y no para elegir.
+- **El advisory de S1 quedó cerrado acá, y con él la misma clase que T5 había dejado abierta**: un POST cuyo
+  campo de acción falta o nombra algo desconocido respondía 405 con `Allow: POST` cuando el método sí estaba
+  permitido. Ahora renderiza el documento con `msgUnknownAction` (200) y no ejecuta nada, en el catálogo y en
+  el editor de workflows; el 405 quedó sólo para un verbo realmente equivocado. Cierra `R2-001` (S1) y
+  `R3-001` (S3b).
+- **Hallazgo nuevo, al backlog**: la sentencia de confirmación de `AreaAdmin.Delete` termina en vocabulario de
+  agente («Volvé a llamar con confirm=true…») y el panel la muestra verbatim porque tiene un solo dueño. En el
+  chat está bien; en una pantalla es ruido. Fila propia con dueño: la unidad que toque ese caso de uso.
+- **Un detalle que el worker reportó y conviene saber**: la página del admin no trae el campo del token, pero
+  `ensureCSRF` igual emite la cookie en esa respuesta (mismo comportamiento que el editor de workflows). Es
+  inofensivo y reusa el double-submit, pero «sin campo» no significa «sin cookie».
+- **Tamaño de los slices**: el harness midió 1805 líneas en S1 y 1367 en S2. Se registra, no se reescribe la
+  historia.
+
+**L38 — T6 S3a: la lectura de cuentas, y los UUID que dejan de verse** (2026-12-06)
+
+- **S3a entregado** sin reusar nada: entidad `InternalAccount` y **dos puertos** en `internal/domain/ports.go`
+  (`InternalAccountStore` para enumerar el equipo, `AccountNameReader` para resolver nombres de ids que
+  el llamador ya tiene), su adaptador SQLite (`internal/repository/accounts.go`, prepared statements y
+  placeholders por aridad) y `usecase.AccountsAdmin.List` con la regla de roles re-afirmada ahí.
+- **Dos puertos y no uno** es la decisión que importa: enumerar cuentas es Owner/Admin, resolver un nombre
+  es para cualquier rol interno y **no puede enumerar** (responde sólo ids que ya viajan en la página). Un
+  puerto único habría dejado el listado del equipo al alcance de staff.
+- **El board y el detalle muestran personas**: `sin asignar` → `vos` → **nombre** → id como último recurso
+  honesto. Una lectura de nombres por página, deduplicada por id; una cuenta que ya no existe deja el id y
+  nunca rompe la página; una lectura rota es el 500 del panel, igual que la de áreas.
+- **La identidad legible es `display_name`**, con `email` como respaldo cuando viene vacío (es el default
+  real de la columna): la pantalla dice «sin nombre configurado» y muestra el email, **nunca el UUID**.
+  `buffer_min` distingue `NULL` (sin buffer) de `0` explícito, y se muestran distinto.
+- **`/settings/staff` es sólo lectura en este slice** (Owner y Admin), sin formulario ni campo de token;
+  el alta con contraseña y la edición de rol/flags son S3b, con verificador por ser credenciales.
+- **Al backlog**: el chip del filtro del board todavía imprime el id crudo (`R3-assignee-filter-shows-uuid`),
+  porque el id del filtro puede no estar entre las filas; y el listado de áreas que reportó S2
+  (`R4-001`, sin tope ni paginación).
+- **Ojo con el wiring**: `BoardDependencies` ganó un noveno puerto requerido; el panel sigue fail-closed y
+  todos los fixtures se actualizaron, pero cualquier cableado fuera del árbol tiene que agregarlo.
+
+**L39 — T6 S3b: las cuentas de staff, con contraseña** (2026-12-06)
+
+- **S3b entregado**: `/settings/staff` pasa de lectura a escritura con dos acciones (`crear`, `editar`).
+  El alta hashea con **el mismo helper y los mismos parámetros que `setup --create-owner`** (argon2id,
+  `m=65536, t=3, p=2`), y las reglas de email, contraseña y nombre se movieron a
+  `internal/application/usecase/account_rules.go` para que las dos superficies compartan una sola fuente;
+  las sentencias del bootstrap del Owner quedaron byte-idénticas y sus tests siguen verdes.
+- **La guarda del último Owner vive en la sentencia del adaptador**, no en un read-then-write: el UPDATE
+  lleva `(role <> 'owner' OR (? = 'owner' AND ? = 1))`, así que degradar o desactivar al único Owner
+  falla con un sentinel propio y la fila queda intacta. Mintear un segundo Owner lo sigue frenando el
+  índice único del esquema, y una cuenta desactivada pierde la sesión en el request siguiente: las dos
+  cosas se pinean, no se re-implementan.
+- **Nada de la contraseña se ecoa**: viaja como `type="password"` sin `value`, no aparece en el DTO de
+  resultado, y un rechazo vuelve con los demás valores tipeados y la sentencia. Queda pinneado en el
+  transporte.
+- **Fuera de alcance, por decisión escrita**: reset de contraseña (el PRD no define el flujo y medio flujo
+  de credenciales es peor que ninguno), borrado de cuentas (`is_active` es la operación que RF13 pide y un
+  borrado es un problema de forma *merge*), e identidad de canal de las cuentas nuevas (el binding por chat
+  es su propio paso).
+- **Renumeración honesta**: `L36` dice «S5 incluye crear cuentas»; el slice real es **S3b**, porque el
+  orden se reacomodó al descubrirse que horarios y asignación necesitan la lectura de staff primero. Mismo
+  trabajo, número distinto: vale esta entrada.
+- **Dos reglas nuevas que el modelo de datos no declara**, al backlog: el tope de 120 runas del
+  `display_name` (sin CHECK en el esquema) y la validación de `buffer_min` contra un tope más estricto que
+  el de la columna porque el panel no conoce la duración real de las clases de cita.
+
+**L40 — T6 S4: los horarios del staff, y tres advisories cerrados con RED** (2026-12-06)
+
+- **S4 entregado** (`/settings/horarios`): la semana de una persona agendable como una sola llamada a
+  `SetSchedule`, las excepciones en las dos direcciones y el buffer en lectura. El selector de persona sale
+  de la lectura de staff de S3a y **nunca de un id tipeado**: un id que la lectura no ofrece cae al primer
+  agendable y lo dice. El transporte rechaza sólo lo que no puede leer —reloj inválido, ventana a medias,
+  día o tramo fuera del vocabulario— y no normaliza nada de lo que el caso de uso valida.
+- **Los tres advisories de S3b se cerraron acá, y el worker los probó al revés**: reintrodujo cada defecto
+  para ver fallar el test nuevo antes de dar el arreglo por bueno. La aserción vacua pasó a tener un
+  **control** que lleva el plaintext; el id del formulario ya no llega al log; y una contraseña de sólo
+  espacios dejó de pasar el piso (las otras tres sentencias del bootstrap quedaron byte-idénticas).
+- **Hallazgo de contrato, al backlog**: `usecase.StaffSchedule.BufferMin` es un `int` y colapsa `NULL` en
+  `0`, así que el carrier del caso de uso **pierde** la distinción que L38 había fijado. El panel lo
+  esquivó leyendo el buffer de la lectura de cuentas; el arreglo de fondo es del carrier.
+- **Dos correcciones del worker sobre mis referencias**: los carriers de horarios son `usecase.*` y no
+  `dto.*` (por eso `schedules.go` no necesitó ni una línea), y los números de línea de RF10/RF16 estaban
+  corridos en uno. Ninguna cambia el alcance; quedan anotadas para que el próximo brief no las repita.
+- **Tamaño**: ~2150 líneas en un árbol de trabajo (S4 + los tres cierres).
+
+**L41 — T6 S5: el perfil del negocio, por secciones** (2026-12-06)
+
+- **S5 entregado**: `BusinessProfileStore` (una lectura y **tres escrituras por sección**), `usecase.BusinessProfileAdmin`
+  con toda la validación y el RBAC, su adaptador SQLite y la pantalla `/settings/perfil` con tres formularios
+  (`identidad`, `direccion`, `fidelidad`).
+- **La decisión de forma, escrita en el puerto**: cada sección es un **UPDATE parcial** que nombra sólo sus
+  columnas, no un read-modify-write. El motivo está en el código: un read-modify-write llevaría una foto de
+  las otras dos secciones (otra pestaña, otro operador, `setup --timezone`) y las revertiría en silencio;
+  un UPDATE parcial no puede tocar lo que no nombra. Pineado por test, incluido que `timezone`,
+  `service_min` y `lead_followup_days` quedan intactos cuando se guarda la identidad. Cada escritura es UNA
+  sentencia, así que un rechazo no deja media sección que deshacer.
+- **RBAC citado**: lectura Owner+Admin (la superficie de settings), escritura **sólo Owner** — PRD:331 lista
+  «configurar el negocio completo (perfil, catálogo, áreas, workflows)» como acción del Owner, y PRD:330 no
+  le da el perfil al Admin. El panel dibuja formularios sólo para el Owner y **no** lleva una segunda regla
+  en el transporte: un envío del admin llega al caso de uso y lee su sentencia.
+- **Corrección de hecho al issue**: RF16 dice «perfil del negocio y **canales**», pero el esquema **no tiene**
+  `messenger_platform` ni `messenger_id` (el DDL los difirió a la config de runtime de Hermes,
+  `internal/db/schema.go:481`). La sección de identidad no puede exponerlos. Queda como decisión de producto
+  en el backlog: mostrar un puntero de sólo lectura a la config de Hermes, o declarar «canales» fuera del panel.
+- **Columnas deliberadamente no expuestas**, cada una con su razón en el código: `timezone` (es de
+  `setup --timezone`), las duraciones de clase (`service_min`, `onsite_min`, `delivery_min`,
+  `default_delivery_min`: son de RF10, no datos de contacto) y `lead_followup_days` (la columna existe y
+  nada la lee; exponer una perilla que ninguna regla aplica sería mentir).
+- **Al backlog**: los dos topes que el esquema no declara (20 links sociales, 120 runas de nombre), y que el
+  umbral de inactividad **todavía no tiene consumidor** (es de F5).
+
+**L42 — T6 S6: el editor define tipos de ticket (T5 cerrada y T6 completa)** (2026-12-06)
+
+- **S6 entregado**: un campo de nombre en la primera pintura (sólo Owner) abre el **mismo editor** vacío
+  (`?alta=1&tipo=<nombre>`) con una fila en blanco por tabla y un marcador oculto que le dice al guardado de
+  qué formulario viene. El alta usa `usecase.SaveWorkflowConfig` **sin una segunda escritura y sin cambiar el
+  caso de uso**: el create-or-replace ya estaba probado en F2.
+- **Por qué esa forma y no un formulario de alta propio**: el editor ya es dueño de las tablas, de los cinco
+  botones de fila, del lector estricto y del permisivo, y del único guardado. Un segundo formulario habría
+  tenido un segundo dueño de cada una de esas reglas, y habría que re-implementar los botones sin JS.
+- **Protección contra pisar un tipo existente: RECHAZO, no confirmación** — y con un motivo que el brief no
+  había visto: esa pantalla no tiene ningún mecanismo de confirmación, así que "confirmar" habría exigido
+  construir uno. El rechazo se aplica dos veces (al abrir el editor y otra vez antes de escribir), así que un
+  cuerpo hecho a mano o una pestaña vieja no llegan al create-or-replace; y un envío rechazado vuelve **como
+  alta**, para que un reintento no se transforme en reemplazo.
+- **Dos límites del estado actual, anotados**: la comparación de nombres es byte-exacta después del trim
+  (`consulta` y `Consulta` son dos tipos, igual que en el store: si se quiere insensibilidad a mayúsculas es
+  un cambio de dominio), y el alta cuesta UNA lectura más (la colisión) — el camino de edición quedó intacto,
+  pineado por test.
+- **Cierra la fila `RF6-ticket-type-creation-missing`**, la última con dueño T6 que quedaba abierta de la fase.
+
+**L43 — El verificador independiente encontró pérdida silenciosa de datos** (2026-12-06)
+
+Sobre S5, el verificador de `Risk: item 1` encontró el defecto más serio de la fase: el panel aceptaba
+`NaN`/`Inf` como coordenada. `strconv.ParseFloat` los parsea y **ninguna comparación de rango los atrapa**
+—`NaN < -90` y `NaN > 90` son ambas falsas—, así que el caso de uso los dejaba pasar, SQLite los guardaba
+como `NULL` y el Owner leía «operación completada» con las dos coordenadas borradas: pérdida de datos sin
+aviso, en el único camino que escribe.
+
+Arreglado donde vive «esto no es un número» (`profileDecimalField`, con `math.IsNaN`/`math.IsInf`), con dos
+casos que exigen la sentencia y **cero escrituras**, y comprobando que **fallan sin la guarda**. Los 12 tests
+que el slice ya tenía no lo veían porque todos probaban texto ilegible, no un número legible que el rango no
+puede juzgar.
+
+Lo que esto enseña, y por lo que la regla 8 existe: el review nativo mira el diff; el verificador con una
+pregunta concreta («¿qué pasa si…?») encuentra la pérdida de datos. Los dos, no uno.
+
+**L44 — T6 cerrada: siete slices, nueve receipts y una fase vista en trozos** (2026-12-06)
+
+- **T6 completa**: catálogo (S1), áreas (S2), lectura de cuentas y nombres (S3a), alta y edición de staff
+  (S3b), horarios (S4), perfil por secciones (S5a + S5b) y alta de tipos de ticket (S6).
+- **Los receipts de la fase**: `review-7b3bf86d7f351168` (S1), `review-af9acf0e24312ecb` (S2),
+  `review-09a8cb586ea78192` (S3a), `review-87503a97646de5ae` (S3b), `review-8b280616a804af30` (S4),
+  `review-04cc8d27f70402ec` (S5a), `review-44277b89b3b9ee3f` (S5b), `review-3299dae1ae18b962` (S6). Los
+  ocho aprobados y burned.
+- **S5 tuvo que partirse**: el review nativo lo paró con `lens_context_budget_exceeded` (3617 líneas con dos
+  suites enormes no entran en el presupuesto de lentes). Se reescribió la historia en `S5a` (aplicación) y
+  `S5b` (panel + la guarda de NaN) —legítimo: nada pusheado, ningún receipt quemado en ese rango— y se
+  verificó que **el árbol quedara idéntico** al respaldo antes de seguir.
+- **La lección del día, en una línea**: el review nativo mira el diff; el verificador con una pregunta
+  concreta encuentra la pérdida de datos. Los dos, no uno — y la pérdida de datos de S5 (NaN) no la veían
+  los doce tests que el slice ya tenía.
+
+**L45 — Incidente de la fase: GitHub no disparó los workflows del PR #191** (2026-12-06)
+
+Al abrir el PR de T6, GitHub **no creó ningún workflow run** para la rama: cero runs, cero check runs y
+cero statuses para el `headRefOid`, con los tres workflows `active`, Actions `enabled`, el repo no
+archivado y ningún incidente en la página de estado. Tampoco aparecieron al cerrar y reabrir el PR (dos
+eventos `pull_request` distintos). El diagnóstico se hizo por descarte y quedó medido, no supuesto.
+
+Se probó el remedio estándar —un push nuevo que emite `synchronize`— y este commit es la excusa de ese
+push, además de la documentación del incidente. Si el evento vuelve a no entregarse, la decisión es del
+owner: esperar, o relajar el gate del ruleset **con bypass propio y restaurarlo probado**, nunca quitando
+el check requerido.
+
+**Causa confirmada, no supuesta**: GitHub publicó el incidente `53t083fsgv4t` —«Disruption with GitHub
+Actions», impacto **critical**, componentes **Actions** y Pages— **anunciado a las 19:29:21 UTC**, es decir
+**dieciocho segundos después** de que el run de `pr-gate` quedara encolado (19:29:03), y **resuelto a las
+20:09:21**. Su propio texto dice «failures or delays when queueing and running workflows». Explica las
+cuatro cosas medidas: los dos eventos perdidos, los `startup_failure` con **cero jobs**, el run que
+apareció veinte minutos tarde y los dos runs que nunca fueron recogidos por un runner. Lección de método:
+consultar el estado *antes* de teorizar —a las 19:24 la página decía «All Systems Operational» porque el
+incidente todavía no estaba publicado, y eso no era prueba de que todo funcionara.

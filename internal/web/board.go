@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -167,6 +168,18 @@ type (
 	AreaDirectory interface {
 		ListAreas(ctx context.Context) ([]domain.Area, error)
 	}
+
+	// AssigneeNameDirectory answers the display name of the accounts a page of tickets ALREADY names,
+	// so the board and the ticket detail show a person instead of an account UUID.
+	//
+	// It is NOT the team listing and it does not resolve the CALLER: BoardDependencies.Accounts answers
+	// the identity of a session (existence, role, active flag) and stays as it is. This port is
+	// domain.AccountNameReader — the narrow read that answers names for the ids it is given and cannot
+	// be used to enumerate the team, which matters because the board is read by staff too, while
+	// RF16's team listing is Owner and Admin only.
+	AssigneeNameDirectory interface {
+		AccountDisplayNames(ctx context.Context, accountIDs []string) (map[string]string, error)
+	}
 )
 
 // BoardDependencies is the board's wiring. Every field is required and validated at
@@ -190,6 +203,10 @@ type BoardDependencies struct {
 
 	// Areas renders the area filter and the area column.
 	Areas AreaDirectory
+
+	// AssigneeNames renders the assignee column: the display name of the account a ticket is
+	// assigned to, resolved for the ids the page already carries.
+	AssigneeNames AssigneeNameDirectory
 }
 
 // validate refuses a partial board, one missing port per message.
@@ -211,6 +228,8 @@ func (d *BoardDependencies) validate() error {
 		return errors.New("panel web: se requiere la lectura de cuentas del board")
 	case d.Areas == nil:
 		return errors.New("panel web: se requiere la lectura de áreas del board")
+	case d.AssigneeNames == nil:
+		return errors.New("panel web: se requiere la lectura de los nombres de las cuentas del board")
 	}
 	return nil
 }
@@ -430,15 +449,21 @@ type boardView struct {
 
 // boardRow is one ticket of the page: the facts the table shows plus the two the actions need.
 type boardRow struct {
-	TicketID   string
-	State      string
-	AreaName   string
-	AssigneeID string
-	IsMine     bool
-	Unassigned bool
-	DeadlineAt string
-	UpdatedAt  string
-	ClosedAt   string
+	TicketID string
+	State    string
+	AreaName string
+
+	// AssigneeID is the account the ticket is assigned to, and AssigneeName its display name as the
+	// page resolves it. The name is empty when the read did not answer that account (an id with no
+	// row, or a row with no name) and the template then shows the id it already had: an honest
+	// fallback, never a blank cell.
+	AssigneeID   string
+	AssigneeName string
+	IsMine       bool
+	Unassigned   bool
+	DeadlineAt   string
+	UpdatedAt    string
+	ClosedAt     string
 }
 
 // boardAreaOption is one option of the area filter.
@@ -482,11 +507,13 @@ type ticketView struct {
 	// when the type declares no fixed area.
 	AreaName string
 
-	// AssigneeID, IsMine and Unassigned are the assignee as the board already shows it: the
-	// unassigned pool, "vos", or the account.
-	AssigneeID string
-	IsMine     bool
-	Unassigned bool
+	// AssigneeID, AssigneeName, IsMine and Unassigned are the assignee as the board already shows
+	// it: the unassigned pool, "vos", the account's display name, or its id when the read did not
+	// answer that account. AssigneeName empty keeps the id fallback honest.
+	AssigneeID   string
+	AssigneeName string
+	IsMine       bool
+	Unassigned   bool
 
 	// DeadlineAt is the current state's deadline, or empty when it declares none. ClosedAt is when
 	// the ticket reached a terminal state, and it is shown only when it is present.
@@ -634,17 +661,25 @@ func (h *Handler) readBoard(ctx context.Context, caller auth.Caller, filters boa
 	}
 
 	rows := make([]boardRow, 0, len(result.Tickets))
+	// The assignee column is a NAME (the id only when the read answers no such account): a board that
+	// rendered UUIDs because this read failed would be showing a different board, exactly as the area
+	// column would.
+	assigneeNames, err := h.assigneeNames(ctx, result.Tickets)
+	if err != nil {
+		return nil, err
+	}
 	for _, ticket := range result.Tickets {
 		rows = append(rows, boardRow{
-			TicketID:   ticket.Ticket.ID,
-			State:      string(ticket.Ticket.State),
-			AreaName:   areaNames[ticket.Ticket.AreaID],
-			AssigneeID: ticket.Ticket.AssignedTo,
-			IsMine:     ticket.Ticket.AssignedTo == caller.ID,
-			Unassigned: ticket.Ticket.AssignedTo == "",
-			DeadlineAt: ticket.Ticket.DeadlineAt,
-			UpdatedAt:  ticket.Ticket.UpdatedAt,
-			ClosedAt:   ticket.Ticket.ClosedAt,
+			TicketID:     ticket.Ticket.ID,
+			State:        string(ticket.Ticket.State),
+			AreaName:     areaNames[ticket.Ticket.AreaID],
+			AssigneeID:   ticket.Ticket.AssignedTo,
+			AssigneeName: assigneeNames[ticket.Ticket.AssignedTo],
+			IsMine:       ticket.Ticket.AssignedTo == caller.ID,
+			Unassigned:   ticket.Ticket.AssignedTo == "",
+			DeadlineAt:   ticket.Ticket.DeadlineAt,
+			UpdatedAt:    ticket.Ticket.UpdatedAt,
+			ClosedAt:     ticket.Ticket.ClosedAt,
 		})
 	}
 
@@ -682,6 +717,37 @@ func withPage(filters boardFilters, page int) string {
 	moved := filters
 	moved.Page = page
 	return moved.location()
+}
+
+// assigneeNames resolves the display name of every account the given tickets name, ONE read per page
+// instead of one per row.
+//
+// The ids are deduplicated and the unassigned pool contributes none, so a page of tickets nobody took
+// asks the store nothing at all. An id the store does not answer stays absent from the map: the
+// template then renders the id the page already had, which is the honest degradation for an account
+// that was deleted after a ticket was assigned to it. A store failure is NOT degraded that way: it is
+// the board's read failing, and the panel answers its one 500 (S-C2's rule) instead of quietly
+// rendering UUIDs where names belong.
+func (h *Handler) assigneeNames(ctx context.Context, tickets []dto.TicketView) (map[string]string, error) {
+	ids := make([]string, 0, len(tickets))
+	seen := make(map[string]bool, len(tickets))
+	for _, ticket := range tickets {
+		id := ticket.Ticket.AssignedTo
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return map[string]string{}, nil
+	}
+
+	names, err := h.deps.Board.AssigneeNames.AccountDisplayNames(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("panel: resolver el nombre de las cuentas asignadas: %w", err)
+	}
+	return names, nil
 }
 
 // panelCaller resolves the caller of an authenticated panel session.
@@ -749,13 +815,22 @@ func (h *Handler) renderTicket(w http.ResponseWriter, r *http.Request, caller au
 		return
 	}
 
-	h.renderTicketPage(w, r, newTicketView(detail, areas, caller, filters))
+	// The assignee is a NAME too, resolved with the board's narrow read: an account the read does not
+	// answer leaves AssigneeName empty and the page keeps the id it already had.
+	assigneeNames, err := h.assigneeNames(r.Context(), []dto.TicketView{detail.Ticket})
+	if err != nil {
+		log.Printf("panel: no se pudieron resolver los nombres de las cuentas del ticket %q: %v", ticketID, err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+
+	h.renderTicketPage(w, r, newTicketView(detail, areas, assigneeNames, caller, filters))
 }
 
 // newTicketView assembles the document from the one-ticket read. It decides nothing: the
 // transitions are the ones the use case filtered, and the two render flags mirror the board's
 // row (B2).
-func newTicketView(detail dto.BoardTicketDetail, areas []domain.Area, caller auth.Caller, filters boardFilters) *ticketView {
+func newTicketView(detail dto.BoardTicketDetail, areas []domain.Area, assigneeNames map[string]string, caller auth.Caller, filters boardFilters) *ticketView {
 	areaNames := make(map[string]string, len(areas))
 	for _, area := range areas {
 		areaNames[area.ID] = area.Name
@@ -768,19 +843,20 @@ func newTicketView(detail dto.BoardTicketDetail, areas []domain.Area, caller aut
 	}
 
 	return &ticketView{
-		Found:       true,
-		TicketID:    ticket.ID,
-		TypeName:    ticket.TicketType,
-		State:       string(ticket.State),
-		AreaName:    areaNames[ticket.AreaID],
-		AssigneeID:  ticket.AssignedTo,
-		IsMine:      ticket.AssignedTo == caller.ID,
-		Unassigned:  ticket.AssignedTo == "",
-		DeadlineAt:  ticket.DeadlineAt,
-		ClosedAt:    ticket.ClosedAt,
-		Transitions: transitions,
-		Filters:     filters,
-		CanAssign:   caller.Role.CanManageWorkflows(),
+		Found:        true,
+		TicketID:     ticket.ID,
+		TypeName:     ticket.TicketType,
+		State:        string(ticket.State),
+		AreaName:     areaNames[ticket.AreaID],
+		AssigneeID:   ticket.AssignedTo,
+		AssigneeName: assigneeNames[ticket.AssignedTo],
+		IsMine:       ticket.AssignedTo == caller.ID,
+		Unassigned:   ticket.AssignedTo == "",
+		DeadlineAt:   ticket.DeadlineAt,
+		ClosedAt:     ticket.ClosedAt,
+		Transitions:  transitions,
+		Filters:      filters,
+		CanAssign:    caller.Role.CanManageWorkflows(),
 	}
 }
 

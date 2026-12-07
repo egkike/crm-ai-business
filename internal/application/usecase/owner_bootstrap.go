@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/egkike/crm-ai-business/internal/auth"
 	"github.com/egkike/crm-ai-business/internal/domain"
@@ -57,17 +56,6 @@ const (
 	// resolves. 8 digits is the shortest national number in common use and 15 is the E.164
 	// ceiling, so no real number is refused.
 	ownerPhonePattern = `^\+?[0-9]{8,15}$`
-
-	// ownerMinPasswordLen is the floor this use case imposes on the ONE credential of the
-	// installation. The login only rejects an empty or oversized password (it must not
-	// advise an attacker on a field it verifies), so the strength of the Owner's password is
-	// decided here or nowhere. 12 characters is length alone — no composition rule, because
-	// composition rules push people toward predictable substitutions.
-	ownerMinPasswordLen = 12
-
-	// ownerMaxEmailLen is the RFC 5321 maximum for an address, the same bound the login and
-	// the gate use, so no legal login identifier is refused and no unbounded value is stored.
-	ownerMaxEmailLen = 320
 )
 
 var ownerPhoneRE = regexp.MustCompile(ownerPhonePattern)
@@ -76,6 +64,10 @@ var ownerPhoneRE = regexp.MustCompile(ownerPhonePattern)
 // because the CLI must run it BEFORE it resolves or opens the database file: an invalid
 // invocation must not create a database (the same ordering `setup --timezone` already
 // pins). Create calls it too, so the rule exists once.
+//
+// The email and the password rules are the SHARED ones of account_rules.go, which the panel's staff
+// creation also applies: one hasher, one floor, one address shape, and the subject parameter is what
+// lets each caller phrase its own case without a second copy of the rule.
 func ValidateOwnerBootstrap(in OwnerBootstrapInput) error {
 	phone := strings.TrimSpace(in.Phone)
 	switch {
@@ -87,41 +79,13 @@ func ValidateOwnerBootstrap(in OwnerBootstrapInput) error {
 			"el teléfono del Owner debe ser solo dígitos, con un '+' opcional adelante y entre 8 y 15 dígitos: es la identidad con la que los canales lo resuelven, y se guarda tal cual.")
 	}
 
-	email := strings.TrimSpace(in.Email)
-	switch {
-	case email == "":
-		return newSemanticError(CodeInvalidOwner,
-			"indicá el email del Owner: es el identificador con el que va a entrar al panel.")
-	case utf8.RuneCountInString(email) > ownerMaxEmailLen:
-		return newSemanticError(CodeInvalidOwner,
-			"el email del Owner es demasiado largo.")
-	case strings.ContainsAny(email, " \t\r\n"):
-		return newSemanticError(CodeInvalidOwner,
-			"el email del Owner no puede tener espacios.")
-	case strings.Count(email, "@") != 1:
-		return newSemanticError(CodeInvalidOwner,
-			"el email del Owner no es válido: escribí una dirección con una sola arroba.")
-	default:
-		parts := strings.SplitN(email, "@", 2)
-		if parts[0] == "" || parts[1] == "" {
-			return newSemanticError(CodeInvalidOwner,
-				"el email del Owner no es válido: faltan la parte anterior o la posterior a la arroba.")
-		}
+	if err := validateAccountEmail(in.Email, "del Owner", CodeInvalidOwner); err != nil {
+		return err
 	}
-
-	switch {
-	case in.Password == "":
-		return newSemanticError(CodeInvalidOwner,
-			"la contraseña del Owner no puede estar vacía.")
-	case len(in.Password) > auth.MaxPasswordLen:
-		return newSemanticError(CodeInvalidOwner,
-			fmt.Sprintf("la contraseña del Owner no puede superar %d caracteres.", auth.MaxPasswordLen))
-	case utf8.RuneCountInString(in.Password) < ownerMinPasswordLen:
-		return newSemanticError(CodeInvalidOwner,
-			fmt.Sprintf("la contraseña del Owner necesita al menos %d caracteres: es la única credencial de la instalación.", ownerMinPasswordLen))
-	}
-
-	return nil
+	// The Owner's password is the ONE credential of the installation, so the shared floor is
+	// justified in its own sentence here and nowhere else.
+	return validateAccountPassword(in.Password, "del Owner",
+		"es la única credencial de la instalación", CodeInvalidOwner)
 }
 
 // Create validates the input, hashes the password and writes the account.

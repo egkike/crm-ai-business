@@ -166,6 +166,36 @@ const (
 	CodeOwnerAlreadyExists ErrorCode = "owner_already_exists"
 )
 
+// The internal-accounts write codes (F4 T6 S3b, RF16: "staff (roles, `is_bookable`)"). They are
+// born here for the reason the alert codes above give: what they reject is the CONFIGURATION CALL,
+// not an invariant an entity could phrase — accounts have no Validate, the schema's CHECKs and
+// indexes are their invariants, and the use case is the layer that turns one into a sentence.
+const (
+	// CodeInvalidInternalAccount: a field of the account form is empty, out of range or of the wrong
+	// shape, including a role outside the internal vocabulary.
+	CodeInvalidInternalAccount ErrorCode = "invalid_internal_account"
+
+	// CodeLastOwnerProtected: the edit would leave the business without an owner. It has its own
+	// code because it has its own next step — the person must pick another row — while the other
+	// rejections are fixed by retyping a field.
+	CodeLastOwnerProtected ErrorCode = "last_owner_protected"
+)
+
+// The business profile's codes (F4 T6 S5, RF16: "perfil del negocio y canales"). Like the internal-account
+// codes above, they are born here because what they reject is the CONFIGURATION CALL — business_profile has
+// no Validate, the schema's CHECKs are the invariants of the row, and the use case is the layer that turns one
+// into a sentence.
+const (
+	// CodeInvalidBusinessProfile: a field of one section is empty, out of range, of the wrong shape, or
+	// contradicts another field of the same section (a lone coordinate, a half-filled social link).
+	CodeInvalidBusinessProfile ErrorCode = "invalid_business_profile"
+
+	// CodeBusinessProfileNotConfigured: the write targets a profile the installation does not have yet. It is
+	// its own code because it has its own next step — complete the identity section first, which is the one
+	// that creates the row — while the other rejections are fixed by retyping a field.
+	CodeBusinessProfileNotConfigured ErrorCode = "business_profile_not_configured"
+)
+
 // The board's assignment codes (F4 T4 S4, contract B2). They are here with the rest of the
 // codes because a code is the machine-readable class a transport branches on, and a code
 // declared next to the sentence that happens to use it first is a code the next transport

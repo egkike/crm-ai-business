@@ -531,6 +531,31 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+	// The internal-accounts read of the panel (F4 T6 S3a): ONE adapter answers the two reads the
+	// settings need — RF16's team listing and the narrow name read the board renders instead of an
+	// account UUID — because both read the same table with the same identity columns. The listing's
+	// use case re-asserts its Owner/Admin rule; the name read is the narrow one every internal role's
+	// board consumes, and it cannot enumerate.
+	accountsRepo, err := repository.NewAccountsRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	accountsAdmin, err := usecase.NewAccountsAdmin(accountsRepo, accountsRepo)
+	if err != nil {
+		return app{}, err
+	}
+	// El perfil del negocio (F4 T6 S5, RF16): la lectura de la fila única de business_profile y sus tres
+	// escrituras POR SECCIÓN. El adaptador es propio y no un método de BookingsRepo —esa pieza es de las
+	// reservas de RF10 y comparte la fila, no las reglas—, y el caso de uso re-afirma la regla de rol y
+	// valida cada sección antes de escribir.
+	profileRepo, err := repository.NewProfileRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	businessProfile, err := usecase.NewBusinessProfileAdmin(profileRepo)
+	if err != nil {
+		return app{}, err
+	}
 	// The compiled design layer, embedded in the binary. A tree without a build is a valid
 	// development state (documents render without a stylesheet); an AMBIGUOUS asset set —
 	// more than one CSS bundle, which is a half-published dist — refuses the start here.
@@ -556,6 +581,9 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			// role of a panel request is read from the rows on every request (RF13).
 			Accounts: ticketsRepo,
 			Areas:    areas,
+			// The assignee column shows a person, not a UUID: the narrow read answers names for
+			// the accounts the page already names, and an account no row carries stays as its id.
+			AssigneeNames: accountsRepo,
 		},
 		// The workflow editor (F4 T5). The three use cases are the ones the MCP tools already
 		// use: a second set would be a second wiring of the same reads and of the same save. The
@@ -565,6 +593,40 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			Config: getWorkflowConfig,
 			Types:  listTicketTypes,
 			Save:   saveWorkflowConfig,
+		},
+		// Los settings del negocio (F4 T6). La pantalla del catálogo reusa los tres casos de uso de
+		// RF4 que los tools MCP ya usan: la misma decisión, alcanzada desde dos adaptadores, con su
+		// re-afirmación de rol dentro del caso de uso intacta. La pantalla de áreas (S2) reusa el
+		// `areaAdmin` que los tools MCP de RF7 ya tienen: construir un segundo sería cablear dos
+		// veces los mismos puertos y la misma regla de permiso.
+		Settings: &web.SettingsDependencies{
+			CatalogSearch: searchCatalog,
+			CatalogCreate: createCatalogItem,
+			CatalogUpdate: updateCatalogItem,
+			AreaList:      areaAdmin,
+			AreaCreate:    areaAdmin,
+			AreaRename:    areaAdmin,
+			AreaDelete:    areaAdmin,
+			// La pantalla del equipo (S3a/S3b) lee las cuentas internas y las escribe con su propio caso de
+			// uso: son sus reglas, con la de rol re-afirmada adentro, y el alta hashea la contraseña con el
+			// mismo helper del bootstrap del Owner.
+			InternalAccounts:      accountsAdmin,
+			InternalAccountCreate: accountsAdmin,
+			InternalAccountUpdate: accountsAdmin,
+			// La pantalla de horarios (S4) reusa el `scheduleAdmin` que los tools MCP de RF10 ya tienen: la
+			// semana se valida y se escribe como un solo agregado dentro del caso de uso, y el panel no decide
+			// ninguna regla de disponibilidad ni de rol.
+			ScheduleRead:            scheduleAdmin,
+			ScheduleSet:             scheduleAdmin,
+			ScheduleExceptionAdd:    scheduleAdmin,
+			ScheduleExceptionRemove: scheduleAdmin,
+			// El perfil del negocio (S5) es una pantalla de lectura y TRES formularios —datos y canales,
+			// dirección, fidelización—: un mismo caso de uso responde los cuatro puertos, porque una sola
+			// instancia posee la validación de las tres secciones y la regla de quién escribe.
+			ProfileRead:     businessProfile,
+			ProfileIdentity: businessProfile,
+			ProfileAddress:  businessProfile,
+			ProfileLoyalty:  businessProfile,
 		},
 	})
 	if err != nil {

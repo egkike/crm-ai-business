@@ -6,8 +6,10 @@
 // Scope: the transport of C2 — the login page and its POST (C3's states, C4's order), logout,
 // the CSRF verification of C6, the Spanish refusals — plus the board of B1 (one document at
 // `/`, four POSTs per ticket, and the single-ticket document at `/tickets/{id}` of S4), the
-// workflow editor (`/workflows`: its document and its save) and the settings screens the next
-// slices add here.
+// workflow editor (`/workflows`: its document and its save), the catalog screen of the business
+// settings (`/settings/catalogo`: its list and search, and the form that creates and edits one
+// item), the areas screen (`/settings/areas`), the team screen (`/settings/staff`: the listing and
+// the two writes that create and edit an account) and the settings screens the next slices add here.
 //
 // The use cases those verbs need are wired at composition (C8 item 7): a missing dependency
 // must refuse to start with a Spanish message, never panic on the first form submission.
@@ -51,6 +53,14 @@ const (
 	msgNotFound         = "no encontramos esa página."
 	msgMethodNotAllowed = "esta página no acepta ese método; los cambios se envían con el formulario."
 	msgInternal         = "no pudimos completar la operación. volvé a intentar."
+
+	// msgUnknownAction answers a POST whose hidden `accion` field names no action of the route. It
+	// is NOT a method problem — the verb is the one the route accepts — so the answer is the
+	// document itself (200) with this sentence and nothing executed, and the 405 stays for a verb
+	// the route does not accept. The two pages that dispatch on `accion` (the catalog screen and
+	// the workflow editor) share this one sentence (advisory R2-001 of review-7b3bf86d7f351168, and
+	// T5's R3-001): the same situation reads the same way in both.
+	msgUnknownAction = "el formulario no dice qué acción querés hacer; volvé a enviarlo con uno de sus botones."
 )
 
 // LoginAuthenticator is the login use case as this transport needs it: one call per
@@ -118,6 +128,13 @@ type Dependencies struct {
 	// transport file is the one owner of that rationale.
 	Workflow *WorkflowDependencies
 
+	// Settings is the business settings surface (T6 of odd/tasks/internal-panel.md). One value for
+	// the whole surface, validated together, and extended by each of its slices: S1 wires the
+	// catalog's three use cases, S2 the four of the areas, S3a/S3b the team's read and its two writes,
+	// and S4 the four of the schedules (SettingsDependencies, settings.go). The screens that follow add
+	// their own ports to the same struct instead of one field per screen here.
+	Settings *SettingsDependencies
+
 	// MintCSRF mints the token that ROTATES the double-submit after an authenticated login
 	// (C6). It is an injectable seam, not a configuration knob: crypto/rand cannot be asked to
 	// fail, and the failure of exactly this mint is the one that must be provable — the
@@ -163,11 +180,16 @@ func NewHandler(deps Dependencies) (*Handler, error) {
 		return nil, errors.New("panel web: se requieren los casos de uso del board de tickets")
 	case deps.Workflow == nil:
 		return nil, errors.New("panel web: se requieren los casos de uso del editor de workflows")
+	case deps.Settings == nil:
+		return nil, errors.New("panel web: se requieren los casos de uso de los settings del negocio")
 	}
 	if err := deps.Board.validate(); err != nil {
 		return nil, err
 	}
 	if err := deps.Workflow.validate(); err != nil {
+		return nil, err
+	}
+	if err := deps.Settings.validate(); err != nil {
 		return nil, err
 	}
 
@@ -218,6 +240,29 @@ func (h *Handler) routes() *http.ServeMux {
 	// the login's is — a refusal must be Spanish, and it must name both methods the route
 	// accepts.
 	mux.Handle(pathWorkflows, h.withSession(h.handleWorkflows))
+
+	// T6's catalog screen (S1): ONE route, two methods — its document (GET) and the save of one item
+	// (POST) — and the method is decided inside the handler, for the same reason the editor's is.
+	mux.Handle(pathSettingsCatalog, h.withSession(h.handleSettingsCatalog))
+
+	// T6's areas screen (S2): one route, two methods as well — its document (GET) and the single
+	// dispatcher of its four actions (POST), for the same reason.
+	mux.Handle(pathSettingsAreas, h.withSession(h.handleSettingsAreas))
+
+	// T6's team screen (S3a/S3b): ONE route and two methods — the listing of the internal accounts,
+	// and the dispatcher of its two writes (create an account with a password, edit one account's role,
+	// flags and buffer). The method is decided inside the handler, as on every other settings route.
+	mux.Handle(pathSettingsStaff, h.withSession(h.handleSettingsStaff))
+
+	// T6's business profile (S5): ONE route and two methods — the three sections of the profile (identity and
+	// channels, address, loyalty) and the dispatcher of the save of ONE of them. The method is decided inside
+	// the handler, as on every other settings route.
+	mux.Handle(pathSettingsProfile, h.withSession(h.handleSettingsProfile))
+
+	// T6's schedules screen (S4): ONE route and two methods — the calendar of one bookable account, and the
+	// dispatcher of its three writes (the whole week, one exception, the removal of one exception). The
+	// method is decided inside the handler, as on every other settings route.
+	mux.Handle(pathSettingsSchedules, h.withSession(h.handleSettingsSchedules))
 
 	mux.Handle("/", h.withSession(h.handleDocument))
 	return mux
@@ -367,6 +412,29 @@ type pageData struct {
 	// transitions the server offers for it, and the filters of the board view it was opened from.
 	// It is nil for every other document.
 	Ticket *ticketView
+
+	// Catalog is the state of the catalog screen (T6 S1): the search it was read with, the items it
+	// lists, and the form of the item it edits. It is nil for every other document.
+	Catalog *catalogView
+
+	// Areas is the state of the areas screen (T6 S2): the areas it lists with their staff, the form
+	// that creates one, the row form that renames one and the confirmation of a delete. It is nil
+	// for every other document.
+	Areas *areasView
+
+	// Staff is the state of the team screen (T6 S3a's read, S3b's writes): the internal accounts it lists
+	// with their role, their active and bookable flags and their buffer, plus the state of the account
+	// being created. It is nil for every other document.
+	Staff *staffView
+
+	// Schedules is the state of the schedules screen (T6 S4): the bookable accounts it offers, the calendar
+	// of the one it shows, and the state of the exception being added. It is nil for every other document.
+	Schedules *schedulesView
+
+	// Profile is the state of the business profile screen (T6 S5): its three sections — identity and
+	// channels, address, loyalty — with the text each form holds, or the one a refused submission typed.
+	// It is nil for every other document.
+	Profile *profileView
 
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix

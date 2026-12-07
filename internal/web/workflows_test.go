@@ -167,6 +167,7 @@ func buildWorkflowPanelWithStanding(t *testing.T, sessions *stubSessions, workfl
 		Assets:   Assets{},
 		Board:    board,
 		Workflow: workflow,
+		Settings: panelSettingsFakes(),
 	})
 }
 
@@ -1431,9 +1432,10 @@ func TestWorkflowsEditorRefusesAnOversizedRebuild(t *testing.T) {
 	})
 }
 
-// TestWorkflowsEditorRefusesAnUnknownAction pins the dispatcher's refusal: a POST that names no
-// action — or one this route does not have — is the panel's Spanish 405, never a save that happens
-// because the field was missing.
+// TestWorkflowsEditorRefusesAnUnknownAction pins the dispatcher's refusal: a POST that names no action
+// — or one this route does not have — is a malformed submission, NOT a method problem. It answers the
+// document (200) with the panel's sentence, executes and reads nothing, and the 405 is reserved for a
+// verb the route does not accept (T5's open R3-001).
 func TestWorkflowsEditorRefusesAnUnknownAction(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -1453,14 +1455,14 @@ func TestWorkflowsEditorRefusesAnUnknownAction(t *testing.T) {
 
 			rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
 
-			if rec.Code != http.StatusMethodNotAllowed {
-				t.Fatalf("POST %s = %d, se espera 405", tc.name, rec.Code)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST %s = %d, se espera 200 con la frase del panel", tc.name, rec.Code)
 			}
-			if got := rec.Header().Get("Allow"); got != "POST" {
-				t.Fatalf("Allow = %q, se espera %q", got, "POST")
+			if got := rec.Header().Get("Allow"); got != "" {
+				t.Fatalf("Allow = %q, se espera vacío: el verbo es el que la ruta acepta", got)
 			}
-			if !strings.Contains(rec.Body.String(), msgMethodNotAllowed) {
-				t.Fatalf("el 405 no es el documento en español: %s", rec.Body.String())
+			if !strings.Contains(rec.Body.String(), msgUnknownAction) {
+				t.Fatalf("el documento no dice %q: %s", msgUnknownAction, rec.Body.String())
 			}
 			if len(save.inputs) != 0 || types.calls != 0 || len(config.types) != 0 {
 				t.Fatalf("un POST sin acción alcanzó casos de uso: save=%v tipos=%d config=%v",
@@ -1601,6 +1603,7 @@ func TestNewHandlerRefusesAnIncompleteWorkflowSurface(t *testing.T) {
 				Assets:   Assets{},
 				Board:    panelBoardFakes(),
 				Workflow: workflow,
+				Settings: panelSettingsFakes(),
 			})
 			if err == nil {
 				t.Fatal("NewHandler() = nil error, se espera el rechazo fail-closed")
@@ -1615,6 +1618,7 @@ func TestNewHandlerRefusesAnIncompleteWorkflowSurface(t *testing.T) {
 			Lockout:  stubLockout{},
 			Assets:   Assets{},
 			Board:    panelBoardFakes(),
+			Settings: panelSettingsFakes(),
 		})
 		if err == nil {
 			t.Fatal("NewHandler() = nil error, se espera el rechazo de un panel sin editor de workflows")

@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Perfil del negocio · Panel interno</title>
+  {{if .Stylesheet}}<link rel="stylesheet" href="{{.Stylesheet}}">{{end}}
+</head>
+<body>
+  <main class="board">
+    <header class="board-header">
+      <h1 class="board-title">Perfil del negocio</h1>
+      <p class="board-meta">Los datos que Hermes comparte con un cliente que los pide: cómo se llama el negocio, cómo contactarlo, dónde está y cada cuántos días recordar a un cliente inactivo. Se guarda por secciones: si una se rechaza, las otras quedan como estaban.</p>
+    </header>
+
+    <!-- B5: el aviso de una sola vez. El texto lo escribió el servidor —la confirmación de una
+         operación, o el aviso de sesión vencida— y esta misma respuesta borra la cookie, así la
+         próxima carga ya no lo ve. Nunca se ecoa un valor del request. -->
+    {{if .Flash}}<div class="form-error" role="alert"><p>{{.Flash}}</p></div>{{end}}
+
+    <!-- El aviso que ESTA respuesta acaba de producir: la sentencia del caso de uso que rechazó la
+         sección, el envío que no dice qué acción es, o el de una forma que este transporte no pudo
+         leer. Esta página no la reescribe nunca. -->
+    {{if .Alert}}<div class="form-error" role="alert"><p>{{.Alert}}</p></div>{{end}}
+
+    <!-- El aviso de la lectura que el caso de uso rechazó. La sentencia es del servidor. -->
+    {{if .Profile.Notice}}<div class="form-error" role="alert"><p>{{.Profile.Notice}}</p></div>{{end}}
+
+    <!-- La fila del perfil no existe todavía: la sección de datos y canales es la que la crea, y el
+         documento lo dice en vez de presentar campos vacíos como si fueran valores guardados. -->
+    {{if not .Profile.Configured}}<p class="card-meta">El perfil del negocio todavía no está configurado. La sección de datos y canales es la que lo crea; después podés completar la dirección y el umbral de fidelización.</p>{{end}}
+
+    <!-- Solo el Owner configura el perfil (PRD §4.1). El admin lo lee, y la página se lo dice en vez de
+         ofrecerle un formulario que el caso de uso le va a rechazar. -->
+    {{if not .Profile.CanEdit}}<p class="card-meta">Solo el Owner configura el perfil del negocio: con tu rol podés leerlo.</p>{{end}}
+
+    <!-- Sección 1: datos y canales. Es la que crea la fila del perfil, porque el nombre es la única
+         columna obligatoria de la tabla. -->
+    <section class="profile-section" aria-labelledby="perfil-datos-title">
+      <h2 class="board-section-title" id="perfil-datos-title">Datos y canales</h2>
+
+      {{if .Profile.CanEdit}}
+      <form method="post" action="/settings/perfil" class="board-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <div class="catalog-form-grid">
+          <div class="field">
+            <label for="perfil-nombre">Nombre del negocio</label>
+            <input id="perfil-nombre" name="nombre" type="text" maxlength="120" value="{{.Profile.Identity.Name}}" required>
+            <span class="help">El nombre con el que Hermes presenta al negocio.</span>
+          </div>
+          <div class="field">
+            <label for="perfil-telefono">Teléfono</label>
+            <input id="perfil-telefono" name="telefono" type="text" maxlength="40" value="{{.Profile.Identity.Phone}}" autocomplete="off">
+            <span class="help">El número al que el cliente puede llamar, distinto del de WhatsApp del canal. Dejalo vacío si no querés publicarlo.</span>
+          </div>
+          <div class="field">
+            <label for="perfil-email">Email</label>
+            <input id="perfil-email" name="email" type="text" maxlength="320" value="{{.Profile.Identity.Email}}" autocomplete="off">
+            <span class="help">La dirección que Hermes da a un cliente que quiere escribir. Opcional.</span>
+          </div>
+          <div class="field">
+            <label for="perfil-sitio">Sitio web</label>
+            <input id="perfil-sitio" name="sitio_web" type="text" maxlength="500" value="{{.Profile.Identity.WebsiteURL}}" autocomplete="off">
+            <span class="help">El enlace completo, con http:// o https://. Opcional.</span>
+          </div>
+          <div class="field">
+            <label for="perfil-tienda">Tienda online</label>
+            <input id="perfil-tienda" name="tienda_online" type="text" maxlength="500" value="{{.Profile.Identity.OnlineStoreURL}}" autocomplete="off">
+            <span class="help">Dónde comprar online cuando el negocio no vende en el local; Hermes la ofrece como respaldo. Opcional.</span>
+          </div>
+        </div>
+
+        <div class="field profile-field">
+          <label for="perfil-descripcion">Descripción</label>
+          <textarea id="perfil-descripcion" name="detalle" rows="3" maxlength="2000">{{.Profile.Identity.Description}}</textarea>
+          <span class="help">Qué hace el negocio, en una o dos frases: es lo que Hermes contesta cuando un cliente pregunta a qué se dedican.</span>
+        </div>
+
+        <!-- Las redes sociales: una fila por red, con el nombre de la red y su enlace. La última fila
+             siempre está vacía para agregar una red nueva sin script; una fila con un solo lado
+             completo se rechaza en vez de guardarse a medias. -->
+        <fieldset class="profile-links">
+          <legend>Redes sociales</legend>
+          {{range $index, $link := .Profile.Identity.Links}}
+          <div class="profile-link-row">
+            <div class="field">
+              <label for="perfil-red-{{$index}}">Red</label>
+              <input id="perfil-red-{{$index}}" name="red" type="text" maxlength="32" value="{{$link.Network}}" placeholder="instagram" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="perfil-red-url-{{$index}}">Enlace</label>
+              <input id="perfil-red-url-{{$index}}" name="red_url" type="text" maxlength="500" value="{{$link.URL}}" placeholder="https://instagram.com/…" autocomplete="off">
+            </div>
+          </div>
+          {{end}}
+          <span class="help">El nombre de la red va en minúsculas (instagram, facebook, whatsapp) y el enlace completo, con http:// o https://. Dejá una fila vacía al final; para quitar una red, vaciá sus dos campos.</span>
+        </fieldset>
+
+        <button type="submit" name="accion" value="identidad" class="button-primary">Guardar datos y canales</button>
+      </form>
+      {{else}}
+      <dl class="profile-readonly">
+        <dt>Nombre</dt><dd>{{if .Profile.Identity.Name}}{{.Profile.Identity.Name}}{{else}}sin configurar{{end}}</dd>
+        <dt>Descripción</dt><dd>{{if .Profile.Identity.Description}}{{.Profile.Identity.Description}}{{else}}sin configurar{{end}}</dd>
+        <dt>Teléfono</dt><dd>{{if .Profile.Identity.Phone}}{{.Profile.Identity.Phone}}{{else}}sin publicar{{end}}</dd>
+        <dt>Email</dt><dd>{{if .Profile.Identity.Email}}{{.Profile.Identity.Email}}{{else}}sin publicar{{end}}</dd>
+        <dt>Sitio web</dt><dd>{{if .Profile.Identity.WebsiteURL}}{{.Profile.Identity.WebsiteURL}}{{else}}sin publicar{{end}}</dd>
+        <dt>Tienda online</dt><dd>{{if .Profile.Identity.OnlineStoreURL}}{{.Profile.Identity.OnlineStoreURL}}{{else}}sin publicar{{end}}</dd>
+        <dt>Redes sociales</dt>
+        <dd>{{if .Profile.Identity.Links}}<ul class="profile-link-list">{{range .Profile.Identity.Links}}{{if .Network}}<li>{{.Network}}: {{.URL}}</li>{{end}}{{end}}</ul>{{else}}sin publicar{{end}}</dd>
+      </dl>
+      {{end}}
+    </section>
+
+    <!-- Sección 2: la dirección. Las coordenadas van juntas o no van, y necesitan una dirección: esa
+         regla la decide el caso de uso, no el formulario. -->
+    <section class="profile-section" aria-labelledby="perfil-direccion-title">
+      <h2 class="board-section-title" id="perfil-direccion-title">Dirección</h2>
+
+      {{if .Profile.CanEdit}}
+      <form method="post" action="/settings/perfil" class="board-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <div class="field">
+          <label for="perfil-direccion">Dirección</label>
+          <input id="perfil-direccion" name="direccion" type="text" maxlength="500" value="{{.Profile.Address.Address}}" autocomplete="off">
+          <span class="help">Dónde está el negocio, tal como se le dice a un cliente que va en camino. Dejala vacía si no querés publicarla.</span>
+        </div>
+        <div class="catalog-form-grid">
+          <div class="field">
+            <label for="perfil-lat">Latitud</label>
+            <input id="perfil-lat" name="lat" type="text" inputmode="decimal" value="{{.Profile.Address.Lat}}" placeholder="-34.6037" autocomplete="off">
+            <span class="help">Opcional, con punto decimal. Sólo tiene sentido junto con la longitud y la dirección.</span>
+          </div>
+          <div class="field">
+            <label for="perfil-lng">Longitud</label>
+            <input id="perfil-lng" name="lng" type="text" inputmode="decimal" value="{{.Profile.Address.Lng}}" placeholder="-58.3816" autocomplete="off">
+            <span class="help">Opcional, con punto decimal.</span>
+          </div>
+        </div>
+        <div class="field">
+          <label for="perfil-mapa">Enlace del mapa</label>
+          <input id="perfil-mapa" name="mapa_url" type="text" maxlength="500" value="{{.Profile.Address.MapsURL}}" autocomplete="off">
+          <span class="help">El enlace completo al lugar en un servicio de mapas, con http:// o https://. Opcional.</span>
+        </div>
+        <button type="submit" name="accion" value="direccion" class="button-primary">Guardar dirección</button>
+      </form>
+      {{else}}
+      <dl class="profile-readonly">
+        <dt>Dirección</dt><dd>{{if .Profile.Address.Address}}{{.Profile.Address.Address}}{{else}}sin publicar{{end}}</dd>
+        <dt>Coordenadas</dt><dd>{{if and .Profile.Address.Lat .Profile.Address.Lng}}{{.Profile.Address.Lat}}, {{.Profile.Address.Lng}}{{else}}sin publicar{{end}}</dd>
+        <dt>Enlace del mapa</dt><dd>{{if .Profile.Address.MapsURL}}{{.Profile.Address.MapsURL}}{{else}}sin publicar{{end}}</dd>
+      </dl>
+      {{end}}
+    </section>
+
+    <!-- Sección 3: la fidelización. El único umbral que este slice expone es el de inactividad
+         (RF12); el de seguimiento de leads no se muestra porque todavía no hay alerta que lo aplique. -->
+    <section class="profile-section" aria-labelledby="perfil-fidelidad-title">
+      <h2 class="board-section-title" id="perfil-fidelidad-title">Fidelización</h2>
+
+      {{if .Profile.CanEdit}}
+      <form method="post" action="/settings/perfil" class="board-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <div class="field">
+          <label for="perfil-dias">Recordatorio de inactividad</label>
+          <input id="perfil-dias" name="dias_inactividad" type="text" inputmode="numeric" value="{{.Profile.Loyalty.InactivityDays}}" placeholder="30" autocomplete="off">
+          <span class="help">Cada cuántos días sin actividad de un cliente se genera un recordatorio. Se envía una sola vez hasta que el cliente vuelva a tener actividad. Dejalo vacío para no enviar recordatorios.</span>
+        </div>
+        <button type="submit" name="accion" value="fidelidad" class="button-primary">Guardar umbral</button>
+      </form>
+      {{else}}
+      <dl class="profile-readonly">
+        <dt>Recordatorio de inactividad</dt><dd>{{if .Profile.Loyalty.InactivityDays}}cada {{.Profile.Loyalty.InactivityDays}} días sin actividad{{else}}sin configurar{{end}}</dd>
+      </dl>
+      {{end}}
+    </section>
+  </main>
+</body>
+</html>

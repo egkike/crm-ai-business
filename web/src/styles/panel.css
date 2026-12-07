@@ -298,6 +298,357 @@ a {
     font-size: var(--text-meta);
     font-variant-numeric: tabular-nums;
   }
+
+  /* Catálogo de los settings (T6 S1). Las clases son propias de esta pantalla y no tocan la
+     familia .board*: el board y el editor de workflows conservan su aspecto actual. El texto
+     opcional largo (descripción, casos de uso, limitaciones) es un textarea, y su control se
+     viste acá —con el mismo borde, radio y tipografía que .field input— en vez de extender
+     .field, que también renderiza el selector del editor y cambiaría esa pantalla. */
+  .catalog-item-name {
+    display: block;
+    font-weight: var(--weight-strong);
+  }
+
+  .catalog-item-meta {
+    display: block;
+    margin-top: var(--space-1);
+    color: var(--muted);
+    font-size: var(--text-meta);
+    line-height: var(--leading-label);
+  }
+
+  .catalog-item-price {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .catalog-field textarea {
+    width: 100%;
+    padding: var(--space-3) var(--space-4);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    resize: vertical;
+  }
+
+  /* Dos o tres campos cortos por fila, sin media query: la grilla se reacomoda sola en el ancho
+     en que dos columnas dejan de entrar. El ritmo vertical lo sigue poniendo .field. */
+  .catalog-form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    column-gap: var(--space-5);
+  }
+
+  .catalog-form-section {
+    margin-top: var(--space-6);
+    padding-top: var(--space-5);
+    border-top: var(--border-surface);
+  }
+
+  /* Áreas de los settings (T6 S2). Clases propias de esta pantalla, igual que las del catálogo: no
+     se cambia el estilo de ninguna página ya entregada. El nombre del área lleva el peso fuerte; la
+     membresía, el tamaño meta y el color --muted del sistema, sin sombras ni colores nuevos. */
+  .area-name {
+    display: block;
+    font-weight: var(--weight-strong);
+  }
+
+  .area-members {
+    display: block;
+    color: var(--muted);
+    font-size: var(--text-meta);
+    line-height: var(--leading-label);
+  }
+
+  /* Equipo de los settings (T6 S3a). La misma forma que .area-name + .area-members: el nombre de la
+     persona lleva el peso fuerte y la identidad de la cuenta, debajo, el tamaño meta del sistema. */
+  .staff-name {
+    display: block;
+    font-weight: var(--weight-strong);
+  }
+
+  /* Las dos acciones de una fila: el formulario de renombrado y el de eliminación. Se reacomodan
+     solos cuando el ancho de la celda deja de alcanzar, sin media query. */
+  .area-row-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    margin: 0 0 var(--space-2);
+  }
+
+  .area-row-label {
+    color: var(--muted);
+    font-size: var(--text-meta);
+  }
+
+  /* El campo del renombrado vive dentro de una celda, así que no extiende .field (que ocupa todo el
+     ancho): mismo borde, radio y tipografía, con un ancho acotado. */
+  .area-row-form input {
+    min-width: 140px;
+    max-width: 220px;
+    padding: var(--space-1) var(--space-2);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+  }
+
+  .area-row-form button {
+    padding: var(--space-2) var(--space-3);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  /* La eliminación es la única acción destructiva del panel: usa el par de peligro del sistema, y
+     nunca el botón primario de un guardado. */
+  .area-danger-button {
+    border: 1px solid var(--danger);
+    background: var(--danger-bg);
+    color: var(--danger);
+    font-weight: var(--weight-strong);
+  }
+
+  /* La confirmación de la eliminación: el primer POST no ejecutó nada, así que la página la muestra
+     con el aviso del sistema en vez de con el error de un rechazo. */
+  .area-confirm {
+    margin: var(--space-6) 0;
+    padding: var(--space-4) var(--space-5);
+    border: 1px solid var(--warn);
+    border-left: 3px solid var(--warn);
+    border-radius: var(--radius);
+    background: var(--warn-bg);
+  }
+
+  .area-confirm p {
+    margin: 0 0 var(--space-3);
+    font-size: var(--text-label);
+  }
+
+  .area-form-section {
+    margin-top: var(--space-6);
+    padding-top: var(--space-5);
+    border-top: var(--border-surface);
+  }
+
+  /* El formulario de una fila del equipo (T6 S3b). Misma forma que .area-row-form — se reacomoda solo
+     cuando el ancho de la celda deja de alcanzar, sin media query — con los dos controles nuevos del
+     sistema (select) además del campo de texto. Clases propias: ninguna página ya entregada se
+     reestiliza. */
+  .staff-row-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    margin: 0 0 var(--space-2);
+  }
+
+  .staff-row-label {
+    color: var(--muted);
+    font-size: var(--text-meta);
+  }
+
+  /* El campo y los dos selects de la fila viven dentro de una celda, así que no extienden .field (que
+     ocupa todo el ancho): mismo borde, radio y tipografía, con un ancho acotado. */
+  .staff-row-form input,
+  .staff-row-form select {
+    min-width: 120px;
+    max-width: 220px;
+    padding: var(--space-1) var(--space-2);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+  }
+
+  .staff-row-form button {
+    padding: var(--space-2) var(--space-3);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  /* El alta de una cuenta: la misma separación que .area-form-section, para que la pantalla se lea
+     de arriba abajo — el equipo, y después la forma de sumar a alguien. */
+  .staff-form-section {
+    margin-top: var(--space-6);
+    padding-top: var(--space-5);
+    border-top: var(--border-surface);
+  }
+
+  .staff-form-section .field select {
+    width: 100%;
+    padding: var(--space-3) var(--space-4);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+  }
+
+  /* Horarios de los settings (T6 S4). Clases propias de esta pantalla, igual que las del catálogo,
+     las áreas y el equipo: ninguna página ya entregada se reestiliza. El selector de persona es una
+     fila de enlaces —elegir es un GET, así que la pantalla no necesita script— y el día que se
+     repite en la tabla se lee con el peso fuerte y sin color nuevo. */
+  .schedules-staff {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin: var(--space-4) 0 var(--space-3);
+  }
+
+  .schedules-staff-link {
+    padding: var(--space-1) var(--space-3);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    color: var(--ink);
+    text-decoration: none;
+  }
+
+  .schedules-staff-link-current {
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: var(--weight-strong);
+  }
+
+  .schedules-selected,
+  .schedules-buffer {
+    font-weight: var(--weight-strong);
+  }
+
+  .schedules-week {
+    margin-top: var(--space-6);
+  }
+
+  .schedules-week-form input {
+    width: 100%;
+    padding: var(--space-2) var(--space-3);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* La etiqueta de cada celda se lee en la fila y no se repite en la cabecera: cada tramo tiene su
+     propio "abre" y "cierra", y un lector de pantalla recorre el par sin adivinar la columna. */
+  .schedules-cell-label {
+    display: block;
+    margin-bottom: var(--space-1);
+    color: var(--muted);
+    font-size: var(--text-meta);
+  }
+
+  .schedules-day {
+    text-align: left;
+    font-weight: var(--weight-strong);
+    white-space: nowrap;
+  }
+
+  .schedules-exceptions {
+    margin-top: var(--space-6);
+    padding-top: var(--space-5);
+    border-top: var(--border-surface);
+  }
+
+  .schedules-remove-form {
+    display: inline-flex;
+  }
+
+  .schedules-remove-form button {
+    padding: var(--space-1) var(--space-3);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .schedules-exception-form {
+    margin-top: var(--space-5);
+  }
+
+  /* Perfil del negocio (T6 S5). Clases propias de esta pantalla, como las del catálogo, las áreas y
+     los horarios: no se cambia el estilo de ninguna página ya entregada. La sección repite el bloque
+     de las otras pantallas de settings —separación y borde superior— porque separa secciones que se
+     guardan por separado, y la grilla de dos campos es la misma idea que la del catálogo. */
+  .profile-section {
+    margin-top: var(--space-6);
+    padding-top: var(--space-5);
+    border-top: var(--border-surface);
+  }
+
+  /* El texto largo del perfil (la descripción) es un textarea, y el campo se viste acá —con el mismo
+     borde, radio y tipografía que .field input— en vez de tocar la regla del textarea del catálogo,
+     que pertenece a una pantalla ya entregada. */
+  .profile-field textarea {
+    width: 100%;
+    padding: var(--space-3) var(--space-4);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    resize: vertical;
+  }
+
+  /* Las redes sociales son filas de dos campos (red y enlace). El fieldset no trae borde ni relleno
+     propios: la agrupación es semántica, y la jerarquía la pone el legend. */
+  .profile-links {
+    margin: 0 0 var(--space-5);
+    padding: 0;
+    border: 0;
+  }
+
+  .profile-links legend {
+    padding: 0;
+    font-size: var(--text-label);
+    font-weight: var(--weight-strong);
+    line-height: var(--leading-label);
+  }
+
+  .profile-link-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    column-gap: var(--space-5);
+  }
+
+  /* La lectura del Admin: la misma información sin formularios. Una lista de definiciones en dos
+     columnas, sin colores nuevos ni sombras. */
+  .profile-readonly {
+    display: grid;
+    grid-template-columns: minmax(160px, 220px) 1fr;
+    gap: var(--space-2) var(--space-5);
+    margin: 0;
+  }
+
+  .profile-readonly dt {
+    color: var(--muted);
+    font-size: var(--text-label);
+    line-height: var(--leading-label);
+  }
+
+  .profile-readonly dd {
+    margin: 0;
+  }
+
+  .profile-link-list {
+    margin: 0;
+    padding-left: var(--space-5);
+  }
 }
 
 @media (max-width: 880px) {

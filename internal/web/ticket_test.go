@@ -436,3 +436,50 @@ var errStubStore = stubStoreError("base rota")
 type stubStoreError string
 
 func (e stubStoreError) Error() string { return string(e) }
+
+// --- the assignee of the ticket (T6 S3a) -----------------------------------
+
+// TestTicketDetailRendersTheAssigneeName pins the same resolution on the single-ticket document: a
+// ticket assigned to somebody else shows that person's name, and an id the narrow read does not answer
+// keeps the id the page already had — never a blank cell and never a 500.
+func TestTicketDetailRendersTheAssigneeName(t *testing.T) {
+	const ticket = "11111111-1111-4111-8111-111111111111"
+
+	cases := []struct {
+		name string
+		// names is what the narrow read answers; nil is "no such account".
+		names map[string]string
+		// want is the text the Asignado row must show; keepID says that text IS the id, so the
+		// "never the UUID" assertion only applies when it is not.
+		want   string
+		keepID bool
+	}{
+		{name: "nombre resuelto", names: map[string]string{otherAccount: "Ana Pérez"}, want: "Ana Pérez"},
+		{name: "cuenta sin fila", names: nil, want: otherAccount, keepID: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			board := panelBoardFakes()
+			board.Detail = &stubBoardDetail{detail: offeredDetail(
+				oneTicket(ticket, "nuevo", otherAccount),
+				dto.BoardTransition{State: "atendido"},
+			)}
+			board.AssigneeNames = &stubAssigneeNames{names: tc.names}
+			panel := buildBoardPanel(t, signedIn(t), board)
+
+			rec := get(panel, "/tickets/"+ticket, "127.0.0.1:3002", boardCookies())
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /tickets/{id} = %d, se espera 200", rec.Code)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, tc.want) {
+				t.Fatalf("el detalle no muestra %q en la fila del asignado; el cuerpo es\n%s", tc.want, body)
+			}
+			if !tc.keepID && strings.Contains(body, otherAccount) {
+				t.Fatalf("el detalle todavía muestra el UUID del asignado; el cuerpo es\n%s", body)
+			}
+		})
+	}
+}

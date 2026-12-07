@@ -108,7 +108,7 @@
           <tr>
             <td class="board-state">{{.State}}</td>
             <td>{{if .AreaName}}{{.AreaName}}{{else}}sin área{{end}}</td>
-            <td>{{if .Unassigned}}sin asignar{{else if .IsMine}}vos{{else}}{{.AssigneeID}}{{end}}</td>
+            <td>{{if .Unassigned}}sin asignar{{else if .IsMine}}vos{{else if .AssigneeName}}{{.AssigneeName}}{{else}}{{.AssigneeID}}{{end}}</td>
             <td>{{if .DeadlineAt}}<time datetime="{{.DeadlineAt}}">{{.DeadlineAt}}</time>{{else}}sin vencimiento{{end}}</td>
             <td><time datetime="{{.UpdatedAt}}">{{.UpdatedAt}}</time></td>
             <td class="board-actions">
