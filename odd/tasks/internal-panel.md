@@ -1659,3 +1659,40 @@ build` OK, scan de identificadores prohibidos limpio y `go test -race ./...` ver
 Forma de entrega: el slice pesa ~1.400 líneas porque una pantalla no se entrega en trozos más chicos (form,
 compuerta, plantilla, rutas y cableado son una sola unidad observable); el issue viaja igual como **un PR
 por fase**, que es la decisión que el owner ya tomó en T6.
+
+**L53 — T7 cerrada: `merge_clients`, cinco slices y cinco receipts** (2026-12-07)
+
+La fusión existe de punta a punta. Cinco slices, cada uno con su receipt nativo aprobado y quemado:
+
+| Slice | Commit | Receipt | Tier / lens |
+|---|---|---|---|
+| S1 esquema | `dd9b0bb` | `review-e538d4a1773b77f7` | medium · reliability (mínima del provider) |
+| S2 adaptador + veredicto del verificador | `8a63c2e`, `cc5c47d` | `review-e29ff32fb3a04f2c` | **high** · risk (escalado ítem 1) |
+| S3 resolución | `50e5c82` | `review-1ef543ad11c71b1a` | medium · reliability (mínima del provider) |
+| S4 caso de uso | `6139950` | `review-d5aca419f38f7e90` | medium · reliability (mínima del provider) |
+| S5 panel | `ebcebab` | `review-73d75e1930b042b6` | **high** · risk (escalado ítem 2) |
+
+Lo que la fase dejó medido, para quien venga:
+
+- **El merge es soft y la resolución lo honra.** `merged_into` marca, la fila absorbida conserva todo, y
+  las dos sentencias del resolutor filtran las fusionadas. El pre-chequeo del alta tiene sus propias
+  sentencias (SQL byte-idéntico al anterior) porque su pregunta es otra: si el identificador está guardado.
+- **La transferencia de identificadores es condicional y visible.** Se mueve sólo si el sobreviviente no
+  tiene valor propio; si no, la fila absorbida lo conserva y la pantalla lo avisa. Es `R1-enabled-shadow`
+  cobrando forma, y el aviso se calcula donde se puede probar (el panel), no donde se adivina.
+- **El verificador independiente no encontró bloqueantes** y reprodujo las mutaciones del slice. Encontró
+  que la dirección del cliente queda varada: no se transfiere, por decisión de producto declarada, con
+  fila propia y dueño (S4 del panel).
+- **Tres advisories con linaje** (`review-e29ff32fb3a04f2c`, `review-1ef543ad11c71b1a`,
+  `review-73d75e1930b042b6`), todos con su fila; uno se refutó con evidencia (el runner de migraciones hace
+  imposible el escenario que planteaba) y los otros dos tienen dueño y forma de cierre.
+- **Un error propio que vale registro**: al transcribir un `collectBinding` en S5 corrompí dos bytes —
+  recordando un `baseTree` viejo y un token `--target` armado—, y la admisión lo rechazó sin mutar nada
+  (`collectBinding is missing or stale for current STATUS`). Es la regla 1 del runbook por tercera vez en
+  el proyecto: los bytes opacos se leen, no se componen.
+- **`lens_context_budget_exceeded` también puede ser el `--request-context`**: el provider paró S5 porque
+  el candidato cabía pero este documento no, y su propia continuación decía cómo seguir (mismo START sin
+  el archivo). No hizo falta abandonar nada.
+
+Pendiente de decisión de producto, en el backlog y ninguna bloquea: si la fusión debe transferir la
+dirección del cliente cuando el sobreviviente no tiene una.
