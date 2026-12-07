@@ -116,8 +116,8 @@ nunca son claves foráneas.)*
 | T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`). **Contrato fijado en `## Contrato — C1–C12`** (render, estados con sus mensajes exactos, orden del handler, cookie, CSRF, sliceo) | inline | `S-C1` `780d5b4` (#175), `S-C2` `495f641` (#177), `S-D` ver L26 — **cerrada** |
 | T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) y la **revisión PRD 1.15** (reescribe la frase de «único paso de terminal» de RF18 y corrige el typo «resuelvable», L8) | inline | **cerrada** — S1 `2face09`, S2 `1eb569a`, S3 `6ccd606`, S4 `817a909`, cierre L29 (#183) |
 | T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | **cerrada** — S1 `c4c420e`, S2 `1350f25`, S3 `c3c04ce`, S4 `a09aee8`, S5 `9badeca`, S6a `4b89d98`, S6b `397ea37`, cierre L31 (#184), squash `8d739cc` (#185) |
-| T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | — |
-| T6 | S4 | settings del negocio: perfil y canales, catálogo, staff (roles, `is_bookable`, horarios), áreas y umbral de fidelización; incluye la retry-safety de `CreateArea` (backlog `R4-002`, `odd/tasks/backlog.md:47`) | inline | — |
+| T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | **cerrada** — squash `84a1da7` (#189); slices y receipts en L35 |
+| T6 | S4 | settings del negocio: perfil y canales, catálogo, staff (roles, `is_bookable`, horarios), áreas y umbral de fidelización; incluye la retry-safety de `CreateArea` (backlog `R4-002`, `odd/tasks/backlog.md:47`) | inline | **cerrada** — squash `9ee49d5` (#191); nueve receipts y hallazgos en L36–L45 |
 | T7 | S8 | `merge_clients` desde el panel (Owner/Admin) con re-point transaccional de FKs, más el aviso de transferencia de identificadores que pide el advisory aceptado `R1-enabled-shadow` (`odd/tasks/backlog.md:39`) | inline | — |
 | T8 | S5 | reportes base de F4: dashboard operativo y tendencia semanal según L6; el export CSV/JSON queda en F5 como declara la prioridad del RF | inline | — |
 | T9 | S7 | docs (`docs/demo.md` §F4, `docs/pairing.md` con el `setup --create-owner` real) + DoD de F4 verificado end-to-end + cierre de la fase | inline | — |
@@ -1435,3 +1435,264 @@ cuatro cosas medidas: los dos eventos perdidos, los `startup_failure` con **cero
 apareció veinte minutos tarde y los dos runs que nunca fueron recogidos por un runner. Lección de método:
 consultar el estado *antes* de teorizar —a las 19:24 la página decía «All Systems Operational» porque el
 incidente todavía no estaba publicado, y eso no era prueba de que todo funcionara.
+
+**L46 — T7 abierta: `merge_clients`, con las decisiones de producto que el PRD no cerraba** (2026-12-07)
+
+`merge_clients` no existía en Go. Lo único que había eran dos comentarios en
+`internal/db/schema.go:640,1260` («a client is merged (merge_clients), never deleted»): la doctrina del
+merge soft estaba fijada, pero sin símbolo, puerto, adaptador ni pantalla. Y no existe ninguna pantalla de
+clientes en el panel (`internal/web/handler.go:221-265`), así que T7 trae la primera.
+
+El issue #194 abre con las cuatro decisiones que el PRD dejaba abiertas o **contradictorias**, tomadas por
+el owner antes de escribir la primera línea de código:
+
+1. **Rol**: Owner **y Admin** (`auth.CanManageWorkflows`, `internal/auth/role.go:45`). El AC
+   `docs/PRD.md:408` dice «cuando el Owner ejecuta», mientras RF3 `:281` y `:396` dicen Owner/Admin y la
+   persona Admin `:330` nombra «fusionar clientes»: el AC se lee como redacción parcial, no como recorte.
+2. **Auditoría**: tabla nueva `client_merges` **y** un `ticket_event` por ticket re-pointado. Hasta hoy
+   no había ninguna fila de auditoría para un merge, porque `ticket_events` es por ticket (`:702`).
+3. **Identificadores**: se transfieren **sólo si están libres**. El absorbido conserva los que colisionan
+   y el panel lo advierte — es el advisory `R1-enabled-shadow` (`odd/tasks/backlog.md:85`) cobrando forma.
+4. **Alertas `posible-duplicado`** del absorbido: las cierra el merge, en la misma transacción.
+
+Derivado de la evidencia, **no decidido**: el merge es soft porque el esquema prohíbe borrar la fila. Por eso
+`clients.merged_into` entra al esquema y la resolución de identidad tiene que honrarlo; si no lo honra, el
+absorbido sigue resolviendo y el merge no sirve para nada. Esa resolución la usan `register_client`, tickets
+y reservas: ítem 3 del rubric, con verificador independiente **y** prueba diferencial, no una u otra.
+
+Slices: S1 esquema + adaptador transaccional · S2 resolución de identidad · S3 caso de uso · S4 panel.
+
+**L47 — T7 S1: la marca del merge y el registro inmutable (migración 11)** (2026-12-07)
+
+S1 entrega el esquema y nada más, deliberadamente: una migración con un `ALTER` de una columna y una
+tabla nueva es la unidad que menos se puede partir, y el resto de la feature depende de que exista. Dos
+piezas:
+
+- `clients.merged_into` (FK self, `ON DELETE RESTRICT`, NULL = no fusionado). Es la marca del merge
+  soft: el absorbido conserva todas sus filas y sus identificadores, y deja de resolver por esta
+  columna. Va por `ALTER` y no en `ddlClients` porque esa declaración es la migración 1 y una base ya
+  aplicada nunca la vuelve a leer — el mismo motivo por el que la dirección del cliente entró en la
+  migración 8.
+- `client_merges`: fila inmutable con sobreviviente, absorbido, actor, motivo obligatorio, los tres
+  contadores de filas movidas y dos banderas de transferencia de identificadores. `absorbed_id` es
+  UNIQUE porque un duplicado se absorbe una vez, y el motivo y los contadores son NOT NULL para que un
+  lector nunca tenga que adivinar si el cero significa «ninguno» o «no registrado».
+
+Dos decisiones de forma que valen registro. La primera: la clave es `INTEGER AUTOINCREMENT`, no un UUID
+interno, porque esta fila es un log append-only con la misma forma que `ticket_events` y nada la
+referencia. La segunda: la transferencia de identificadores se guarda como **bandera booleana**, nunca
+como el valor transferido — anotar el teléfono que se movió escribiría un teléfono sin enmascarar en una
+tabla de auditoría, que es exactamente lo que `AGENTS.md` prohíbe; la fila absorbida sigue mostrando lo
+que conservó, así que la bandera describe el merge igual de bien.
+
+Evidencia de RED y de los guardas. El test apareció fallando por la razón correcta —`no such column:
+merged_into`— y pasó a verde con siete subcasos: la fila previa a la migración sobrevive con la columna
+en NULL, la marca apunta al sobreviviente, una marca que nombra un cliente inexistente se rechaza por
+FK, sobreviviente igual a absorbido se rechaza por CHECK, un absorbido repetido se rechaza por UNIQUE,
+el motivo vacío o en blanco se rechaza, los contadores negativos se rechazan y el sobreviviente no se
+puede borrar mientras tenga absorbidos. Dos errores propios quedaron en el camino y los cazaron los
+guardas, no la revisión: el primero es que mi primer `edit` se comió la entrada de la migración 10 y el
+validador de secuencia la rechazó (`la versión 11 está fuera de secuencia`), que es precisamente para lo
+que existe; el segundo es un `UPDATE` del test con los argumentos invertidos, que marcaba al sobreviviente
+como absorbido y fallaba al leer la columna — es decir, el test estaba probando lo que yo escribí y no lo
+que quería decir.
+
+Gate del slice: `gofmt`, `go vet` y `golangci-lint` (0 issues) limpios, `go build` OK y `go test -race
+./...` verde en los once paquetes.
+
+**L48 — T7 S2: el adaptador de la fusión, y el guard que ninguna prueba alcanza** (2026-12-07)
+
+S2 entrega `domain.ClientMerge` + el port `ClientMergeStore` (`internal/domain/merge.go`) y el adaptador
+`(*ClientsRepo).MergeClients` (`internal/repository/clients_merge.go`). El orden de las escrituras es la
+mitad del trabajo, porque cada paso depende del anterior:
+
+1. Las alertas `posible-duplicado` **pendientes** del absorbido se cierran **antes** del re-point: después
+   ya pertenecen al sobreviviente, y un predicado sobre el sobreviviente empezaría a borrar sus propias
+   sugerencias. Se borran, no se marcan `sent`: `sent` significa que Hermes la entregó (RF11 guarda esa
+   traza) y la fusión es lo contrario de una entrega.
+2. El `ticket_event` por ticket se escribe **antes** de mover los tickets, porque la selección es «los
+   tickets del absorbido» y eso es justo lo que el re-point cambia.
+3. El absorbido se marca y **libera** sus identificadores en la misma sentencia, y recién entonces el
+   sobreviviente los reclama: al revés, el índice UNIQUE rechaza la transferencia.
+4. La fila de `client_merges` es la última, porque sus contadores sólo se conocen al final.
+
+La transferencia es condicional por columna: un identificador se mueve sólo si el sobreviviente no tiene
+valor propio. No hay un tercer dueño posible —la fila absorbida ya lo tiene y la columna es UNIQUE— así que
+el único obstáculo es el valor del sobreviviente, y ése es el caso que se avisa en vez de pisar
+(`R1-enabled-shadow` en su forma de fusión, pineado por nombre en el test).
+
+Los tests los escribió un worker sobre el adaptador ya escrito, así que **no hubo RED**: los 9 tests
+pasaron en la primera corrida y el reporte lo dice en vez de inventar un fallo. Esa carencia se cubrió con
+**pruebas de mutación**, que es lo que realmente prueba que una suite muerde: quitar el cierre de alertas
+hace fallar `ClosesDuplicateAlertsAndRepointsTheRest`; forzar `phoneMoves := false` hace fallar tres tests
+—incluido el de transferencia independiente por columna—. Y la tercera mutación **no la caza nadie**:
+quitar el `AND merged_into IS NULL` de `markAbsorbedClient` deja la suite entera en verde. Ese predicado es
+la barrera contra dos fusiones concurrentes del mismo duplicado, el caso secuencial lo rechaza la lectura
+previa, y alcanzarlo exige que otra fusión commitee entre la lectura y la escritura de esta transacción.
+Queda como defensa en profundidad con su comentario honesto en el código y una fila propia en el backlog,
+en vez de una afirmación de cobertura que no existe.
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `go test -race ./...` verde en los once paquetes.
+
+**L49 — T7 S2: el veredicto del verificador y las cuatro disposiciones** (2026-12-07)
+
+El verificador independiente (ítem 1 del rubric, obligatorio por el plan del assess) leyó `dd9b0bb..8a63c2e`
+y devolvió **cero hallazgos bloqueantes**, con tres cosas confirmadas que valen la pena: la escritura es una
+sola transacción y ningún error puede commitear (auditó los siete caminos que fallan después de al menos
+una escritura, incluido `marked != 1`); las cinco reclamaciones del adaptador salen como
+`*domain.SemanticError` y ningún fallo de base se disfraza de una; y **no había pérdida de datos**.
+
+Lo que más valor tuvo fue que reprodujo él mismo las tres mutaciones del slice en vez de creerle al doc:
+`kind` never-matching → falla `ClosesDuplicateAlertsAndRepointsTheRest`; `phoneMoves := false` → fallan
+tres; quitar `AND merged_into IS NULL` → suite verde. Coincide con lo que L48 afirmaba, y verificó que
+después de restaurar el archivo `git diff` quedaba vacío.
+
+Cuatro no bloqueantes, y qué se hizo con cada uno:
+
+1. **La dirección del cliente queda varada** en la fila absorbida (`default_address`/`default_lat`/
+   `default_lng`, migración 8): no se transfiere, y nada lo documentaba. **No se transfiere, a propósito**:
+   cuando las dos filas tienen una dirección distinta, cuál gana es una decisión de producto que este
+   issue no pidió, y elegir por el owner —la del sobreviviente, o la más nueva— reescribe un lugar que una
+   persona declaró sobre sí misma. Queda documentado en `domain.ClientMergeOutcome` y en el backlog, con la
+   unidad S4 como dueña. No hay pérdida de datos: la fila conserva todo; lo que se pierde es el pre-fill
+   cuando sólo el absorbido había compartido dirección.
+2. **«The ONLY order» era falso.** Hay tres dependencias que fijan el orden —alertas antes del re-point,
+   eventos antes de mover tickets, liberación antes de reclamar— y entre ellas los pasos son
+   independientes. El comentario ahora dice el orden parcial, y el código no cambió.
+3. **La alerta de duplicado del lado sobreviviente sobrevive**: inalcanzable hoy porque el productor de
+   `posible-duplicado` no existe (`register_client.go:53`, seam no-op desde F1). Fila propia para quien lo
+   cablee, con la pregunta de a qué fila se cuelga la sugerencia.
+4. Las tres carencias del test de esquema ya tenían filas propias desde el radio de S1
+
+(`R3-001`/`002`/`003`); no se duplican.
+
+Los cambios de esta disposición son **comentarios y documentación**: el diff no toca una línea ejecutable,
+así que el veredicto del verificador sigue aplicando al código que revisó. Backlog: abiertos 37 → 39.
+
+**L50 — T7 S3: un cliente fusionado deja de resolver, sin tocar el alta** (2026-12-07)
+
+S3 son dos condiciones en dos sentencias SQL, y el trabajo fino estuvo en **no** hacerlas compartidas. Las
+sentencias de cliente eran las mismas que usa el pre-chequeo del alta (por diseño: «el pre-chequeo y el
+resolutor no pueden discrepar sobre quién es un caller-id»), así que agregar el filtro en el lugar común
+habría cambiado también el alta.
+
+Las dos preguntas dejaron de ser la misma. La resolución pregunta «¿quién escribe?» y la respuesta no puede
+ser una fila absorbida: `queryClientByPhone`/`queryClientByEmail` llevan ahora `merged_into IS NULL`. El
+pre-chequeo pregunta «¿este identificador ya está guardado en una fila de cliente?» — pregunta que la
+fusión no cambia, porque la fila absorbida conserva todo identificador que no pudo transferir. Si dijera
+«libre» para un valor que sí está guardado, el alta llegaría al INSERT y volvería como violación de UNIQUE
+cruda en vez de la frase en español que RF3 promete. Por eso el pre-chequeo tiene sus propias constantes
+(`queryClientIdentifierStoredBy*`), con el SQL **byte-idéntico** al que tenía.
+
+El test apareció fallando por la razón correcta —el email que quedó en el absorbido resolvía, `err=<nil>`—
+y queda pinado el escenario real de la fusión: el teléfono transferido resuelve al sobreviviente, su propio
+email sigue resolviendo, y el identificador varado en el absorbido ya no resuelve a nadie. Ese último es la
+sombra de `R1-enabled-shadow` en su forma de resolución: se falla cerrado, no se adivina.
+
+Prueba diferencial del ítem 3, corrida antes de cerrar: `internal/repository`, `internal/application/usecase`,
+`internal/mcp` e `internal/auth` contra el árbol base (`cc5c47d`, worktree descartable) y contra el cambio.
+Los dos verdes, sin una sola diferencia además del comportamiento pedido; y el SQL del pre-chequeo es el
+mismo texto, así que su comportamiento no puede haber cambiado por construcción.
+
+**L51 — T7 S4: el caso de uso, y el actor que ya venía resuelto** (2026-12-07)
+
+S4 entrega `usecase.MergeClientsAdmin` y sus carriers (`dto.ClientMergeCommand`, sin campo de actor, y
+`dto.ClientMergeResult`). Tres decisiones de forma:
+
+1. **El actor no es un parámetro.** `ClientMergeCommand` no tiene `ActorID`: el caso de uso lo toma del
+   `auth.Caller` que el transporte ya resolvió contra la base. Eso cierra por construcción el advisory
+   `R1-merge-actor-existence-unverified` del review de S2 — una lectura extra para confirmar que el actor
+   existe volvería a responder algo que el resolutor ya respondió.
+2. **El resultado no copia el outcome del dominio**, lo transporta: seis contadores y banderas vividos en
+   `domain.ClientMergeOutcome`, para que no exista una segunda versión que pueda desincronizarse.
+3. **La separación semántico/interno se hace en un solo lugar** (`mergeStoreError`): un
+   `*domain.SemanticError` vuelve desnudo —sin prefijo, sin id, sin sentencia— porque es la frase que el
+   operador lee; cualquier otra cosa se envuelve y sigue siendo interna.
+
+El worker escribió la implementación antes que la suite, así que tampoco acá hubo RED, y lo dijo en vez de
+inventarlo. Se cubrió con seis mutaciones, cada una con su fallo real: quitar la re-assertión de rol, pasar
+el sobreviviente como actor, envolver el error semántico, disfrazar un fallo de base de semántico, desactivar
+el tope del motivo, y quitar el `TrimSpace`. Las seis fallan donde deben. Y un guard encontró algo que yo no:
+`golangci-lint` marcó «un comando» en un texto de test (`misspell` → *commando*), reescrito a «una fusión».
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK y `go test -race
+./...` verde en los once paquetes.
+
+**L52 — T7 S5: la pantalla de la fusión, y las dos desviaciones que se declaran** (2026-12-07)
+
+La primera pantalla de clientes del producto. `GET /settings/clientes` renderiza el formulario —canal e
+identificador por cada lado, más el motivo— y **no resuelve nada**; `POST /settings/clientes/fusionar` es un
+despachador con la compuerta de dos pasos de la casa: `fusionar` pregunta y no ejecuta, `fusionar-confirmado`
+ejecuta.
+
+El punto fino está en qué viaja entre los dos pasos. **La confirmación no lleva ids: lleva los dos
+identificadores y el motivo, y la segunda compuerta los vuelve a resolver.** Un formulario que nombrara ids
+dejaría que un POST escrito a mano fusione dos clientes arbitrarios sin habérselos mostrado nunca a una
+persona; acá lo único que llega al caso de uso son los ids que la lectura de este momento produjo. El orden
+—sesión → CSRF → caller → resolver → caso de uso— es el contrato, y un almacén roto es el único 500: nunca
+un redirect que afirme que la fusión ocurrió.
+
+El aviso de identificador varado aparece **sólo** cuando la bandera de transferencia es falsa *y* la
+pantalla puede probar que ese identificador estaba en la fila absorbida — es el que la resolvió. Una
+bandera falsa sola significa «no se movió», que es igual de cierto cuando el absorbido no tenía teléfono
+que cuando el sobreviviente ya tenía el suyo; sólo el panel puede distinguirlo, y por eso la regla vive acá
+y no en el caso de uso.
+
+Dos desviaciones, declaradas en vez de escondidas:
+
+1. **`Dependencies.Clients` es la única dependencia opcional del panel.** Ocho literales `Dependencies{}` de
+   tests de slices anteriores quedan fuera de la superficie de este slice: volverla obligatoria los rompía
+   a todos en composición. Ausente = pantalla no montada (404 en español); presente = completa, con dos
+   casos que lo pinan. Fila en el backlog para cerrarla.
+2. **La compuerta de confirmación resuelve antes del rechazo de rol**, así que una cuenta staff que arme
+   el POST puede averiguar si un identificador resuelve. Es divulgación dentro del panel autenticado, no
+   escritura; quitarla exigiría duplicar la regla de rol en el transporte. Fila propia, con su razón.
+
+Este slice **sí tuvo RED**: el worker escribió los tests antes y la primera corrida falló por ocho razones
+de comportamiento (la confirmación que no nombraba las dos filas, las frases de identificador y de rol que
+no aparecían, el 303 que no llegaba, el 500 del almacén roto). Después sumó cinco subcasos de triangulación
+—entre ellos la matriz completa del aviso de identificador varado y el caso que debe callarse— y el guard
+de `misspell` volvió a morder («comando» → *commando*), igual que en L51.
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK, `pnpm --dir web
+build` OK, scan de identificadores prohibidos limpio y `go test -race ./...` verde en los once paquetes.
+Forma de entrega: el slice pesa ~1.400 líneas porque una pantalla no se entrega en trozos más chicos (form,
+compuerta, plantilla, rutas y cableado son una sola unidad observable); el issue viaja igual como **un PR
+por fase**, que es la decisión que el owner ya tomó en T6.
+
+**L53 — T7 cerrada: `merge_clients`, cinco slices y cinco receipts** (2026-12-07)
+
+La fusión existe de punta a punta. Cinco slices, cada uno con su receipt nativo aprobado y quemado:
+
+| Slice | Commit | Receipt | Tier / lens |
+|---|---|---|---|
+| S1 esquema | `dd9b0bb` | `review-e538d4a1773b77f7` | medium · reliability (mínima del provider) |
+| S2 adaptador + veredicto del verificador | `8a63c2e`, `cc5c47d` | `review-e29ff32fb3a04f2c` | **high** · risk (escalado ítem 1) |
+| S3 resolución | `50e5c82` | `review-1ef543ad11c71b1a` | medium · reliability (mínima del provider) |
+| S4 caso de uso | `6139950` | `review-d5aca419f38f7e90` | medium · reliability (mínima del provider) |
+| S5 panel | `ebcebab` | `review-73d75e1930b042b6` | **high** · risk (escalado ítem 2) |
+
+Lo que la fase dejó medido, para quien venga:
+
+- **El merge es soft y la resolución lo honra.** `merged_into` marca, la fila absorbida conserva todo, y
+  las dos sentencias del resolutor filtran las fusionadas. El pre-chequeo del alta tiene sus propias
+  sentencias (SQL byte-idéntico al anterior) porque su pregunta es otra: si el identificador está guardado.
+- **La transferencia de identificadores es condicional y visible.** Se mueve sólo si el sobreviviente no
+  tiene valor propio; si no, la fila absorbida lo conserva y la pantalla lo avisa. Es `R1-enabled-shadow`
+  cobrando forma, y el aviso se calcula donde se puede probar (el panel), no donde se adivina.
+- **El verificador independiente no encontró bloqueantes** y reprodujo las mutaciones del slice. Encontró
+  que la dirección del cliente queda varada: no se transfiere, por decisión de producto declarada, con
+  fila propia y dueño (S4 del panel).
+- **Tres advisories con linaje** (`review-e29ff32fb3a04f2c`, `review-1ef543ad11c71b1a`,
+  `review-73d75e1930b042b6`), todos con su fila; uno se refutó con evidencia (el runner de migraciones hace
+  imposible el escenario que planteaba) y los otros dos tienen dueño y forma de cierre.
+- **Un error propio que vale registro**: al transcribir un `collectBinding` en S5 corrompí dos bytes —
+  recordando un `baseTree` viejo y un token `--target` armado—, y la admisión lo rechazó sin mutar nada
+  (`collectBinding is missing or stale for current STATUS`). Es la regla 1 del runbook por tercera vez en
+  el proyecto: los bytes opacos se leen, no se componen.
+- **`lens_context_budget_exceeded` también puede ser el `--request-context`**: el provider paró S5 porque
+  el candidato cabía pero este documento no, y su propia continuación decía cómo seguir (mismo START sin
+  el archivo). No hizo falta abandonar nada.
+
+Pendiente de decisión de producto, en el backlog y ninguna bloquea: si la fusión debe transferir la
+dirección del cliente cuando el sobreviviente no tiene una.

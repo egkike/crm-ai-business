@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clientes · Panel interno</title>
+  {{if .Stylesheet}}<link rel="stylesheet" href="{{.Stylesheet}}">{{end}}
+</head>
+<body>
+  <main class="board">
+    <header class="board-header">
+      <h1 class="board-title">Clientes</h1>
+      <p class="board-meta">Fusionar dos fichas que resultaron ser la misma persona. La ficha absorbida no se borra: sus tickets, reservas y alertas pasan a la que sobrevive, y desde ese momento deja de identificar a nadie.</p>
+    </header>
+
+    <!-- B5: el aviso de una sola vez. El texto lo escribió el servidor —el resultado de una fusión, o
+         el aviso de sesión vencida— y esta misma respuesta borra la cookie, así la próxima carga ya no
+         lo ve. Nunca se ecoa un valor del request: un identificador sale enmascarado. -->
+    {{if .Flash}}<div class="form-error" role="alert"><p>{{.Flash}}</p></div>{{end}}
+
+    <!-- El aviso que ESTA respuesta acaba de producir: la sentencia del caso de uso que rechazó la
+         fusión, la del almacén, o el rechazo de un formulario que no dice qué acción es. Esta página no
+         la reescribe nunca. -->
+    {{if .Alert}}<div class="form-error" role="alert"><p>{{.Alert}}</p></div>{{end}}
+
+    {{if .Clients.Confirm}}
+    <!-- La segunda puerta. El primer POST resolvió las dos fichas y no ejecutó nada: la página nombra el
+         par que se va a fusionar y ofrece el segundo POST, que es otra acción (`fusionar-confirmado`),
+         nunca el mismo envío repetido. Se reusan las clases de peligro y de confirmación del sistema
+         porque la fusión es la otra acción irreversible del panel. -->
+    <section class="area-confirm" aria-labelledby="merge-confirm-title">
+      <h2 class="board-section-title" id="merge-confirm-title">Fusionar «{{.Clients.Confirm.SurvivorName}}» con «{{.Clients.Confirm.AbsorbedName}}»</h2>
+      <p>«{{.Clients.Confirm.SurvivorName}}» ({{.Clients.Confirm.SurvivorKind}} {{.Clients.Confirm.SurvivorIdentifier}}) conserva su ficha y recibe la historia de «{{.Clients.Confirm.AbsorbedName}}» ({{.Clients.Confirm.AbsorbedKind}} {{.Clients.Confirm.AbsorbedIdentifier}}). La ficha absorbida deja de identificar a nadie y esto no se puede deshacer.</p>
+      <form method="post" action="/settings/clientes/fusionar" class="board-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="canal_sobreviviente" value="{{.Clients.SurvivorChannel}}">
+        <input type="hidden" name="identificador_sobreviviente" value="{{.Clients.SurvivorIdentifier}}">
+        <input type="hidden" name="canal_absorbido" value="{{.Clients.AbsorbedChannel}}">
+        <input type="hidden" name="identificador_absorbido" value="{{.Clients.AbsorbedIdentifier}}">
+        <div class="field">
+          <label for="merge-confirm-reason">Motivo</label>
+          <input id="merge-confirm-reason" name="motivo" type="text" maxlength="500"
+                 value="{{.Clients.Reason}}" required>
+          <span class="help">Por qué estas dos fichas son la misma persona. Queda en la auditoría de la fusión y es lo único que va a explicar, dentro de un año, por qué se unieron.</span>
+        </div>
+        <button type="submit" name="accion" value="fusionar-confirmado" class="area-danger-button">Fusionar definitivamente</button>
+        <a href="/settings/clientes">Volver al formulario sin fusionar</a>
+      </form>
+    </section>
+    {{else}}
+    <!-- El formulario. Cada lado se identifica como el producto identifica a un cliente: el canal por el
+         que llegó y el identificador. No hay lista ni búsqueda de clientes —la única lectura que existe
+         es por identificador natural—, así que esta pantalla no inventa una. -->
+    <section class="area-form-section" aria-labelledby="merge-form-title">
+      <h2 class="board-section-title" id="merge-form-title">Fusionar dos clientes</h2>
+      <form method="post" action="/settings/clientes/fusionar" class="board-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <div class="field">
+          <label for="merge-survivor-channel">Canal del cliente que sobrevive</label>
+          <select id="merge-survivor-channel" name="canal_sobreviviente">
+            <option value="phone"{{if eq .Clients.SurvivorChannel "phone"}} selected{{end}}>teléfono</option>
+            <option value="email"{{if eq .Clients.SurvivorChannel "email"}} selected{{end}}>email</option>
+          </select>
+          <span class="help">La ficha que queda: conserva su identidad y recibe los tickets, las reservas y las alertas de la otra.</span>
+        </div>
+        <div class="field">
+          <label for="merge-survivor-identifier">Dato del cliente que sobrevive</label>
+          <input id="merge-survivor-identifier" name="identificador_sobreviviente" type="text"
+                 maxlength="254" value="{{.Clients.SurvivorIdentifier}}" autocomplete="off">
+          <span class="help">El teléfono tal como llegó por WhatsApp, o el email tal como está guardado. Si no encontramos ninguna ficha con ese dato, no se fusiona nada.</span>
+        </div>
+        <div class="field">
+          <label for="merge-absorbed-channel">Canal del cliente que se fusiona</label>
+          <select id="merge-absorbed-channel" name="canal_absorbido">
+            <option value="phone"{{if eq .Clients.AbsorbedChannel "phone"}} selected{{end}}>teléfono</option>
+            <option value="email"{{if eq .Clients.AbsorbedChannel "email"}} selected{{end}}>email</option>
+          </select>
+          <span class="help">La ficha que se absorbe: sus datos no se pierden, pero deja de identificar a nadie.</span>
+        </div>
+        <div class="field">
+          <label for="merge-absorbed-identifier">Dato del cliente que se fusiona</label>
+          <input id="merge-absorbed-identifier" name="identificador_absorbido" type="text"
+                 maxlength="254" value="{{.Clients.AbsorbedIdentifier}}" autocomplete="off">
+          <span class="help">Un dato de esa otra ficha. Es el que se usa para encontrarla, y no tiene que ser el mismo canal que la que sobrevive.</span>
+        </div>
+        <div class="field">
+          <label for="merge-reason">Motivo</label>
+          <input id="merge-reason" name="motivo" type="text" maxlength="500"
+                 value="{{.Clients.Reason}}" required>
+          <span class="help">Por qué estas dos fichas son la misma persona. Queda en la auditoría de la fusión y es lo único que va a explicar, dentro de un año, por qué se unieron.</span>
+        </div>
+        <button type="submit" name="accion" value="fusionar" class="button-primary">Revisar la fusión</button>
+      </form>
+    </section>
+    {{end}}
+  </main>
+</body>
+</html>

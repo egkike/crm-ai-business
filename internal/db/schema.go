@@ -332,6 +332,24 @@ var migrations = []migration{
 			ddlAccountsSingleOwnerIndex,
 		},
 	},
+	{
+		// Migration 11: the client merge (F4 T7, RF3).
+		//
+		// Additive on purpose: one nullable column and one new table, with no row to
+		// rewrite and nothing to backfill. `merged_into` is NULL for every client this
+		// database already has, which is exactly the truth — no merge has happened yet.
+		//
+		// The column could not be declared in ddlClients: that declaration is migration
+		// 1, applied databases never re-read it, and an ALTER is the only way a
+		// self-referencing foreign key reaches an existing file. The same reason
+		// migration 8 added the client address by ALTER instead of editing it.
+		version: 11,
+		statements: []string{
+			ddlClientsMergedInto,
+			ddlClientsMergedIntoIndex,
+			ddlClientMerges,
+		},
+	},
 }
 
 // Timestamps: ISO-8601 UTC with millisecond precision. Lexicographic order
@@ -463,6 +481,70 @@ ALTER TABLE clients ADD COLUMN default_lng REAL CHECK (
 // accounts.
 const ddlClientsEmailIndex = `
 CREATE UNIQUE INDEX clients_email_lower_uniq ON clients (lower(email))`
+
+// --- F4 T7: the client merge (migration 11) --------------------------------
+//
+// The schema has carried the merge doctrine in prose since F1 — "a client is
+// merged (merge_clients), never deleted" — as the reason the receiving rows
+// restrict their client foreign keys. Migration 11 turns that sentence into a
+// fact of the file: nothing is deleted, the absorbed row is MARKED.
+
+// ddlClientsMergedInto is the soft-merge marker (RF3): a client that another row
+// absorbed points at the survivor, and keeps every byte of its own history.
+//
+// NULL is the only value that means "not merged", which is why the column has no
+// default: a row is merged by an explicit write and by nothing else. The RESTRICT
+// is the same clause tickets and bookings already declare — a client is never
+// deleted — now enforced from this side too, because a survivor cannot vanish
+// while a merge record or an absorbed row still names it.
+//
+// The marker is what keeps an absorbed row out of identity resolution. A merged
+// client whose identifiers could not be transferred (they collided with another
+// row) still holds them, so filtering on this column is the only thing standing
+// between a merged duplicate and a second delivery of its messages.
+const ddlClientsMergedInto = `
+ALTER TABLE clients ADD COLUMN merged_into TEXT REFERENCES clients (id) ON DELETE RESTRICT`
+
+// ddlClientsMergedIntoIndex answers the one read the panel and the resolver need:
+// "which rows were absorbed into this client".
+const ddlClientsMergedIntoIndex = `
+CREATE INDEX clients_merged_into_idx ON clients (merged_into)`
+
+// ddlClientMerges is the immutable record of a merge: who absorbed whom, who did
+// it, why, and what actually moved (F4 T7, RF3). It is the audit anchor the
+// feature could not do without — `ticket_events` follows a ticket, so a merge that
+// touched no ticket would leave no trace anywhere.
+//
+// Why an INTEGER AUTOINCREMENT key and not an internal UUID: this row is an
+// append-only log, the same shape as ticket_events, and nothing ever references
+// it. Identity-shaped ids belong to the entities a caller talks about; an audit
+// row is ordered by its own insertion.
+//
+// The two transfer columns are BOOLEANS, not identifiers. Recording which phone
+// moved would write an unmasked phone into an audit table, and AGENTS.md masks
+// identifiers in audit data to their last four digits; the flags describe the
+// merge exactly as well, because the absorbed row itself still shows what it kept.
+//
+// absorbed_id is UNIQUE because a duplicate is absorbed once: a second record
+// claiming the same absorbed row would describe a merge that cannot happen, and
+// the median case (one suggestion, one merge) is what the uniqueness protects.
+// The counters are the merge's own statement of scope, kept NOT NULL so a reader
+// never has to guess whether zero means "none" or "not recorded".
+const ddlClientMerges = `
+CREATE TABLE client_merges (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    survivor_id       TEXT NOT NULL CHECK (length(survivor_id) = 36) REFERENCES clients (id) ON DELETE RESTRICT,
+    absorbed_id       TEXT NOT NULL UNIQUE CHECK (length(absorbed_id) = 36) REFERENCES clients (id) ON DELETE RESTRICT,
+    actor             TEXT NOT NULL CHECK (length(actor) > 0),
+    reason            TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+    tickets_moved     INTEGER NOT NULL DEFAULT 0 CHECK (tickets_moved >= 0),
+    bookings_moved    INTEGER NOT NULL DEFAULT 0 CHECK (bookings_moved >= 0),
+    alerts_moved      INTEGER NOT NULL DEFAULT 0 CHECK (alerts_moved >= 0),
+    phone_transferred INTEGER NOT NULL DEFAULT 0 CHECK (phone_transferred IN (0, 1)),
+    email_transferred INTEGER NOT NULL DEFAULT 0 CHECK (email_transferred IN (0, 1)),
+    created_at        TEXT NOT NULL DEFAULT (` + timestampDefault + `),
+    CHECK (survivor_id <> absorbed_id)
+)`
 
 // ddlBusinessProfile is the single-row business configuration Hermes reads to
 // answer contact/location questions (PRD §3.7). The primary key is pinned to 1
