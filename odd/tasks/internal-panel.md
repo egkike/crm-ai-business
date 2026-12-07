@@ -1398,3 +1398,19 @@ puede juzgar.
 
 Lo que esto enseña, y por lo que la regla 8 existe: el review nativo mira el diff; el verificador con una
 pregunta concreta («¿qué pasa si…?») encuentra la pérdida de datos. Los dos, no uno.
+
+**L44 — T6 cerrada: siete slices, nueve receipts y una fase vista en trozos** (2026-12-06)
+
+- **T6 completa**: catálogo (S1), áreas (S2), lectura de cuentas y nombres (S3a), alta y edición de staff
+  (S3b), horarios (S4), perfil por secciones (S5a + S5b) y alta de tipos de ticket (S6).
+- **Los receipts de la fase**: `review-7b3bf86d7f351168` (S1), `review-af9acf0e24312ecb` (S2),
+  `review-09a8cb586ea78192` (S3a), `review-87503a97646de5ae` (S3b), `review-8b280616a804af30` (S4),
+  `review-04cc8d27f70402ec` (S5a), `review-44277b89b3b9ee3f` (S5b), `review-3299dae1ae18b962` (S6). Los
+  ocho aprobados y burned.
+- **S5 tuvo que partirse**: el review nativo lo paró con `lens_context_budget_exceeded` (3617 líneas con dos
+  suites enormes no entran en el presupuesto de lentes). Se reescribió la historia en `S5a` (aplicación) y
+  `S5b` (panel + la guarda de NaN) —legítimo: nada pusheado, ningún receipt quemado en ese rango— y se
+  verificó que **el árbol quedara idéntico** al respaldo antes de seguir.
+- **La lección del día, en una línea**: el review nativo mira el diff; el verificador con una pregunta
+  concreta encuentra la pérdida de datos. Los dos, no uno — y la pérdida de datos de S5 (NaN) no la veían
+  los doce tests que el slice ya tenía.
