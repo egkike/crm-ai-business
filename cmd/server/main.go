@@ -557,6 +557,12 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			Accounts: ticketsRepo,
 			Areas:    areas,
 		},
+		// The workflow editor's read side (F4 T5 S2). Both use cases are the ones the MCP tools
+		// already use: a second pair would be a second wiring of the same two reads.
+		Workflow: &web.WorkflowDependencies{
+			Config: getWorkflowConfig,
+			Types:  listTicketTypes,
+		},
 	})
 	if err != nil {
 		return app{}, err

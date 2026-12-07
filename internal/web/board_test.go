@@ -242,6 +242,7 @@ func buildBoardPanel(t *testing.T, sessions *stubSessions, board *BoardDependenc
 		Lockout:  stubLockout{},
 		Assets:   Assets{},
 		Board:    board,
+		Workflow: panelWorkflowFakes(),
 	})
 }
 

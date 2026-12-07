@@ -107,6 +107,7 @@ func buildPanel(t *testing.T, sessions *stubSessions, assets Assets) *Handler {
 		Login:    stubLogin{},
 		Lockout:  stubLockout{},
 		Assets:   assets,
+		Workflow: panelWorkflowFakes(),
 		// The board is part of every panel from F4 T4 on (B1: `/` IS the board). The zero-value
 		// wiring lives beside its own suite in board_test.go, so a transport test that does not
 		// script it gets an empty board and actions that answer their zero value.
@@ -655,6 +656,7 @@ func TestNewHandlerRefusesIncompleteWiring(t *testing.T) {
 		Login:    stubLogin{},
 		Lockout:  stubLockout{},
 		Board:    panelBoardFakes(),
+		Workflow: panelWorkflowFakes(),
 	}
 
 	cases := []struct {

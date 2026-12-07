@@ -5,7 +5,8 @@
 //
 // Scope: the transport of C2 — the login page and its POST (C3's states, C4's order), logout,
 // the CSRF verification of C6, the Spanish refusals — plus the board of B1 (one document at
-// `/`, four POSTs per ticket) and the settings screens the next slices add here.
+// `/`, four POSTs per ticket), the read side of the workflow editor (`/workflows`) and the
+// settings screens the next slices add here.
 //
 // The use cases those verbs need are wired at composition (C8 item 7): a missing dependency
 // must refuse to start with a Spanish message, never panic on the first form submission.
@@ -110,6 +111,12 @@ type Dependencies struct {
 	// instead of eight fields so the wiring that must arrive together is validated together.
 	Board *BoardDependencies
 
+	// Workflow is the read side of the workflow editor (T5 S2 of odd/tasks/internal-panel.md):
+	// the configured pipeline of one ticket type and the discovery read its selector is built
+	// from. It is one value for the same reason Board is — the two reads are the page, and one
+	// without the other is a document that cannot be completed.
+	Workflow *WorkflowDependencies
+
 	// MintCSRF mints the token that ROTATES the double-submit after an authenticated login
 	// (C6). It is an injectable seam, not a configuration knob: crypto/rand cannot be asked to
 	// fail, and the failure of exactly this mint is the one that must be provable — the
@@ -153,8 +160,13 @@ func NewHandler(deps Dependencies) (*Handler, error) {
 		return nil, errors.New("panel web: hay una hoja de estilo resuelta sin árbol de recursos embebido")
 	case deps.Board == nil:
 		return nil, errors.New("panel web: se requieren los casos de uso del board de tickets")
+	case deps.Workflow == nil:
+		return nil, errors.New("panel web: se requieren los casos de uso del editor de workflows")
 	}
 	if err := deps.Board.validate(); err != nil {
+		return nil, err
+	}
+	if err := deps.Workflow.validate(); err != nil {
 		return nil, err
 	}
 
@@ -194,6 +206,10 @@ func (h *Handler) routes() *http.ServeMux {
 	mux.Handle(pathTicketComment, h.withSession(h.handleCommentTicket))
 	mux.Handle(pathTicketTake, h.withSession(h.handleTakeTicket))
 	mux.Handle(pathTicketAssign, h.withSession(h.handleAssignTicket))
+
+	// T5's editor. The read side of this slice answers one document; the method is checked
+	// inside it, exactly as the login's is, because a refusal must be Spanish.
+	mux.Handle(pathWorkflows, h.withSession(h.handleWorkflows))
 
 	mux.Handle("/", h.withSession(h.handleDocument))
 	return mux
@@ -299,6 +315,11 @@ type pageData struct {
 	// Confirm is B6's confirmation state: a transition that notifies was submitted and NOT
 	// executed, and the document asks for the second POST. It is nil for the board itself.
 	Confirm *boardConfirm
+
+	// Workflow is the state of the workflow editor's document (T5 S2): the types it offers, the
+	// configuration it read and the notice of the read that was refused. It is nil for every
+	// other document.
+	Workflow *workflowView
 
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix

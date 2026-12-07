@@ -1070,4 +1070,38 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   criterio que `Dependencies.MintCSRF`.
 - **RED observado sobre el código viejo**: `un estado vacío llegó al caso de uso: [{... State:}]`, `el 500
   consumió el aviso (crm_panel_flash=; Max-Age=0)`, y los dos `= 303, se espera 200 con la frase`.
-- **Siguiente**: S2 (GET del editor), S3 (POST de guardado), S4 (detalle por ticket).
+- **S2 entregado** — la ruta `GET /workflows` y su documento (`internal/web/workflows.go`,
+  `internal/web/templates/workflows.html`): selector de tipo sobre `ListTicketTypes`, tablas de sólo
+  lectura de estados y transiciones desde `GetWorkflowConfig`, aviso con la sentencia del caso de uso
+  en un 200 y 500 sólo para el almacén roto. El gate de LECTURA es `CanManageWorkflows` (owner|admin);
+  staff, cliente y rol desconocido responden 303 como una cuenta que ya no puede actuar, con cero
+  lecturas. `WorkflowDependencies` es fail-closed en `NewHandler`, igual que `Board`. Ocho tests
+  nuevos en `internal/web/workflows_test.go`; los cinco fixtures de `Dependencies` ganaron una línea
+  cada uno (`Workflow: panelWorkflowFakes(),`) y ninguna aserción existente cambió.
+- **S1 cerrado con receipt**: `review-3da88629e5cb2f13`, tier medium, lentes `review-risk` +
+  `review-reliability`, aprobado y acknowledgeado (authority burned); dos runs de reviewer, ~$0.02, sin
+  refusals de admisión ni correcciones. Commit `2b7519f`.
+- **Hallazgos de S2 que este slice no arregla** (no toca CSS ni el contrato del DTO):
+  - Las clases `.board*` (`.board`, `.board-table`, `.board-header`, `.board-section-title`,
+    `.card-meta`, `.field`) se usan en las plantillas y se afirman en tests, pero
+    `web/src/styles/panel.css` no define ninguna y `internal/webassets/webdist/` sólo tiene `.gitkeep`:
+    **hoy el panel no tiene hoja de estilo embebida**. Es deuda previa de T4, no la introduce el
+    editor. Queda escrita: la decisión pendiente es si una unidad de CSS del panel la cierra o si es
+    deuda declarada de la fase.
+  - `dto.WorkflowConfigResult` **no es espejo** de `WorkflowConfigInput`: trae `Config.DefaultAreaID`
+    (uuid) y el nombre del área como campo hermano, mientras el input habla de `DefaultAreaName`, así
+    que el pre-llenado del formulario de S3 tiene que hacer ese zip a mano.
+- **Siguiente**: S3 (POST de guardado con la validación íntegra de RF6 antes de escribir), S4 (detalle
+  por ticket con `select` de transiciones).
+- **Tamaño del slice**: S2 son ~945 líneas autoradas (289 `workflows.go` + 481 `workflows_test.go` +
+  142 de plantilla, más el wiring), por encima de la guía de ~400. Se entrega como uno solo porque el
+  documento es un único recorrido de request (gate → selector → tablas) y partirlo dejaría un commit
+  intermedio con una página que no renderiza nada; el precedente es el mismo que el de T4 (S3 910,
+  S4 1482, S6b 2834, motivo en L31). El presupuesto de lentes del reviewer (3120 líneas) queda lejos.
+- **Verificador independiente de S2 (`Risk: item 2`): PASS**, sin findings bloqueantes. Dos
+  observaciones no bloqueantes, anotadas para la próxima unidad que toque los tests del panel: la
+  rama «cuenta que ya no resuelve» (`Exists=false`/`Enabled=false`) en `/workflows` está probada por
+  código pero no tiene test propio en esa ruta (la misma línea `!ok` la cubre el caso de rol
+  desconocido, y `board_test.go:607` la cubre en el board), y
+  `TestEveryResponseCarriesTheSecurityHeaders` no enumera `/workflows` (las cabeceras se aplican en
+  `ServeHTTP`, antes del mux).

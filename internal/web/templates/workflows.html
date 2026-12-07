@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workflows{{if .Workflow.Config}} · {{.Workflow.Config.TypeName}}{{end}} · Panel interno</title>
+  {{if .Stylesheet}}<link rel="stylesheet" href="{{.Stylesheet}}">{{end}}
+</head>
+<body>
+  <main class="board">
+    <header class="board-header">
+      <h1 class="board-title">Workflows</h1>
+      <p class="board-meta">La configuración de cada tipo de ticket: estados, transiciones y reglas.</p>
+    </header>
+
+    <!-- El aviso de la lectura que el caso de uso rechazó: un tipo en blanco, un tipo que nadie
+         configuró. La sentencia la escribió el caso de uso y esta página no la reescribe (B5). -->
+    {{if .Workflow.Notice}}<div class="form-error" role="alert"><p>{{.Workflow.Notice}}</p></div>{{end}}
+
+    <!-- Solo el Owner edita la configuración (RF6). Un admin la lee, y la página se lo dice en
+         vez de ofrecerle un control que el caso de uso le va a rechazar. -->
+    {{if .Workflow.CannotEdit}}<p class="card-meta">Solo el Owner edita la configuración de los workflows: con tu rol podés leerla.</p>{{end}}
+
+    <section class="board-filters" aria-labelledby="type-title">
+      <h2 class="board-section-title" id="type-title">Tipos de ticket</h2>
+      <!-- El selector es GET: elegir un tipo no cambia nada, y un cambio de estado que un
+           enlace puede disparar es un defecto (C2). -->
+      <form method="get" action="/workflows" class="board-filter-form">
+        <div class="field">
+          <label for="workflow-type">Tipo</label>
+          <select id="workflow-type" name="tipo">
+            <option value="">Elegí un tipo</option>
+            {{range .Workflow.Types}}<option value="{{.Name}}"{{if .Selected}} selected{{end}}>{{.Name}} · {{.StateCount}}{{if eq .StateCount 1}} estado{{else}} estados{{end}}</option>
+            {{end}}
+          </select>
+        </div>
+        <button type="submit">Ver la configuración</button>
+      </form>
+      {{if .Workflow.AskType}}
+      <p class="card-meta">
+        Elegí el tipo cuya configuración querés ver: la página muestra su estado inicial, sus
+        estados con sus deadlines y sus transiciones con el rol mínimo de cada una.
+      </p>
+      {{end}}
+      {{if .Workflow.AskType}}{{if .Workflow.Types}}
+      <table class="board-table">
+        <thead>
+          <tr>
+            <th scope="col">Tipo</th>
+            <th scope="col">Área por defecto</th>
+            <th scope="col">Estado inicial</th>
+            <th scope="col">Estados</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Workflow.Types}}
+          <tr>
+            <td>{{.Name}}</td>
+            <td>{{if .DefaultAreaName}}{{.DefaultAreaName}}{{else}}sin área fija{{end}}</td>
+            <td>{{.InitialState}}</td>
+            <td>{{.StateCount}}{{if eq .StateCount 1}} estado{{else}} estados{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{end}}{{end}}
+    </section>
+
+    {{if .Workflow.Config}}
+    <!-- Solo lectura en S2: acá no hay campos editables ni formulario que guarde nada. La
+         edición y su validación íntegra son la unidad siguiente (S3). -->
+    <section class="board-tickets" aria-labelledby="config-title">
+      <h2 class="board-section-title" id="config-title">Tipo «{{.Workflow.Config.TypeName}}»</h2>
+      <table class="board-table">
+        <thead>
+          <tr>
+            <th scope="col">Estado inicial</th>
+            <th scope="col">Área por defecto</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>{{.Workflow.Config.InitialState}}</td>
+            <td>{{if .Workflow.Config.DefaultAreaName}}{{.Workflow.Config.DefaultAreaName}}{{else}}sin área fija{{end}}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3 class="board-section-title">Estados</h3>
+      <table class="board-table">
+        <thead>
+          <tr>
+            <th scope="col">Estado</th>
+            <th scope="col">Deadline</th>
+            <th scope="col">Avisos</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Workflow.Config.States}}
+          <tr>
+            <td>{{.Name}}</td>
+            <td>{{.Deadline}}</td>
+            <td>{{if .OnEnter}}avisa al entrar{{else}}no avisa al entrar{{end}} · {{if .OnExit}}avisa al salir{{else}}no avisa al salir{{end}}</td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="3">Este tipo no declara estados.</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+
+      <h3 class="board-section-title">Transiciones</h3>
+      <table class="board-table">
+        <thead>
+          <tr>
+            <th scope="col">Desde</th>
+            <th scope="col">Hasta</th>
+            <th scope="col">Rol mínimo</th>
+            <th scope="col">Auto-asignación</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Workflow.Config.Transitions}}
+          <tr>
+            <td>{{.From}}</td>
+            <td>{{.To}}</td>
+            <td>{{.MinRole}}</td>
+            <td>{{if .RoundRobin}}round-robin{{else}}manual{{end}}</td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="4">Este tipo no declara transiciones.</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </section>
+    {{end}}
+  </main>
+</body>
+</html>
