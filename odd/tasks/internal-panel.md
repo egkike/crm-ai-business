@@ -1593,3 +1593,27 @@ Prueba diferencial del ítem 3, corrida antes de cerrar: `internal/repository`, 
 `internal/mcp` e `internal/auth` contra el árbol base (`cc5c47d`, worktree descartable) y contra el cambio.
 Los dos verdes, sin una sola diferencia además del comportamiento pedido; y el SQL del pre-chequeo es el
 mismo texto, así que su comportamiento no puede haber cambiado por construcción.
+
+**L51 — T7 S4: el caso de uso, y el actor que ya venía resuelto** (2026-12-07)
+
+S4 entrega `usecase.MergeClientsAdmin` y sus carriers (`dto.ClientMergeCommand`, sin campo de actor, y
+`dto.ClientMergeResult`). Tres decisiones de forma:
+
+1. **El actor no es un parámetro.** `ClientMergeCommand` no tiene `ActorID`: el caso de uso lo toma del
+   `auth.Caller` que el transporte ya resolvió contra la base. Eso cierra por construcción el advisory
+   `R1-merge-actor-existence-unverified` del review de S2 — una lectura extra para confirmar que el actor
+   existe volvería a responder algo que el resolutor ya respondió.
+2. **El resultado no copia el outcome del dominio**, lo transporta: seis contadores y banderas vividos en
+   `domain.ClientMergeOutcome`, para que no exista una segunda versión que pueda desincronizarse.
+3. **La separación semántico/interno se hace en un solo lugar** (`mergeStoreError`): un
+   `*domain.SemanticError` vuelve desnudo —sin prefijo, sin id, sin sentencia— porque es la frase que el
+   operador lee; cualquier otra cosa se envuelve y sigue siendo interna.
+
+El worker escribió la implementación antes que la suite, así que tampoco acá hubo RED, y lo dijo en vez de
+inventarlo. Se cubrió con seis mutaciones, cada una con su fallo real: quitar la re-assertión de rol, pasar
+el sobreviviente como actor, envolver el error semántico, disfrazar un fallo de base de semántico, desactivar
+el tope del motivo, y quitar el `TrimSpace`. Las seis fallan donde deben. Y un guard encontró algo que yo no:
+`golangci-lint` marcó «un comando» en un texto de test (`misspell` → *commando*), reescrito a «una fusión».
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK y `go test -race
+./...` verde en los once paquetes.
