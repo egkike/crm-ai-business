@@ -1426,3 +1426,12 @@ Se probó el remedio estándar —un push nuevo que emite `synchronize`— y est
 push, además de la documentación del incidente. Si el evento vuelve a no entregarse, la decisión es del
 owner: esperar, o relajar el gate del ruleset **con bypass propio y restaurarlo probado**, nunca quitando
 el check requerido.
+
+**Causa confirmada, no supuesta**: GitHub publicó el incidente `53t083fsgv4t` —«Disruption with GitHub
+Actions», impacto **critical**, componentes **Actions** y Pages— **anunciado a las 19:29:21 UTC**, es decir
+**dieciocho segundos después** de que el run de `pr-gate` quedara encolado (19:29:03), y **resuelto a las
+20:09:21**. Su propio texto dice «failures or delays when queueing and running workflows». Explica las
+cuatro cosas medidas: los dos eventos perdidos, los `startup_failure` con **cero jobs**, el run que
+apareció veinte minutos tarde y los dos runs que nunca fueron recogidos por un runner. Lección de método:
+consultar el estado *antes* de teorizar —a las 19:24 la página decía «All Systems Operational» porque el
+incidente todavía no estaba publicado, y eso no era prueba de que todo funcionara.
