@@ -1533,3 +1533,38 @@ Queda como defensa en profundidad con su comentario honesto en el código y una 
 en vez de una afirmación de cobertura que no existe.
 
 Gate del slice: `gofmt` limpio, `go vet` limpio, `go test -race ./...` verde en los once paquetes.
+
+**L49 — T7 S2: el veredicto del verificador y las cuatro disposiciones** (2026-12-07)
+
+El verificador independiente (ítem 1 del rubric, obligatorio por el plan del assess) leyó `dd9b0bb..8a63c2e`
+y devolvió **cero hallazgos bloqueantes**, con tres cosas confirmadas que valen la pena: la escritura es una
+sola transacción y ningún error puede commitear (auditó los siete caminos que fallan después de al menos
+una escritura, incluido `marked != 1`); las cinco reclamaciones del adaptador salen como
+`*domain.SemanticError` y ningún fallo de base se disfraza de una; y **no había pérdida de datos**.
+
+Lo que más valor tuvo fue que reprodujo él mismo las tres mutaciones del slice en vez de creerle al doc:
+`kind` never-matching → falla `ClosesDuplicateAlertsAndRepointsTheRest`; `phoneMoves := false` → fallan
+tres; quitar `AND merged_into IS NULL` → suite verde. Coincide con lo que L48 afirmaba, y verificó que
+después de restaurar el archivo `git diff` quedaba vacío.
+
+Cuatro no bloqueantes, y qué se hizo con cada uno:
+
+1. **La dirección del cliente queda varada** en la fila absorbida (`default_address`/`default_lat`/
+   `default_lng`, migración 8): no se transfiere, y nada lo documentaba. **No se transfiere, a propósito**:
+   cuando las dos filas tienen una dirección distinta, cuál gana es una decisión de producto que este
+   issue no pidió, y elegir por el owner —la del sobreviviente, o la más nueva— reescribe un lugar que una
+   persona declaró sobre sí misma. Queda documentado en `domain.ClientMergeOutcome` y en el backlog, con la
+   unidad S4 como dueña. No hay pérdida de datos: la fila conserva todo; lo que se pierde es el pre-fill
+   cuando sólo el absorbido había compartido dirección.
+2. **«The ONLY order» era falso.** Hay tres dependencias que fijan el orden —alertas antes del re-point,
+   eventos antes de mover tickets, liberación antes de reclamar— y entre ellas los pasos son
+   independientes. El comentario ahora dice el orden parcial, y el código no cambió.
+3. **La alerta de duplicado del lado sobreviviente sobrevive**: inalcanzable hoy porque el productor de
+   `posible-duplicado` no existe (`register_client.go:53`, seam no-op desde F1). Fila propia para quien lo
+   cablee, con la pregunta de a qué fila se cuelga la sugerencia.
+4. Las tres carencias del test de esquema ya tenían filas propias desde el radio de S1
+
+(`R3-001`/`002`/`003`); no se duplican.
+
+Los cambios de esta disposición son **comentarios y documentación**: el diff no toca una línea ejecutable,
+así que el veredicto del verificador sigue aplicando al código que revisó. Backlog: abiertos 37 → 39.

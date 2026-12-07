@@ -74,6 +74,13 @@ func (m ClientMerge) Validate() error {
 // keeps it — nothing is lost — but that value no longer resolves to anybody, and
 // the operator has to be told, because the person behind it will keep writing
 // from it. That is the advisory R1-enabled-shadow in its merge form.
+// The client's own address (default_address/default_lat/default_lng, migration 8) is
+// deliberately NOT part of this outcome and is not transferred: it stays on the
+// absorbed row. Whose address wins when both rows have one is a product decision this
+// feature was not asked to make, and guessing it — preferring the survivor's, or
+// preferring the newest — would rewrite a place a person stated about themselves. The
+// consequence is recorded in the feature document and the backlog: the survivor has no
+// address to pre-fill from when only the absorbed row ever shared one.
 type ClientMergeOutcome struct {
 	TicketsMoved           int
 	BookingsMoved          int

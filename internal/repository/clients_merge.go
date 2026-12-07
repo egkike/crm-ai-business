@@ -110,12 +110,14 @@ type mergeRow struct {
 
 // MergeClients implements domain.ClientMergeStore.
 //
-// The order of the writes is the contract, and each step exists because the one
-// after it depends on it: alerts close while they still belong to the absorbed row,
-// events are written while the tickets still do, the identifiers are released by the
-// mark before the survivor claims them, and the audit row is last because it reports
-// the counters only after they are known. Any failure returns without committing and
-// the deferred rollback leaves both clients exactly as they were.
+// Three dependencies fix the order, and only three: the alerts must close while they
+// still belong to the absorbed row, the events must be written while the tickets still
+// do, and the identifiers must be released by the mark before the survivor claims them.
+// Between them the steps are independent — closing alerts, writing events and moving
+// bookings is a partial order, not a total one — and the audit row is last because it
+// reports counters that only exist once everything before it has run. Any failure
+// returns without committing and the deferred rollback leaves both clients exactly as
+// they were.
 func (r *ClientsRepo) MergeClients(ctx context.Context, merge domain.ClientMerge) (domain.ClientMergeOutcome, error) {
 	var outcome domain.ClientMergeOutcome
 
