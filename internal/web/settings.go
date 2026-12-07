@@ -146,6 +146,14 @@ type (
 	AreaDeleter interface {
 		Delete(ctx context.Context, caller auth.Caller, name string, confirm bool) (dto.AreaDeletion, error)
 	}
+
+	// InternalAccountsReader is RF16's team read: the internal accounts with their role, their active
+	// flag, their bookable flag and their buffer. *usecase.AccountsAdmin satisfies it, and its role
+	// rule (Owner and Admin) is re-asserted inside the use case — which is why this page carries no
+	// second permission rule of its own for the read.
+	InternalAccountsReader interface {
+		List(ctx context.Context, caller auth.Caller) (dto.InternalAccountListResult, error)
+	}
 )
 
 // SettingsDependencies is the wiring of the business settings screens (T6). One value for the whole
@@ -169,6 +177,11 @@ type SettingsDependencies struct {
 	AreaCreate AreaCreator
 	AreaRename AreaRenamer
 	AreaDelete AreaDeleter
+
+	// InternalAccounts is RF16's team read (S3a): the internal accounts the staff screen lists. It is
+	// a read and only a read — creating an account with a password and editing its role are the
+	// writes of the next slice, and they arrive as their own ports.
+	InternalAccounts InternalAccountsReader
 }
 
 // validate refuses partial settings wiring, one missing port per message: a screen missing one
@@ -189,6 +202,8 @@ func (d *SettingsDependencies) validate() error {
 		return errors.New("panel web: se requiere el renombrado de áreas")
 	case d.AreaDelete == nil:
 		return errors.New("panel web: se requiere la eliminación de áreas")
+	case d.InternalAccounts == nil:
+		return errors.New("panel web: se requiere el listado de las cuentas internas")
 	}
 	return nil
 }
@@ -1087,4 +1102,174 @@ func areaMemberNames(members []domain.AreaMember) string {
 		names = append(names, name)
 	}
 	return strings.Join(names, ", ")
+}
+
+// --- T6 S3a: the team screen (GET /settings/staff) -------------------------
+
+// The team screen is the third slice of the business settings and the first one that only READS: it
+// lists the internal accounts with their role, their active flag, their bookable flag and their
+// buffer, so the person configuring the business sees who is on the team without an account UUID in
+// sight.
+//
+// What this slice deliberately does NOT do is write. Creating an account with a password and editing
+// its role are the next slice's writes, and a form that could do half of either would be a second,
+// weaker authority over the team: the password has to be hashed by a use case that owns that rule, and
+// a role change is a permission decision. The page says, in its own words, that it is read-only.
+//
+// The gate is the settings surface's: RF16 puts "staff (roles, `is_bookable`, horarios)" in the panel,
+// and PRD §4.1 gives that surface to the Owner and the Admin. A staff member reads tickets, not the
+// team, and a client reads neither — both answer the login, with no use case called.
+
+// pathSettingsStaff is the screen's single route. GET is its only method: there is nothing to submit.
+const pathSettingsStaff = "/settings/staff"
+
+// staffView is everything the team document renders. It is built by the handler and read by the
+// template, and it carries no container and no use case.
+type staffView struct {
+	// Rows are the internal accounts the read answered, in the read's own order.
+	Rows []staffRow
+
+	// Notice is the sentence of a read the use case refused, rendered above the list. Empty when there
+	// is nothing to say.
+	Notice string
+}
+
+// staffRow is one account of the list: the facts the business configured, already read the way a
+// person reads them.
+type staffRow struct {
+	// Name is the human-facing name, or the answer for a row that carries none — never the UUID.
+	Name string
+
+	// Email is the account's identity in the panel and in the login, and the fallback identity when
+	// the row has no name (the schema's display_name defaults to the empty string).
+	Email string
+
+	// Role is the stored role, labeled the way the panel names it.
+	Role string
+
+	// Active and Bookable are the two flags, and Buffer the optional gap between appointments.
+	Active   string
+	Bookable string
+	Buffer   string
+}
+
+// handleSettingsStaff answers GET /settings/staff. The method is checked inside the handler, exactly as
+// every other panel route's is, so a refusal is a Spanish document with its `Allow: GET` instead of the
+// mux's bare English line.
+func (h *Handler) handleSettingsStaff(w http.ResponseWriter, r *http.Request, session sessionState) {
+	if !h.requireMethod(w, r, http.MethodGet) {
+		return
+	}
+
+	// The document's order is the panel's:
+	//
+	//  1. the session: without one, the login;
+	//  2. the caller, whose ROLE is read from the rows on every request, and the Owner/Admin gate. A
+	//     staff member, a client or an account that may no longer act answers the login, because there
+	//     is nothing to tell apart for the person — and no use case is called, because a refused page
+	//     has nothing to read;
+	//  3. the read, which is showStaff.
+	if !session.Active {
+		redirectToLogin(w, r)
+		return
+	}
+
+	caller, ok, err := h.panelCaller(r.Context(), session)
+	if err != nil {
+		log.Printf("panel: no se pudo resolver el caller de las cuentas del equipo: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+	// CanManageWorkflows is owner and admin, and it answers false for an unrecognized role: the gate
+	// fails closed. The use case re-asserts the same rule in its own sentence — this gate only decides
+	// who may see the screen, never who may read the team from another adapter.
+	if !ok || !caller.Role.CanManageWorkflows() {
+		redirectToLogin(w, r)
+		return
+	}
+
+	h.showStaff(w, r, caller, staffView{})
+}
+
+// showStaff reads the team and renders the document. The list a person sees is always the store's.
+//
+// A *domain.SemanticError is the business answer and becomes the page's notice with the sentence the
+// use case wrote. Anything else is the store failing: the panel's generic 500, never an empty list
+// dressed as "no hay cuentas" (S-C2's rule).
+func (h *Handler) showStaff(w http.ResponseWriter, r *http.Request, caller auth.Caller, view staffView) {
+	result, err := h.deps.Settings.InternalAccounts.List(r.Context(), caller)
+	if err != nil {
+		var semantic *domain.SemanticError
+		if !errors.As(err, &semantic) {
+			log.Printf("panel: no se pudieron leer las cuentas del equipo: %v", err)
+			h.renderError(w, http.StatusInternalServerError, msgInternal)
+			return
+		}
+		view.Notice = semantic.Message()
+	} else {
+		view.Rows = staffRowsOf(result.Accounts)
+	}
+
+	// No token is minted for this document: it carries no form, so there is no double-submit field to
+	// fill (C6). A token nobody repeats would be a cookie set for nothing.
+	h.render(w, http.StatusOK, templateSettingsStaff, pageData{
+		Stylesheet: h.stylesheetURL(),
+		Staff:      &view,
+	})
+}
+
+// staffRowsOf maps the read's accounts onto the list. It decides no business fact: every value is the
+// row's, read the way the panel names it.
+func staffRowsOf(accounts []domain.InternalAccount) []staffRow {
+	rows := make([]staffRow, 0, len(accounts))
+	for _, account := range accounts {
+		name := strings.TrimSpace(account.DisplayName)
+		if name == "" {
+			// The schema's display_name defaults to the empty string, so an account may genuinely have
+			// no name. The screen says so and shows the address, which is the identity the row does
+			// have — never the UUID, which names nothing a person recognizes.
+			name = "sin nombre configurado"
+		}
+		rows = append(rows, staffRow{
+			Name:     name,
+			Email:    account.Email,
+			Role:     staffRoleLabel(account.Role),
+			Active:   staffFlagLabel(account.IsActive, "activa", "desactivada"),
+			Bookable: staffFlagLabel(account.IsBookable, "agendable", "no agendable"),
+			Buffer:   staffBufferLabel(account.BufferMinutes),
+		})
+	}
+	return rows
+}
+
+// staffRoleLabel is the panel's word for a stored role. The three internal roles have a label of their
+// own and anything else is shown verbatim: an unknown value is a fact about the stored row, and the
+// screen must not invent a role by defaulting one.
+func staffRoleLabel(role string) string {
+	switch role {
+	case string(auth.RoleOwner):
+		return "Owner"
+	case string(auth.RoleAdmin):
+		return "Admin"
+	case string(auth.RoleStaff):
+		return "Staff"
+	}
+	return role
+}
+
+// staffFlagLabel reads one boolean column as the page's two words.
+func staffFlagLabel(flag bool, yes, no string) string {
+	if flag {
+		return yes
+	}
+	return no
+}
+
+// staffBufferLabel reads the optional buffer of RF10. Nil is the schema's NULL — "no buffer configured"
+// — which is a different fact from an explicit 0, so the page says each one in its own words.
+func staffBufferLabel(minutes *int) string {
+	if minutes == nil {
+		return "sin buffer configurado"
+	}
+	return strconv.Itoa(*minutes) + " min"
 }

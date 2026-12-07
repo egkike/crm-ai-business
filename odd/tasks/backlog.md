@@ -16,10 +16,12 @@
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (22)
+## Abiertos (24)
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
+| R4-001 (review-af9acf0e24312ecb) | El documento de áreas lee y renderiza TODAS las áreas con sus miembros y, para el Owner, dos formularios por fila: nada acota el tamaño de la lista ni la pagina, así que el costo de lectura y el tamaño de la respuesta crecen con la cantidad de áreas en cada carga y otra vez en cada acción rechazada que re-renderiza | **La unidad que pagine una lista de settings** (hoy áreas y staff; un negocio chico tiene un puñado). Fix anotado: un tope con paginación como la del board, o un techo declarado y medido |
+| R3-assignee-filter-shows-uuid (worker de T6 S3a) | El chip del filtro del board imprime el id crudo cuando el filtro nombra una cuenta (`asignado a <uuid>`), porque ese id puede no estar entre las filas de la página: la lectura de nombres del slice resuelve los asignados visibles, no el filtro | **S3b o la unidad que convierta ese filtro en un `select`** alimentado por la lectura del equipo. Fix anotado: resolver el nombre del filtro con la misma lectura, o reemplazar el campo por el selector de staff |
 | R3-confirmation-sentence-speaks-agent-copy (review de T6 S2) | La sentencia de confirmación de `usecase.AreaAdmin.Delete` termina en vocabulario de agente — «Volvé a llamar con confirm=true para eliminarla definitivamente.» — y el panel la muestra VERBATIM al Owner porque la sentencia tiene un solo dueño. En el chat es correcta; en una pantalla es ruido técnico | **Unidad que toque `usecase.AreaAdmin.Delete`** (`internal/application/usecase/areas_admin.go`). Fix anotado: redactar la confirmación sin vocabulario de tool y actualizar los tests de las dos capas que la fijan |
 | R3-001 (review-4506cc823a8449d0) | Las aserciones por formulario de `TestTicketDetailFormsCarryTheTokenAndTheBoardView` cubren transición, comentario y tomar, pero nunca el token CSRF ni los `f_*` del formulario de ASIGNAR: una regresión de la plantilla ahí (p. ej. perder el `csrf` bajo `CanAssign`) no la caza esta suite | **Próxima unidad que toque `internal/web/ticket_test.go`**. Fix anotado: extender la tabla de formularios al de asignar |
 | R3-004 (review-4506cc823a8449d0) | `TestTheDetailRouteDoesNotSwallowTheFourActions` pinnea sólo el POST de transición contra la ruta comodín nueva; comentario, tomar y asignar quedan cubiertos sólo implícitamente por los tests del board. La precedencia del mux hace la ruta específica más concreta, así que el riesgo es latente y no activo | **Próxima unidad que toque `internal/web/ticket_test.go`**. Fix anotado: recorrer las cuatro acciones en esa tabla |

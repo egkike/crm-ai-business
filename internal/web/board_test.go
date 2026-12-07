@@ -203,6 +203,30 @@ func (s *stubStanding) AccountEligibility(_ context.Context, accountID string) (
 	return s.standing, nil
 }
 
+// stubAssigneeNames is the board's narrow name read: it answers the names it was scripted with for
+// the ids it was ASKED about — never a whole roster — and records every read, so a test can pin that
+// one page resolves its assignees once and that an id with no answer stays absent (the template then
+// renders the id).
+type stubAssigneeNames struct {
+	names map[string]string
+	err   error
+	reads [][]string
+}
+
+func (s *stubAssigneeNames) AccountDisplayNames(_ context.Context, accountIDs []string) (map[string]string, error) {
+	s.reads = append(s.reads, append([]string(nil), accountIDs...))
+	if s.err != nil {
+		return nil, s.err
+	}
+	answered := make(map[string]string, len(accountIDs))
+	for _, accountID := range accountIDs {
+		if name, found := s.names[accountID]; found {
+			answered[accountID] = name
+		}
+	}
+	return answered, nil
+}
+
 // stubAreas is the area read: the filter's options and the names of the rows.
 type stubAreas struct {
 	areas []domain.Area
@@ -229,6 +253,9 @@ func panelBoardFakes() *BoardDependencies {
 		Assign:     &stubAssign{},
 		Accounts:   &stubStanding{standing: dto.AccountEligibility{Exists: true, Role: string(auth.RoleStaff), Enabled: true}},
 		Areas:      &stubAreas{},
+		// Sin nombres scripteados el double no responde por ningún id, que es el caso del tablero
+		// que conserva el id de una cuenta sin fila.
+		AssigneeNames: &stubAssigneeNames{},
 	}
 }
 
@@ -1220,7 +1247,7 @@ func TestThePanelNeverImportsSQL(t *testing.T) {
 // --- the wiring ------------------------------------------------------------
 
 // TestNewHandlerRefusesAnIncompleteBoard pins the fail-closed composition of B1's surface: a
-// board missing any of its eight ports refuses to be built.
+// board missing any of its ports refuses to be built.
 func TestNewHandlerRefusesAnIncompleteBoard(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -1234,6 +1261,7 @@ func TestNewHandlerRefusesAnIncompleteBoard(t *testing.T) {
 		{name: "sin asignar", mutate: func(d *BoardDependencies) { d.Assign = nil }},
 		{name: "sin cuentas", mutate: func(d *BoardDependencies) { d.Accounts = nil }},
 		{name: "sin áreas", mutate: func(d *BoardDependencies) { d.Areas = nil }},
+		{name: "sin nombres de cuentas", mutate: func(d *BoardDependencies) { d.AssigneeNames = nil }},
 	}
 
 	for _, tc := range cases {
@@ -1274,4 +1302,86 @@ func TestNewHandlerRefusesAnIncompleteBoard(t *testing.T) {
 // it has to carry the same TYPE the use case returns (a plain error would take the 500 branch).
 func rejection(sentence string) error {
 	return domain.NewSemanticError(domain.CodeTicketNotFound, sentence)
+}
+
+// --- the assignee column (T6 S3a) -------------------------------------------
+
+// TestBoardRendersTheAssigneeNameInsteadOfTheUUID pins the reason this slice exists: a row assigned
+// to somebody else shows that person's NAME, resolved with ONE narrow read for the whole page (the
+// ids deduplicated), and the account's UUID never reaches the document.
+func TestBoardRendersTheAssigneeNameInsteadOfTheUUID(t *testing.T) {
+	const first = "11111111-1111-4111-8111-111111111111"
+	const second = "22222222-2222-4222-8222-222222222222"
+
+	board := panelBoardFakes()
+	board.List = &visibilityBoard{tickets: []dto.TicketRecord{
+		boardTicket(first, "nuevo", otherAccount),
+		boardTicket(second, "nuevo", otherAccount),
+	}}
+	names := &stubAssigneeNames{names: map[string]string{otherAccount: "Ana Pérez"}}
+	board.AssigneeNames = names
+	// El board lo lee el Owner: la visibilidad de RF8 es de la persona, y un staff no vería el
+	// ticket asignado a otra cuenta (y entonces no habría nombre que resolver).
+	board.Accounts = &stubStanding{standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleOwner)}}
+	panel := buildBoardPanel(t, signedIn(t), board)
+
+	rec := get(panel, "/", "127.0.0.1:3002", boardCookies())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / = %d, se espera 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "Ana Pérez") {
+		t.Fatalf("la fila no muestra el nombre de la cuenta asignada; el cuerpo es\n%s", body)
+	}
+	if strings.Contains(body, otherAccount) {
+		t.Fatalf("el board sigue mostrando el UUID de la cuenta asignada; el cuerpo es\n%s", body)
+	}
+	if len(names.reads) != 1 {
+		t.Fatalf("lecturas de nombres = %d, se espera una por página", len(names.reads))
+	}
+	if got := names.reads[0]; len(got) != 1 || got[0] != otherAccount {
+		t.Fatalf("la lectura pidió %v, se esperaba una sola vez la cuenta repetida", got)
+	}
+}
+
+// TestBoardFallsBackToTheIDWhenTheAccountHasNoRow pins the honest degradation: an id the read does
+// not answer (an account deleted after the assignment) renders as the id the page already had — not a
+// blank cell, and not a 500.
+func TestBoardFallsBackToTheIDWhenTheAccountHasNoRow(t *testing.T) {
+	const ticket = "11111111-1111-4111-8111-111111111111"
+
+	board := panelBoardFakes()
+	board.List = &visibilityBoard{tickets: []dto.TicketRecord{boardTicket(ticket, "nuevo", otherAccount)}}
+	board.AssigneeNames = &stubAssigneeNames{}
+	board.Accounts = &stubStanding{standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleOwner)}}
+	panel := buildBoardPanel(t, signedIn(t), board)
+
+	rec := get(panel, "/", "127.0.0.1:3002", boardCookies())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / con una cuenta sin fila = %d, se espera 200", rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, otherAccount) {
+		t.Fatalf("la fila quedó en blanco en vez de mostrar el id conocido; el cuerpo es\n%s", body)
+	}
+}
+
+// TestBoardFailsClosedWhenTheNameReadBreaks pins the one case that is NOT a degradation: a store that
+// cannot answer the names is the board's read failing, and the panel answers its single 500 instead of
+// quietly rendering UUIDs where names belong (the same rule the area read follows).
+func TestBoardFailsClosedWhenTheNameReadBreaks(t *testing.T) {
+	const ticket = "11111111-1111-4111-8111-111111111111"
+
+	board := panelBoardFakes()
+	board.List = &visibilityBoard{tickets: []dto.TicketRecord{boardTicket(ticket, "nuevo", otherAccount)}}
+	board.AssigneeNames = &stubAssigneeNames{err: errors.New("disco lleno")}
+	board.Accounts = &stubStanding{standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleOwner)}}
+	panel := buildBoardPanel(t, signedIn(t), board)
+
+	rec := get(panel, "/", "127.0.0.1:3002", boardCookies())
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET / con la lectura de nombres rota = %d, se espera 500", rec.Code)
+	}
 }

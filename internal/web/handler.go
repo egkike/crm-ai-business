@@ -8,7 +8,8 @@
 // `/`, four POSTs per ticket, and the single-ticket document at `/tickets/{id}` of S4), the
 // workflow editor (`/workflows`: its document and its save), the catalog screen of the business
 // settings (`/settings/catalogo`: its list and search, and the form that creates and edits one
-// item) and the settings screens the next slices add here.
+// item), the areas screen (`/settings/areas`), the team screen (`/settings/staff`) and the settings
+// screens the next slices add here.
 //
 // The use cases those verbs need are wired at composition (C8 item 7): a missing dependency
 // must refuse to start with a Spanish message, never panic on the first form submission.
@@ -248,6 +249,11 @@ func (h *Handler) routes() *http.ServeMux {
 	// dispatcher of its four actions (POST), for the same reason.
 	mux.Handle(pathSettingsAreas, h.withSession(h.handleSettingsAreas))
 
+	// T6's team screen (S3a): ONE route and ONE method — the listing of the internal accounts. It is
+	// the settings slice that only reads: creating an account with a password and editing its role
+	// arrive with their own routes and their own use cases.
+	mux.Handle(pathSettingsStaff, h.withSession(h.handleSettingsStaff))
+
 	mux.Handle("/", h.withSession(h.handleDocument))
 	return mux
 }
@@ -405,6 +411,10 @@ type pageData struct {
 	// that creates one, the row form that renames one and the confirmation of a delete. It is nil
 	// for every other document.
 	Areas *areasView
+
+	// Staff is the state of the team screen (T6 S3a): the internal accounts it lists with their role,
+	// their active and bookable flags and their buffer. It is nil for every other document.
+	Staff *staffView
 
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix

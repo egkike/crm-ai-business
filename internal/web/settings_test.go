@@ -90,13 +90,14 @@ func (s *stubCatalogUpdate) Execute(_ context.Context, caller auth.Caller, id st
 // scripts the field it needs.
 func panelSettingsFakes() *SettingsDependencies {
 	return &SettingsDependencies{
-		CatalogSearch: &stubCatalogSearch{},
-		CatalogCreate: &stubCatalogCreate{},
-		CatalogUpdate: &stubCatalogUpdate{},
-		AreaList:      &stubAreaList{},
-		AreaCreate:    &stubAreaCreate{},
-		AreaRename:    &stubAreaRename{},
-		AreaDelete:    &stubAreaDelete{},
+		CatalogSearch:    &stubCatalogSearch{},
+		CatalogCreate:    &stubCatalogCreate{},
+		CatalogUpdate:    &stubCatalogUpdate{},
+		AreaList:         &stubAreaList{},
+		AreaCreate:       &stubAreaCreate{},
+		AreaRename:       &stubAreaRename{},
+		AreaDelete:       &stubAreaDelete{},
+		InternalAccounts: &stubInternalAccounts{},
 	}
 }
 
@@ -1589,6 +1590,7 @@ func TestNewHandlerRefusesAnIncompleteSettingsSurface(t *testing.T) {
 		{name: "sin alta de áreas", mutate: func(d *SettingsDependencies) { d.AreaCreate = nil }},
 		{name: "sin renombrado de áreas", mutate: func(d *SettingsDependencies) { d.AreaRename = nil }},
 		{name: "sin baja de áreas", mutate: func(d *SettingsDependencies) { d.AreaDelete = nil }},
+		{name: "sin listado de cuentas internas", mutate: func(d *SettingsDependencies) { d.InternalAccounts = nil }},
 	}
 
 	for _, tc := range cases {
@@ -1624,4 +1626,260 @@ func TestNewHandlerRefusesAnIncompleteSettingsSurface(t *testing.T) {
 			t.Fatal("NewHandler() = nil error, se espera el rechazo de un panel sin settings")
 		}
 	})
+}
+
+// --- doubles and fixtures of the team screen (T6 S3a) ----------------------
+
+// stubInternalAccounts is RF16's team read: it records the caller of every call and answers the
+// accounts a test scripts. An empty list is a business with no internal accounts yet, which is a
+// valid answer and never an error.
+type stubInternalAccounts struct {
+	callers  []auth.Caller
+	accounts []domain.InternalAccount
+	err      error
+}
+
+func (s *stubInternalAccounts) List(_ context.Context, caller auth.Caller) (dto.InternalAccountListResult, error) {
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.InternalAccountListResult{}, s.err
+	}
+	return dto.InternalAccountListResult{Accounts: s.accounts}, nil
+}
+
+// staffSettings is the settings wiring of the team suite: the team double, addressable by the test
+// that scripts it. The catalog and the areas keep their zero-value doubles: the team screen never
+// calls them, and NewHandler refuses a partial surface.
+func staffSettings() (*SettingsDependencies, *stubInternalAccounts) {
+	team := &stubInternalAccounts{}
+	settings := panelSettingsFakes()
+	settings.InternalAccounts = team
+	return settings, team
+}
+
+// buildStaffPanelForRole is the team suite's panel: the panel's real identity chain (session →
+// Accounts.AccountEligibility → auth.Caller) with the settings wiring of the screen.
+func buildStaffPanelForRole(t *testing.T, settings *SettingsDependencies, role auth.Role) *Handler {
+	t.Helper()
+	return buildCatalogPanelForRole(t, settings, role)
+}
+
+// teamFixture is the team the screen lists: the Owner, a bookable staff member with an explicit zero
+// buffer and a deactivated admin with the schema's NULL buffer.
+func teamFixture() []domain.InternalAccount {
+	zero := 0
+	return []domain.InternalAccount{
+		{
+			ID:          "00000000-0000-4000-8000-000000000001",
+			DisplayName: "Dueña del negocio",
+			Email:       "owner@example.com",
+			Role:        string(auth.RoleOwner),
+			IsActive:    true,
+		},
+		{
+			ID:            "00000000-0000-4000-8000-000000000002",
+			DisplayName:   "Ana Pérez",
+			Email:         "ana@example.com",
+			Role:          string(auth.RoleStaff),
+			IsActive:      true,
+			IsBookable:    true,
+			BufferMinutes: &zero,
+		},
+		{
+			ID:          "00000000-0000-4000-8000-000000000003",
+			DisplayName: "Beto Ruiz",
+			Email:       "beto@example.com",
+			Role:        string(auth.RoleAdmin),
+			IsActive:    false,
+		},
+	}
+}
+
+// --- GET /settings/staff: who reads it and what it shows -------------------
+
+// TestStaffListRendersForOwnerAndAdmin pins the document of RF16's team screen: the Owner and the
+// Admin see one row per internal account with its name, its identity, its role, its active flag, its
+// bookable flag and its buffer — and a name configured nowhere falls back to the address, never to
+// the UUID.
+func TestStaffListRendersForOwnerAndAdmin(t *testing.T) {
+	for _, role := range []auth.Role{auth.RoleOwner, auth.RoleAdmin} {
+		t.Run(string(role), func(t *testing.T) {
+			settings, team := staffSettings()
+			team.accounts = teamFixture()
+			panel := buildStaffPanelForRole(t, settings, role)
+
+			rec := get(panel, pathSettingsStaff, "127.0.0.1:3002", authenticated())
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s como %s = %d, se espera 200", pathSettingsStaff, role, rec.Code)
+			}
+			body := rec.Body.String()
+			for _, want := range []string{
+				// El nombre humano y la identidad de la cuenta, en la misma columna.
+				"Dueña del negocio", "owner@example.com",
+				"Ana Pérez", "ana@example.com",
+				"Beto Ruiz",
+				// El rol que el panel nombra, y las dos banderas con sus palabras.
+				"Owner", "Admin", "Staff",
+				"activa", "desactivada",
+				"agendable", "no agendable",
+				// El buffer: el 0 explícito y el NULL del esquema se leen distinto.
+				"0 min", "sin buffer configurado",
+			} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("el documento no muestra %q; el cuerpo es\n%s", want, body)
+				}
+			}
+			// La pantalla es de lectura: lo dice y no ofrece un control que todavía no existe.
+			if !strings.Contains(body, "sólo de lectura") {
+				t.Fatalf("el documento no dice que la pantalla es de lectura; el cuerpo es\n%s", body)
+			}
+			if len(team.callers) != 1 {
+				t.Fatalf("lecturas = %d, se espera una", len(team.callers))
+			}
+			if team.callers[0].Role != role {
+				t.Fatalf("la lectura viajó con el rol %q, se espera %q", team.callers[0].Role, role)
+			}
+		})
+	}
+}
+
+// TestStaffRefusesEveryRoleBelowOwnerAndAdmin pins the gate of the document: a staff member, a client,
+// an unrecognized role and an account that may no longer act all answer the login, with NO use case
+// called — a refused page has nothing to read, and the team is not enumerable from below.
+func TestStaffRefusesEveryRoleBelowOwnerAndAdmin(t *testing.T) {
+	cases := []struct {
+		name     string
+		standing dto.AccountEligibility
+	}{
+		{name: "staff", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleStaff)}},
+		{name: "cliente", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleClient)}},
+		{name: "rol desconocido", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: "fantasma"}},
+		{name: "la cuenta ya no existe", standing: dto.AccountEligibility{}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, team := staffSettings()
+			team.accounts = teamFixture()
+			panel := buildCatalogPanel(t, settings, tc.standing)
+
+			rec := get(panel, pathSettingsStaff, "127.0.0.1:3002", authenticated())
+
+			if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+				t.Fatalf("GET %s = %d → %q, se espera 303 /login",
+					pathSettingsStaff, rec.Code, rec.Header().Get("Location"))
+			}
+			if len(team.callers) != 0 {
+				t.Fatalf("un rol sin permiso llegó al caso de uso: %d lecturas", len(team.callers))
+			}
+		})
+	}
+}
+
+// TestStaffEmptyListSaysSoWithoutATable pins the empty state: no rows is its own sentence, not an
+// empty table with a header and nothing under it.
+func TestStaffEmptyListSaysSoWithoutATable(t *testing.T) {
+	settings, team := staffSettings()
+	team.accounts = nil
+	panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsStaff, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s sin cuentas = %d, se espera 200", pathSettingsStaff, rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "todavía no tiene cuentas internas") {
+		t.Fatalf("el estado vacío no tiene su propia frase; el cuerpo es\n%s", body)
+	}
+	if strings.Contains(body, "<table") {
+		t.Fatalf("el estado vacío renderiza una tabla sin filas; el cuerpo es\n%s", body)
+	}
+}
+
+// TestStaffReadFailureIs500 pins the one 500: a broken store is never an empty list dressed as "no
+// hay cuentas", which would be a different and false answer (S-C2's rule).
+func TestStaffReadFailureIs500(t *testing.T) {
+	settings, team := staffSettings()
+	team.err = errors.New("disco lleno")
+	panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsStaff, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET %s con el almacén roto = %d, se espera 500", pathSettingsStaff, rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, msgInternal) {
+		t.Fatalf("el 500 no es el documento del panel; el cuerpo es\n%s", body)
+	}
+}
+
+// TestStaffRefusesAnotherVerb pins the route's one method: the 405 is the panel's Spanish document
+// with `Allow: GET`, and no use case is reached.
+func TestStaffRefusesAnotherVerb(t *testing.T) {
+	settings, team := staffSettings()
+	panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := issue(panel, http.MethodPut, pathSettingsStaff, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT %s = %d, se espera 405", pathSettingsStaff, rec.Code)
+	}
+	if got, want := rec.Header().Get("Allow"), "GET"; got != want {
+		t.Fatalf("Allow = %q, se espera %q", got, want)
+	}
+	if !strings.Contains(rec.Body.String(), msgMethodNotAllowed) {
+		t.Fatalf("el 405 no es un documento en español con la frase del panel; el cuerpo es\n%s", rec.Body.String())
+	}
+	if len(team.callers) != 0 {
+		t.Fatal("un método que la ruta no acepta llegó a un caso de uso")
+	}
+}
+
+// TestStaffPageCarriesNoFormAndNoToken pins what this slice is NOT: the page lists and nothing else.
+// A form would promise a write the slice does not have, and a CSRF field would be a token with no
+// submission to protect.
+func TestStaffPageCarriesNoFormAndNoToken(t *testing.T) {
+	settings, team := staffSettings()
+	team.accounts = teamFixture()
+	panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsStaff, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, se espera 200", pathSettingsStaff, rec.Code)
+	}
+	body := rec.Body.String()
+	for _, banned := range []string{"<form", `name="csrf"`, `type="password"`, `type="submit"`} {
+		if strings.Contains(body, banned) {
+			t.Fatalf("la pantalla de lectura contiene %q; el cuerpo es\n%s", banned, body)
+		}
+	}
+	if got := rec.Header().Get("Set-Cookie"); strings.Contains(got, csrfCookieName) {
+		t.Fatalf("la pantalla emitió el token CSRF sin formulario: %q", got)
+	}
+}
+
+// TestStaffSemanticRejectionBecomesTheNotice pins the other half of the read's answer: a business
+// refusal is a 200 with the sentence the use case wrote — never a 500, and never an empty list that
+// would claim the business has no team.
+func TestStaffSemanticRejectionBecomesTheNotice(t *testing.T) {
+	settings, team := staffSettings()
+	team.err = domain.NewSemanticError(domain.CodeRoleNotAllowed,
+		"solo el Owner y el Admin pueden ver las cuentas del equipo.")
+	panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsStaff, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s con un rechazo semántico = %d, se espera 200 con el aviso", pathSettingsStaff, rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "solo el Owner y el Admin pueden ver las cuentas del equipo.") {
+		t.Fatalf("el rechazo del caso de uso no llegó al documento; el cuerpo es\n%s", body)
+	}
+	if strings.Contains(body, "todavía no tiene cuentas internas") {
+		t.Fatalf("un rechazo se renderizó como un equipo vacío; el cuerpo es\n%s", body)
+	}
 }

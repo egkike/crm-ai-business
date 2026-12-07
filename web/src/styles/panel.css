@@ -362,6 +362,13 @@ a {
     line-height: var(--leading-label);
   }
 
+  /* Equipo de los settings (T6 S3a). La misma forma que .area-name + .area-members: el nombre de la
+     persona lleva el peso fuerte y la identidad de la cuenta, debajo, el tamaño meta del sistema. */
+  .staff-name {
+    display: block;
+    font-weight: var(--weight-strong);
+  }
+
   /* Las dos acciones de una fila: el formulario de renombrado y el de eliminación. Se reacomodan
      solos cuando el ancho de la celda deja de alcanzar, sin media query. */
   .area-row-form {

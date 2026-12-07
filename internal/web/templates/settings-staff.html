@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cuentas del equipo · Panel interno</title>
+  {{if .Stylesheet}}<link rel="stylesheet" href="{{.Stylesheet}}">{{end}}
+</head>
+<body>
+  <main class="board">
+    <header class="board-header">
+      <h1 class="board-title">Cuentas del equipo</h1>
+      <p class="board-meta">Quién trabaja en el negocio, con su rol, si puede entrar al panel, si su agenda se puede reservar y el tiempo que necesita entre un turno y el siguiente.</p>
+    </header>
+
+    <!-- El aviso de la lectura que el caso de uso rechazó. La sentencia es del servidor y acá no se
+         reescribe: el transporte sólo decide cómo se ve. -->
+    {{if .Staff.Notice}}<div class="form-error" role="alert"><p>{{.Staff.Notice}}</p></div>{{end}}
+
+    <!-- Esta pantalla es de LECTURA en este slice, y lo dice en vez de ofrecer un control que
+         todavía no existe: crear una cuenta con contraseña y cambiar roles son escrituras con sus
+         propias reglas, y llegan con su caso de uso. Sin formulario y sin campo de token, porque no
+         hay nada que enviar. -->
+    <p class="card-meta">Por ahora esta pantalla es sólo de lectura: crear cuentas con contraseña y cambiar roles llega con la próxima pantalla de los settings.</p>
+
+    {{if .Staff.Rows}}
+    <section class="board-tickets" aria-labelledby="staff-list-title">
+      <h2 class="board-section-title" id="staff-list-title">Equipo</h2>
+      <table class="board-table">
+        <thead>
+          <tr>
+            <th scope="col">Nombre</th>
+            <th scope="col">Rol</th>
+            <th scope="col">Estado</th>
+            <th scope="col">Agenda</th>
+            <th scope="col">Buffer</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Staff.Rows}}
+          <tr>
+            <!-- El nombre humano y, debajo, la identidad con la que la cuenta entra al panel: una
+                 cuenta sin nombre configurado se dice tal cual y muestra su email, nunca su UUID. -->
+            <td><span class="staff-name">{{.Name}}</span> <span class="card-meta">{{.Email}}</span></td>
+            <td>{{.Role}}</td>
+            <td>{{.Active}}</td>
+            <td>{{.Bookable}}</td>
+            <td>{{.Buffer}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </section>
+    {{else if not .Staff.Notice}}
+    <!-- Sin filas no hay tabla: una tabla vacía no dice nada y una frase sí. El aviso de una lectura
+         rechazada no convive con esta frase: un rechazo no es «no hay cuentas», es otra respuesta y
+         se queda sola. -->
+    <p class="card-meta">El negocio todavía no tiene cuentas internas: <code>crm-ai-business setup --create-owner</code> crea la primera.</p>
+    {{end}}
+  </main>
+</body>
+</html>

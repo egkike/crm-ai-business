@@ -214,6 +214,87 @@ type AccountDirectory interface {
 	AccountExistsByID(ctx context.Context, id string) (bool, error)
 }
 
+// InternalAccount is one internal account as the business configures it (RF16's
+// staff settings: "staff (roles, `is_bookable`, horarios)"). It is a domain entity,
+// so it carries no wire tags: the transport adapters map it.
+//
+// The human-readable identity is DisplayName, which the schema declares NOT NULL
+// DEFAULT ” — so a row MAY carry no name at all, and Email is then the only
+// identity it has. That is the schema's fact, not a limit of this read: the panel
+// falls back to Email instead of inventing a name, and never shows the UUID to the
+// person configuring the team.
+type InternalAccount struct {
+	// ID is the internal UUID primary key.
+	ID string
+
+	// DisplayName is the human-facing name, or the empty string when the row was
+	// created without one (the column's default).
+	DisplayName string
+
+	// Email is the login identifier and the account's one identity when
+	// DisplayName is empty.
+	Email string
+
+	// Role is the stored role text, verbatim ("owner", "admin", "staff"). It
+	// travels unmapped for the same reason domain.AccountCredentials.Role does: the
+	// domain does not import internal/auth, and a consumer that acts on it goes
+	// through auth.Role.Valid, which rejects an unknown value instead of defaulting
+	// one.
+	Role string
+
+	// IsActive is the row's is_active flag. A deactivated account is listed: the
+	// person configuring the team needs to see who is turned off.
+	IsActive bool
+
+	// IsBookable is the bookable-staff flag of RF10 ("staff con `is_bookable` tiene
+	// horarios semanales, excepciones y `buffer_min` opcional").
+	IsBookable bool
+
+	// BufferMinutes is the optional gap between appointments (RF10). Nil means the
+	// column is NULL — "no buffer configured" — which the schema keeps distinct from
+	// 0, an explicit "no gap needed".
+	BufferMinutes *int
+}
+
+// InternalAccountStore is the driven port of the internal-accounts read: the team
+// the Owner and the Admin configure from the panel's settings (RF16).
+//
+// It is a WRITE-FREE read, and it is deliberately not the directory every layer
+// gets: who may read it is the use case's decision (usecase.AccountsAdmin re-asserts
+// the business-settings role rule), and the accounts a ticket or an area already
+// names are resolved through AccountNameReader, which cannot enumerate.
+type InternalAccountStore interface {
+	// ListInternalAccounts returns every INTERNAL account (owner, admin and staff —
+	// a client is a customer, never part of the team), ordered by display name and
+	// then by e-mail. A business with only the bootstrap Owner answers one row; an
+	// empty slice is possible in theory and is not an error.
+	ListInternalAccounts(ctx context.Context) ([]InternalAccount, error)
+}
+
+// AccountNameReader is the narrow read of the display names of accounts a caller
+// ALREADY named: the assignee of the tickets on one board page, the assignee of one
+// ticket.
+//
+// It exists as its own port instead of a method of InternalAccountStore for two
+// reasons that are both about privilege:
+//
+//   - the board and the ticket detail are read by EVERY internal role, while the
+//     team listing of RF16 is Owner and Admin only. Sharing one interface would make
+//     every staff request carry a method that enumerates the team;
+//   - it cannot enumerate: it answers names for the ids it is given, so it cannot be
+//     turned into "who works here?" by a caller that may not ask (least privilege,
+//     AGENTS.md §Cybersecurity).
+//
+// A missing row is simply absent from the answer: the panel then renders the id it
+// already had, which is honest and never a blank cell.
+type AccountNameReader interface {
+	// AccountDisplayNames returns the display name of each internal account in
+	// accountIDs. Ids no row carries are absent from the map, and an account whose
+	// display_name is empty maps to the empty string (the caller decides the
+	// fallback). An empty input answers an empty map without touching the database.
+	AccountDisplayNames(ctx context.Context, accountIDs []string) (map[string]string, error)
+}
+
 // AlertKind is the closed alert vocabulary of PRD §3.7 ("`alerts`: Alertas
 // pendientes — tipo (overdue/on-enter/on-exit/inactividad/nuevo-ticket/
 // posible-duplicado/seguimiento-lead)").

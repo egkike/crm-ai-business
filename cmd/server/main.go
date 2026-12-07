@@ -531,6 +531,19 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+	// The internal-accounts read of the panel (F4 T6 S3a): ONE adapter answers the two reads the
+	// settings need — RF16's team listing and the narrow name read the board renders instead of an
+	// account UUID — because both read the same table with the same identity columns. The listing's
+	// use case re-asserts its Owner/Admin rule; the name read is the narrow one every internal role's
+	// board consumes, and it cannot enumerate.
+	accountsRepo, err := repository.NewAccountsRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	accountsAdmin, err := usecase.NewAccountsAdmin(accountsRepo)
+	if err != nil {
+		return app{}, err
+	}
 	// The compiled design layer, embedded in the binary. A tree without a build is a valid
 	// development state (documents render without a stylesheet); an AMBIGUOUS asset set —
 	// more than one CSS bundle, which is a half-published dist — refuses the start here.
@@ -556,6 +569,9 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			// role of a panel request is read from the rows on every request (RF13).
 			Accounts: ticketsRepo,
 			Areas:    areas,
+			// The assignee column shows a person, not a UUID: the narrow read answers names for
+			// the accounts the page already names, and an account no row carries stays as its id.
+			AssigneeNames: accountsRepo,
 		},
 		// The workflow editor (F4 T5). The three use cases are the ones the MCP tools already
 		// use: a second set would be a second wiring of the same reads and of the same save. The
@@ -579,6 +595,9 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			AreaCreate:    areaAdmin,
 			AreaRename:    areaAdmin,
 			AreaDelete:    areaAdmin,
+			// La pantalla del equipo (S3a) lee las cuentas internas con su propio caso de uso: es
+			// una lectura suya, con su regla de rol re-afirmada adentro.
+			InternalAccounts: accountsAdmin,
 		},
 	})
 	if err != nil {

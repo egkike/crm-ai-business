@@ -1268,3 +1268,26 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   inofensivo y reusa el double-submit, pero «sin campo» no significa «sin cookie».
 - **Tamaño de los slices**: el harness midió 1805 líneas en S1 y 1367 en S2. Se registra, no se reescribe la
   historia.
+
+**L38 — T6 S3a: la lectura de cuentas, y los UUID que dejan de verse** (2026-12-06)
+
+- **S3a entregado** sin reusar nada: entidad `InternalAccount` y **dos puertos** en `internal/domain/ports.go`
+  (`InternalAccountStore` para enumerar el equipo, `AccountNameReader` para resolver nombres de ids que
+  el llamador ya tiene), su adaptador SQLite (`internal/repository/accounts.go`, prepared statements y
+  placeholders por aridad) y `usecase.AccountsAdmin.List` con la regla de roles re-afirmada ahí.
+- **Dos puertos y no uno** es la decisión que importa: enumerar cuentas es Owner/Admin, resolver un nombre
+  es para cualquier rol interno y **no puede enumerar** (responde sólo ids que ya viajan en la página). Un
+  puerto único habría dejado el listado del equipo al alcance de staff.
+- **El board y el detalle muestran personas**: `sin asignar` → `vos` → **nombre** → id como último recurso
+  honesto. Una lectura de nombres por página, deduplicada por id; una cuenta que ya no existe deja el id y
+  nunca rompe la página; una lectura rota es el 500 del panel, igual que la de áreas.
+- **La identidad legible es `display_name`**, con `email` como respaldo cuando viene vacío (es el default
+  real de la columna): la pantalla dice «sin nombre configurado» y muestra el email, **nunca el UUID**.
+  `buffer_min` distingue `NULL` (sin buffer) de `0` explícito, y se muestran distinto.
+- **`/settings/staff` es sólo lectura en este slice** (Owner y Admin), sin formulario ni campo de token;
+  el alta con contraseña y la edición de rol/flags son S3b, con verificador por ser credenciales.
+- **Al backlog**: el chip del filtro del board todavía imprime el id crudo (`R3-assignee-filter-shows-uuid`),
+  porque el id del filtro puede no estar entre las filas; y el listado de áreas que reportó S2
+  (`R4-001`, sin tope ni paginación).
+- **Ojo con el wiring**: `BoardDependencies` ganó un noveno puerto requerido; el panel sigue fail-closed y
+  todos los fixtures se actualizaron, pero cualquier cableado fuera del árbol tiene que agregarlo.
