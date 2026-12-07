@@ -1414,3 +1414,15 @@ pregunta concreta («¿qué pasa si…?») encuentra la pérdida de datos. Los d
 - **La lección del día, en una línea**: el review nativo mira el diff; el verificador con una pregunta
   concreta encuentra la pérdida de datos. Los dos, no uno — y la pérdida de datos de S5 (NaN) no la veían
   los doce tests que el slice ya tenía.
+
+**L45 — Incidente de la fase: GitHub no disparó los workflows del PR #191** (2026-12-06)
+
+Al abrir el PR de T6, GitHub **no creó ningún workflow run** para la rama: cero runs, cero check runs y
+cero statuses para el `headRefOid`, con los tres workflows `active`, Actions `enabled`, el repo no
+archivado y ningún incidente en la página de estado. Tampoco aparecieron al cerrar y reabrir el PR (dos
+eventos `pull_request` distintos). El diagnóstico se hizo por descarte y quedó medido, no supuesto.
+
+Se probó el remedio estándar —un push nuevo que emite `synchronize`— y este commit es la excusa de ese
+push, además de la documentación del incidente. Si el evento vuelve a no entregarse, la decisión es del
+owner: esperar, o relajar el gate del ruleset **con bypass propio y restaurarlo probado**, nunca quitando
+el check requerido.
