@@ -115,7 +115,7 @@ nunca son claves foráneas.)*
 | T1b | S1 | gate de login completo (escalera como única regla, sin fail-open), `SustainedThrottle` como observabilidad y la **salida real del operador**: `usecase.LockoutAdmin` + `setup --clear-login-attempts` con la misma normalización que el gate (L16). El tool MCP `clear_login_attempts` **sale de F4**: queda como mejora de canal opcional, porque la salida del operador ya existe sin panel ni chat | inline | `2b1c84e` (#163) |
 | T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`). **Contrato fijado en `## Contrato — C1–C12`** (render, estados con sus mensajes exactos, orden del handler, cookie, CSRF, sliceo) | inline | `S-C1` `780d5b4` (#175), `S-C2` `495f641` (#177), `S-D` ver L26 — **cerrada** |
 | T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) y la **revisión PRD 1.15** (reescribe la frase de «único paso de terminal» de RF18 y corrige el typo «resuelvable», L8) | inline | **cerrada** — S1 `2face09`, S2 `1eb569a`, S3 `6ccd606`, S4 `817a909`, cierre L29 (#183) |
-| T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | — |
+| T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | **cerrada** — S1 `c4c420e`, S2 `1350f25`, S3 `c3c04ce`, S4 `a09aee8`, S5 `9badeca`, S6a `4b89d98`, S6b `397ea37`, cierre L31 (#184) |
 | T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | — |
 | T6 | S4 | settings del negocio: perfil y canales, catálogo, staff (roles, `is_bookable`, horarios), áreas y umbral de fidelización; incluye la retry-safety de `CreateArea` (backlog `R4-002`, `odd/tasks/backlog.md:47`) | inline | — |
 | T7 | S8 | `merge_clients` desde el panel (Owner/Admin) con re-point transaccional de FKs, más el aviso de transferencia de identificadores que pide el advisory aceptado `R1-enabled-shadow` (`odd/tasks/backlog.md:39`) | inline | — |
@@ -998,3 +998,48 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   - **Pipeline**: `gofmt -l .` sin salida · `go vet ./...` · `go build -o /dev/null ./...` ·
     `go test -race ./...` **ok** en los diez paquetes · guard de identificadores `clean` con el árbol
     stageado · `pnpm --dir web build` completa.
+
+**L31 — T4 entregada: el board con sus cuatro acciones y la confirmación de lo que avisa** (issue #184, 2026-12-06)
+
+  - **Siete slices, cada rango con su receipt** (disposición del owner: review por slice). S1 `c4c420e`
+    contrato B1–B8 + filas de advisories de T3 (`review-af82585660fd6381`, cerrado por regla 7 con **0
+    runs**, `non_executable_only`); S2 `1350f25` los tres advisories de T3; S3 `c3c04ce` filtros y total
+    (`review-3338ff7497f36f9a`); S4 `a09aee8` tomar/asignar (`review-8e517be1e68f32ee`); S5 `9badeca`
+    flash (`review-565c8859b18401a2`); S6a `4b89d98` lectura del detalle (`review-fe6240f419dfea2d`);
+    S6b `397ea37` el board y sus acciones.
+  - **Fronteras de slice, con su razón, porque tres se pasaron de la guía de ~400 líneas**: S3 (910) y
+    S6b (2834) quedaron como unidades porque los filtros y el total comparten predicado y builders —un
+    corte por hunks habría dado commits verdes pero artificiales— y porque la pantalla, sus cuatro
+    acciones y el wiring no se pueden partir sin dejar el panel a medio cablear. S4 (1482) incluye ~900
+    líneas de tests. No se reescribió la historia después de quemar receipts.
+  - **La invariante del board es que el filtro compone con la visibilidad, nunca la reemplaza.** Un staff
+    que filtra por otra cuenta ve vacío, no tickets ajenos; está pineado con dos llamadores sobre la misma
+    base. Y el total del encabezado es del mismo predicado, no del tamaño de página: por eso `CountTickets`
+    entró al puerto `TicketStore` y no a una capacidad aparte.
+  - **`tomar` y `asignar` abrieron el primer camino de escritura de `assigned_to` que acepta una cuenta
+    elegida.** Hasta T4 el único escritor era la rotación de área. `tomar` es autoadjudicación sobre un
+    ticket sin asignar y de un área propia, con `WHERE assigned_to IS NULL` + `RowsAffected`: dos tomas
+    concurrentes no pueden ganar las dos. `asignar` es Owner/Admin a una cuenta interna activa. Sin
+    oráculo: un staff que intenta un ticket fuera de su vista recibe el mismo rechazo que uno inexistente.
+  - **La confirmación de B6 la decide el servidor, y esa decisión exigió una lectura nueva.** El transporte
+    no puede saber si una transición avisa sin (a) re-crear `visibilityFor` fuera de la capa de aplicación
+    —lo que revelaría la existencia de tickets invisibles— o (b) aceptar `type`/`from` de un campo oculto,
+    que dejaría al cliente decidir si el gate aplica. Por eso S6a existe: `GetBoardTicket` resuelve el
+    ticket con la regla del listado y devuelve sus transiciones con `Notifies` calculado en el servidor.
+    El review de S6a encontró que la lectura ofrecía transiciones por debajo del rol del llamador: el
+    filtro se movió a la capa de aplicación, junto a la regla que ya usaba la ejecución, y nunca a la
+    plantilla.
+  - **El flash terminó en token opaco, y el contrato se enmendó para decirlo** (B5). El worker de S5
+    levantó la tensión real: B1 pedía mostrar el mensaje del caso de uso y B5 prohibía transportar texto.
+    Duplicar la copia en el panel se desincroniza del caso de uso; firmar la frase con HMAC mete
+    criptografía en el transporte para un detalle de interfaz. La cookie lleva un token de un solo uso y
+    el servidor guarda el texto 60 s: un solo dueño de la frase, PRG intacto, forja nula.
+  - **Dos WARNING del review de S5 se arreglaron en S6b en vez de archivarse**: una primera visita sin
+    sesión ya no dice «tu sesión venció» (la diferencia es si el request llegó con cookie), y los kinds
+    `done`/`rejected` murieron con el token — una cookie escrita a mano ya no puede hacer que el panel
+    afirme que una operación se completó.
+  - **Deuda honesta que queda declarada, no escondida**: las celdas de asignado muestran el UUID crudo
+    (`sin asignar` / `vos` / `<uuid>`) porque no existe lectura de cuentas antes de T6; el formulario de
+    transición toma el estado destino como campo de texto porque pedir las opciones por fila costaría un
+    `GetBoardTicket` por cada una de las 25 filas — una página de detalle con `select` es el seguimiento
+    natural de T5/T6. Ambas quedan como filas de backlog con dueño.
