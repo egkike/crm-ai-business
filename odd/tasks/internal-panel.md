@@ -1336,3 +1336,65 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   `dto.*` (por eso `schedules.go` no necesitó ni una línea), y los números de línea de RF10/RF16 estaban
   corridos en uno. Ninguna cambia el alcance; quedan anotadas para que el próximo brief no las repita.
 - **Tamaño**: ~2150 líneas en un árbol de trabajo (S4 + los tres cierres).
+
+**L41 — T6 S5: el perfil del negocio, por secciones** (2026-12-06)
+
+- **S5 entregado**: `BusinessProfileStore` (una lectura y **tres escrituras por sección**), `usecase.BusinessProfileAdmin`
+  con toda la validación y el RBAC, su adaptador SQLite y la pantalla `/settings/perfil` con tres formularios
+  (`identidad`, `direccion`, `fidelidad`).
+- **La decisión de forma, escrita en el puerto**: cada sección es un **UPDATE parcial** que nombra sólo sus
+  columnas, no un read-modify-write. El motivo está en el código: un read-modify-write llevaría una foto de
+  las otras dos secciones (otra pestaña, otro operador, `setup --timezone`) y las revertiría en silencio;
+  un UPDATE parcial no puede tocar lo que no nombra. Pineado por test, incluido que `timezone`,
+  `service_min` y `lead_followup_days` quedan intactos cuando se guarda la identidad. Cada escritura es UNA
+  sentencia, así que un rechazo no deja media sección que deshacer.
+- **RBAC citado**: lectura Owner+Admin (la superficie de settings), escritura **sólo Owner** — PRD:331 lista
+  «configurar el negocio completo (perfil, catálogo, áreas, workflows)» como acción del Owner, y PRD:330 no
+  le da el perfil al Admin. El panel dibuja formularios sólo para el Owner y **no** lleva una segunda regla
+  en el transporte: un envío del admin llega al caso de uso y lee su sentencia.
+- **Corrección de hecho al issue**: RF16 dice «perfil del negocio y **canales**», pero el esquema **no tiene**
+  `messenger_platform` ni `messenger_id` (el DDL los difirió a la config de runtime de Hermes,
+  `internal/db/schema.go:481`). La sección de identidad no puede exponerlos. Queda como decisión de producto
+  en el backlog: mostrar un puntero de sólo lectura a la config de Hermes, o declarar «canales» fuera del panel.
+- **Columnas deliberadamente no expuestas**, cada una con su razón en el código: `timezone` (es de
+  `setup --timezone`), las duraciones de clase (`service_min`, `onsite_min`, `delivery_min`,
+  `default_delivery_min`: son de RF10, no datos de contacto) y `lead_followup_days` (la columna existe y
+  nada la lee; exponer una perilla que ninguna regla aplica sería mentir).
+- **Al backlog**: los dos topes que el esquema no declara (20 links sociales, 120 runas de nombre), y que el
+  umbral de inactividad **todavía no tiene consumidor** (es de F5).
+
+**L42 — T6 S6: el editor define tipos de ticket (T5 cerrada y T6 completa)** (2026-12-06)
+
+- **S6 entregado**: un campo de nombre en la primera pintura (sólo Owner) abre el **mismo editor** vacío
+  (`?alta=1&tipo=<nombre>`) con una fila en blanco por tabla y un marcador oculto que le dice al guardado de
+  qué formulario viene. El alta usa `usecase.SaveWorkflowConfig` **sin una segunda escritura y sin cambiar el
+  caso de uso**: el create-or-replace ya estaba probado en F2.
+- **Por qué esa forma y no un formulario de alta propio**: el editor ya es dueño de las tablas, de los cinco
+  botones de fila, del lector estricto y del permisivo, y del único guardado. Un segundo formulario habría
+  tenido un segundo dueño de cada una de esas reglas, y habría que re-implementar los botones sin JS.
+- **Protección contra pisar un tipo existente: RECHAZO, no confirmación** — y con un motivo que el brief no
+  había visto: esa pantalla no tiene ningún mecanismo de confirmación, así que "confirmar" habría exigido
+  construir uno. El rechazo se aplica dos veces (al abrir el editor y otra vez antes de escribir), así que un
+  cuerpo hecho a mano o una pestaña vieja no llegan al create-or-replace; y un envío rechazado vuelve **como
+  alta**, para que un reintento no se transforme en reemplazo.
+- **Dos límites del estado actual, anotados**: la comparación de nombres es byte-exacta después del trim
+  (`consulta` y `Consulta` son dos tipos, igual que en el store: si se quiere insensibilidad a mayúsculas es
+  un cambio de dominio), y el alta cuesta UNA lectura más (la colisión) — el camino de edición quedó intacto,
+  pineado por test.
+- **Cierra la fila `RF6-ticket-type-creation-missing`**, la última con dueño T6 que quedaba abierta de la fase.
+
+**L43 — El verificador independiente encontró pérdida silenciosa de datos** (2026-12-06)
+
+Sobre S5, el verificador de `Risk: item 1` encontró el defecto más serio de la fase: el panel aceptaba
+`NaN`/`Inf` como coordenada. `strconv.ParseFloat` los parsea y **ninguna comparación de rango los atrapa**
+—`NaN < -90` y `NaN > 90` son ambas falsas—, así que el caso de uso los dejaba pasar, SQLite los guardaba
+como `NULL` y el Owner leía «operación completada» con las dos coordenadas borradas: pérdida de datos sin
+aviso, en el único camino que escribe.
+
+Arreglado donde vive «esto no es un número» (`profileDecimalField`, con `math.IsNaN`/`math.IsInf`), con dos
+casos que exigen la sentencia y **cero escrituras**, y comprobando que **fallan sin la guarda**. Los 12 tests
+que el slice ya tenía no lo veían porque todos probaban texto ilegible, no un número legible que el rango no
+puede juzgar.
+
+Lo que esto enseña, y por lo que la regla 8 existe: el review nativo mira el diff; el verificador con una
+pregunta concreta («¿qué pasa si…?») encuentra la pérdida de datos. Los dos, no uno.
