@@ -13,15 +13,24 @@
       <p class="board-meta">Quién trabaja en el negocio, con su rol, si puede entrar al panel, si su agenda se puede reservar y el tiempo que necesita entre un turno y el siguiente.</p>
     </header>
 
+    <!-- B5: el aviso de una sola vez. El texto lo escribió el servidor —la confirmación de una
+         operación, o el aviso de sesión vencida— y esta misma respuesta borra la cookie, así la
+         próxima carga ya no lo ve. Nunca se ecoa un valor del request. -->
+    {{if .Flash}}<div class="form-error" role="alert"><p>{{.Flash}}</p></div>{{end}}
+
+    <!-- El aviso que ESTA respuesta acaba de producir: la sentencia del caso de uso que rechazó la
+         escritura, o el envío que no dice qué acción es. Esta página no la reescribe nunca. -->
+    {{if .Alert}}<div class="form-error" role="alert"><p>{{.Alert}}</p></div>{{end}}
+
     <!-- El aviso de la lectura que el caso de uso rechazó. La sentencia es del servidor y acá no se
          reescribe: el transporte sólo decide cómo se ve. -->
     {{if .Staff.Notice}}<div class="form-error" role="alert"><p>{{.Staff.Notice}}</p></div>{{end}}
 
-    <!-- Esta pantalla es de LECTURA en este slice, y lo dice en vez de ofrecer un control que
-         todavía no existe: crear una cuenta con contraseña y cambiar roles son escrituras con sus
-         propias reglas, y llegan con su caso de uso. Sin formulario y sin campo de token, porque no
-         hay nada que enviar. -->
-    <p class="card-meta">Por ahora esta pantalla es sólo de lectura: crear cuentas con contraseña y cambiar roles llega con la próxima pantalla de los settings.</p>
+    <!-- Lo que esta pantalla NO hace, dicho con sus palabras en vez de con un control que no existe:
+         la contraseña de una cuenta se elige al crearla y no se puede reemplazar desde acá, y una
+         cuenta no se borra (desactivarla es lo que el producto necesita: sus sesiones dejan de valer en
+         el próximo request). El rol y la actividad de la cuenta Owner tampoco se cambian. -->
+    <p class="card-meta">Crear una cuenta sí: se elige el email, el nombre y la contraseña, y desde ahí esa persona entra al panel. No se puede reemplazar una contraseña desde esta pantalla, ni borrar una cuenta (desactivarla alcanza: deja de poder entrar en el próximo request), ni sacarle el rol a la cuenta Owner o desactivarla, porque el negocio no puede quedar sin dueño.</p>
 
     {{if .Staff.Rows}}
     <section class="board-tickets" aria-labelledby="staff-list-title">
@@ -34,18 +43,48 @@
             <th scope="col">Estado</th>
             <th scope="col">Agenda</th>
             <th scope="col">Buffer</th>
+            <th scope="col">Cambiar</th>
           </tr>
         </thead>
         <tbody>
-          {{range .Staff.Rows}}
+          {{range $index, $row := .Staff.Rows}}
           <tr>
             <!-- El nombre humano y, debajo, la identidad con la que la cuenta entra al panel: una
                  cuenta sin nombre configurado se dice tal cual y muestra su email, nunca su UUID. -->
-            <td><span class="staff-name">{{.Name}}</span> <span class="card-meta">{{.Email}}</span></td>
-            <td>{{.Role}}</td>
-            <td>{{.Active}}</td>
-            <td>{{.Bookable}}</td>
-            <td>{{.Buffer}}</td>
+            <td><span class="staff-name">{{$row.Name}}</span> <span class="card-meta">{{$row.Email}}</span></td>
+            <td>{{$row.Role}}</td>
+            <td>{{$row.Active}}</td>
+            <td>{{$row.Bookable}}</td>
+            <td>{{$row.Buffer}}</td>
+            <!-- Los hechos de arriba son los que la base guarda; el formulario de la fila muestra lo
+                 que se envió cuando el caso de uso rechazó la edición. El `id` oculto es lo único que
+                 ata el envío a su fila: un id que no se puede tipear. Sin JS y sin estilo en línea. -->
+            <td>
+              <form method="post" action="/settings/staff" class="staff-row-form">
+                <input type="hidden" name="csrf" value="{{$.CSRF}}">
+                <input type="hidden" name="id" value="{{$row.ID}}">
+                <label class="staff-row-label" for="staff-role-{{$index}}">Rol</label>
+                <select id="staff-role-{{$index}}" name="rol">
+                  <option value="owner"{{if eq $row.RoleValue "owner"}} selected{{end}}>Owner</option>
+                  <option value="admin"{{if eq $row.RoleValue "admin"}} selected{{end}}>Admin</option>
+                  <option value="staff"{{if eq $row.RoleValue "staff"}} selected{{end}}>Staff</option>
+                </select>
+                <label class="staff-row-label" for="staff-active-{{$index}}">Estado</label>
+                <select id="staff-active-{{$index}}" name="activa">
+                  <option value="1"{{if eq $row.ActiveValue "1"}} selected{{end}}>activa</option>
+                  <option value="0"{{if eq $row.ActiveValue "0"}} selected{{end}}>desactivada</option>
+                </select>
+                <label class="staff-row-label" for="staff-bookable-{{$index}}">Agenda</label>
+                <select id="staff-bookable-{{$index}}" name="agendable">
+                  <option value="1"{{if eq $row.BookableValue "1"}} selected{{end}}>agendable</option>
+                  <option value="0"{{if eq $row.BookableValue "0"}} selected{{end}}>no agendable</option>
+                </select>
+                <label class="staff-row-label" for="staff-buffer-{{$index}}">Buffer en minutos</label>
+                <input id="staff-buffer-{{$index}}" name="buffer" type="text" inputmode="numeric"
+                       value="{{$row.BufferValue}}" autocomplete="off">
+                <button type="submit" name="accion" value="editar">Guardar</button>
+              </form>
+            </td>
           </tr>
           {{end}}
         </tbody>
@@ -57,6 +96,59 @@
          se queda sola. -->
     <p class="card-meta">El negocio todavía no tiene cuentas internas: <code>crm-ai-business setup --create-owner</code> crea la primera.</p>
     {{end}}
+
+    <!-- El alta. La contraseña es `type="password"` y `autocomplete="new-password"`: el navegador no la
+         ofrece desde su bóveda y no la autocompleta con la de otra cuenta. El campo NO se re-renderiza
+         con valor —ni siquiera vacío con el texto tipeado— porque la contraseña no viaja de vuelta a la
+         página: si el rechazo la repitiera, el secreto quedaría escrito en el documento. -->
+    <section class="staff-form-section" aria-labelledby="staff-create-title">
+      <h2 class="board-section-title" id="staff-create-title">Cuenta nueva</h2>
+      <form method="post" action="/settings/staff" class="board-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <div class="field">
+          <label for="staff-create-email">Email</label>
+          <input id="staff-create-email" name="email" type="email" value="{{.Staff.Create.Email}}"
+                 autocomplete="off">
+          <span class="help">Es el identificador con el que esa persona entra al panel, y no se puede repetir entre cuentas.</span>
+        </div>
+        <div class="field">
+          <label for="staff-create-name">Nombre</label>
+          <input id="staff-create-name" name="nombre" type="text" maxlength="120" value="{{.Staff.Create.Name}}"
+                 autocomplete="off">
+          <span class="help">El nombre con el que el equipo la reconoce en el panel.</span>
+        </div>
+        <div class="field">
+          <label for="staff-create-password">Contraseña</label>
+          <input id="staff-create-password" name="contrasena" type="password"
+                 autocomplete="new-password" maxlength="1024">
+          <span class="help">Al menos 12 caracteres. Se guarda cifrada con argon2id y nadie del negocio puede leerla después.</span>
+        </div>
+        <div class="field">
+          <label for="staff-create-role">Rol</label>
+          <select id="staff-create-role" name="rol">
+            <option value="staff"{{if eq .Staff.Create.Role "staff"}} selected{{end}}>Staff</option>
+            <option value="admin"{{if eq .Staff.Create.Role "admin"}} selected{{end}}>Admin</option>
+            <option value="owner"{{if eq .Staff.Create.Role "owner"}} selected{{end}}>Owner</option>
+          </select>
+          <span class="help">El negocio tiene una sola cuenta Owner, la que crea <code>crm-ai-business setup --create-owner</code>: pedir otra acá se rechaza.</span>
+        </div>
+        <div class="field">
+          <label for="staff-create-bookable">Agenda</label>
+          <select id="staff-create-bookable" name="agendable">
+            <option value="0"{{if eq .Staff.Create.Bookable "0"}} selected{{end}}>no agendable</option>
+            <option value="1"{{if eq .Staff.Create.Bookable "1"}} selected{{end}}>agendable</option>
+          </select>
+          <span class="help">Sólo una cuenta agendable tiene horarios, excepciones y reservas.</span>
+        </div>
+        <div class="field">
+          <label for="staff-create-buffer">Buffer en minutos</label>
+          <input id="staff-create-buffer" name="buffer" type="text" inputmode="numeric"
+                 value="{{.Staff.Create.Buffer}}" autocomplete="off">
+          <span class="help">El espacio entre un turno y el siguiente. Vacío es «todavía no lo configuré»; 0 es «no necesito espacio».</span>
+        </div>
+        <button type="submit" name="accion" value="crear" class="button-primary">Crear la cuenta</button>
+      </form>
+    </section>
   </main>
 </body>
 </html>

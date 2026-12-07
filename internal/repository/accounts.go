@@ -14,9 +14,10 @@ import (
 // settings): the team the Owner and the Admin configure from the panel, and the
 // narrow name read the board renders instead of an account UUID.
 //
-// It is a READ and nothing else. Creating an account with a password and editing its
-// role belong to the panel slice that owns those writes; this adapter cannot write,
-// cannot verify a credential and authorizes nobody.
+// This file is the READ half. Creating an account with a password and editing its role are the
+// writes of the same table, and they live in accounts_write.go, on this same type: the two files
+// keep the identity columns of one row in one adapter instead of two. Nothing here verifies a
+// credential or authorizes anybody.
 //
 // The human-readable identity is the schema's: display_name (NOT NULL DEFAULT '')
 // first, email as the account's other identity. There is no third column to invent —

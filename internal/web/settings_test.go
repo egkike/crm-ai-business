@@ -1,9 +1,11 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"html"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -90,14 +92,16 @@ func (s *stubCatalogUpdate) Execute(_ context.Context, caller auth.Caller, id st
 // scripts the field it needs.
 func panelSettingsFakes() *SettingsDependencies {
 	return &SettingsDependencies{
-		CatalogSearch:    &stubCatalogSearch{},
-		CatalogCreate:    &stubCatalogCreate{},
-		CatalogUpdate:    &stubCatalogUpdate{},
-		AreaList:         &stubAreaList{},
-		AreaCreate:       &stubAreaCreate{},
-		AreaRename:       &stubAreaRename{},
-		AreaDelete:       &stubAreaDelete{},
-		InternalAccounts: &stubInternalAccounts{},
+		CatalogSearch:         &stubCatalogSearch{},
+		CatalogCreate:         &stubCatalogCreate{},
+		CatalogUpdate:         &stubCatalogUpdate{},
+		AreaList:              &stubAreaList{},
+		AreaCreate:            &stubAreaCreate{},
+		AreaRename:            &stubAreaRename{},
+		AreaDelete:            &stubAreaDelete{},
+		InternalAccounts:      &stubInternalAccounts{},
+		InternalAccountCreate: &stubInternalAccountCreate{},
+		InternalAccountUpdate: &stubInternalAccountUpdate{},
 	}
 }
 
@@ -1591,6 +1595,8 @@ func TestNewHandlerRefusesAnIncompleteSettingsSurface(t *testing.T) {
 		{name: "sin renombrado de áreas", mutate: func(d *SettingsDependencies) { d.AreaRename = nil }},
 		{name: "sin baja de áreas", mutate: func(d *SettingsDependencies) { d.AreaDelete = nil }},
 		{name: "sin listado de cuentas internas", mutate: func(d *SettingsDependencies) { d.InternalAccounts = nil }},
+		{name: "sin alta de cuentas internas", mutate: func(d *SettingsDependencies) { d.InternalAccountCreate = nil }},
+		{name: "sin edición de cuentas internas", mutate: func(d *SettingsDependencies) { d.InternalAccountUpdate = nil }},
 	}
 
 	for _, tc := range cases {
@@ -1628,7 +1634,7 @@ func TestNewHandlerRefusesAnIncompleteSettingsSurface(t *testing.T) {
 	})
 }
 
-// --- doubles and fixtures of the team screen (T6 S3a) ----------------------
+// --- doubles and fixtures of the team screen (T6 S3a/S3b) -------------------
 
 // stubInternalAccounts is RF16's team read: it records the caller of every call and answers the
 // accounts a test scripts. An empty list is a business with no internal accounts yet, which is a
@@ -1647,14 +1653,52 @@ func (s *stubInternalAccounts) List(_ context.Context, caller auth.Caller) (dto.
 	return dto.InternalAccountListResult{Accounts: s.accounts}, nil
 }
 
-// staffSettings is the settings wiring of the team suite: the team double, addressable by the test
-// that scripts it. The catalog and the areas keep their zero-value doubles: the team screen never
-// calls them, and NewHandler refuses a partial surface.
+// stubInternalAccountCreate is RF16's account creation: the CARRIER the transport built is what the
+// suite reads — including that the plaintext password is the only place a credential appears — and a
+// scripted error is the use case refusing.
+type stubInternalAccountCreate struct {
+	inputs  []dto.InternalAccountInput
+	callers []auth.Caller
+	record  dto.InternalAccountRecord
+	err     error
+}
+
+func (s *stubInternalAccountCreate) Create(_ context.Context, caller auth.Caller, account dto.InternalAccountInput) (dto.InternalAccountRecord, error) {
+	s.inputs = append(s.inputs, account)
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.InternalAccountRecord{}, s.err
+	}
+	return s.record, nil
+}
+
+// stubInternalAccountUpdate is the edit of one account's role and flags.
+type stubInternalAccountUpdate struct {
+	inputs  []dto.InternalAccountUpdateInput
+	callers []auth.Caller
+	err     error
+}
+
+func (s *stubInternalAccountUpdate) Update(_ context.Context, caller auth.Caller, account dto.InternalAccountUpdateInput) error {
+	s.inputs = append(s.inputs, account)
+	s.callers = append(s.callers, caller)
+	return s.err
+}
+
+// staffSettings is the settings wiring of the team suite: the team read and the two writes, all
+// addressable by the test that scripts them. The catalog and the areas keep their zero-value doubles:
+// the team screen never calls them, and NewHandler refuses a partial surface.
 func staffSettings() (*SettingsDependencies, *stubInternalAccounts) {
-	team := &stubInternalAccounts{}
-	settings := panelSettingsFakes()
-	settings.InternalAccounts = team
+	settings, team, _, _ := staffWritableSettings()
 	return settings, team
+}
+
+// staffWritableSettings is the same wiring with the two write doubles exposed.
+func staffWritableSettings() (*SettingsDependencies, *stubInternalAccounts, *stubInternalAccountCreate, *stubInternalAccountUpdate) {
+	team, create, update := &stubInternalAccounts{}, &stubInternalAccountCreate{}, &stubInternalAccountUpdate{}
+	settings := panelSettingsFakes()
+	settings.InternalAccounts, settings.InternalAccountCreate, settings.InternalAccountUpdate = team, create, update
+	return settings, team, create, update
 }
 
 // buildStaffPanelForRole is the team suite's panel: the panel's real identity chain (session →
@@ -1695,7 +1739,52 @@ func teamFixture() []domain.InternalAccount {
 	}
 }
 
-// --- GET /settings/staff: who reads it and what it shows -------------------
+const (
+	// staffTypedPassword is the credential a test types into the creation form. It is a fake secret of
+	// the suite and it must never appear in a body, a DTO or a log line — that is what the tests below
+	// assert.
+	staffTypedPassword = "clave-de-prueba-1234"
+
+	ownerAccountID = "00000000-0000-4000-8000-000000000001"
+	staffAccountID = "00000000-0000-4000-8000-000000000002"
+)
+
+// staffCreateSubmission is one creation submission: the five fields the form has, with the CSRF token.
+func staffCreateSubmission(fields map[string]string) url.Values {
+	complete := map[string]string{
+		formAccountEmail:    "nueva@example.com",
+		formAccountName:     "Carla Gómez",
+		formAccountPassword: staffTypedPassword,
+		formAccountRole:     string(auth.RoleStaff),
+		formAccountBookable: "0",
+		formAccountBuffer:   "",
+	}
+	for name, value := range fields {
+		complete[name] = value
+	}
+	form := boardForm(complete)
+	form.Set(formStaffAction, actionCreateAccount)
+	return form
+}
+
+// staffEditSubmission is one row submission.
+func staffEditSubmission(fields map[string]string) url.Values {
+	complete := map[string]string{
+		formAccountID:       staffAccountID,
+		formAccountRole:     string(auth.RoleStaff),
+		formAccountActive:   "1",
+		formAccountBookable: "1",
+		formAccountBuffer:   "15",
+	}
+	for name, value := range fields {
+		complete[name] = value
+	}
+	form := boardForm(complete)
+	form.Set(formStaffAction, actionEditAccount)
+	return form
+}
+
+// --- GET /settings/staff: who reads it and what it shows --------------------
 
 // TestStaffListRendersForOwnerAndAdmin pins the document of RF16's team screen: the Owner and the
 // Admin see one row per internal account with its name, its identity, its role, its active flag, its
@@ -1730,10 +1819,6 @@ func TestStaffListRendersForOwnerAndAdmin(t *testing.T) {
 					t.Fatalf("el documento no muestra %q; el cuerpo es\n%s", want, body)
 				}
 			}
-			// La pantalla es de lectura: lo dice y no ofrece un control que todavía no existe.
-			if !strings.Contains(body, "sólo de lectura") {
-				t.Fatalf("el documento no dice que la pantalla es de lectura; el cuerpo es\n%s", body)
-			}
 			if len(team.callers) != 1 {
 				t.Fatalf("lecturas = %d, se espera una", len(team.callers))
 			}
@@ -1756,6 +1841,9 @@ func TestStaffRefusesEveryRoleBelowOwnerAndAdmin(t *testing.T) {
 		{name: "cliente", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleClient)}},
 		{name: "rol desconocido", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: "fantasma"}},
 		{name: "la cuenta ya no existe", standing: dto.AccountEligibility{}},
+		// RF13: la cuenta desactivada no puede actuar. La sesión sigue en la base y esta es la carga que
+		// la deja de valer — el panel no re-implementa la revocación, la lee de las filas.
+		{name: "cuenta desactivada", standing: dto.AccountEligibility{Exists: true, Enabled: false, Role: string(auth.RoleStaff)}},
 	}
 
 	for _, tc := range cases {
@@ -1774,6 +1862,69 @@ func TestStaffRefusesEveryRoleBelowOwnerAndAdmin(t *testing.T) {
 				t.Fatalf("un rol sin permiso llegó al caso de uso: %d lecturas", len(team.callers))
 			}
 		})
+	}
+}
+
+// TestStaffWriteIsRefusedBeforeTheUseCase pins the identities the panel does not even hand to a use
+// case: a client, an unrecognized role, a deactivated account (RF13: the session stops being valid on
+// the next request) and an account that no longer exists. All four answer the login, and not one call
+// reaches the team.
+func TestStaffWriteIsRefusedBeforeTheUseCase(t *testing.T) {
+	cases := []struct {
+		name     string
+		standing dto.AccountEligibility
+	}{
+		{name: "cliente", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleClient)}},
+		{name: "rol desconocido", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: "fantasma"}},
+		// La regla de RF13, con la sesión todavía en la base: la cuenta desactivada no escribe nada.
+		{name: "cuenta desactivada", standing: dto.AccountEligibility{Exists: true, Enabled: false, Role: string(auth.RoleAdmin)}},
+		{name: "la cuenta ya no existe", standing: dto.AccountEligibility{}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, team, create, update := staffWritableSettings()
+			team.accounts = teamFixture()
+			panel := buildCatalogPanel(t, settings, tc.standing)
+
+			rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", boardCookies(), staffCreateSubmission(nil))
+
+			if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+				t.Fatalf("POST %s = %d → %q, se espera 303 /login",
+					pathSettingsStaff, rec.Code, rec.Header().Get("Location"))
+			}
+			if len(create.inputs) != 0 || len(update.inputs) != 0 {
+				t.Fatalf("una identidad que no puede actuar llegó a un caso de uso: %d altas, %d ediciones",
+					len(create.inputs), len(update.inputs))
+			}
+		})
+	}
+}
+
+// TestStaffWriteOfAStaffCallerAnswersTheUseCaseSentence pins the panel's write convention on the one
+// case where the transport DOES hand the request over: a staff member is an internal, active account, so
+// it is a valid caller and the refusal is the USE CASE's — an admin-only rule downstream, phrased once.
+// The transport adds no second gate and rewrites no sentence; it renders what the use case answered.
+func TestStaffWriteOfAStaffCallerAnswersTheUseCaseSentence(t *testing.T) {
+	settings, team, create, _ := staffWritableSettings()
+	team.accounts = teamFixture()
+	create.err = domain.NewSemanticError(usecase.CodeRoleNotAllowed,
+		"solo el Owner y el Admin pueden administrar las cuentas del equipo.")
+	panel := buildStaffPanelForRole(t, settings, auth.RoleStaff)
+
+	rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", boardCookies(), staffCreateSubmission(nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST de un staff = %d, se espera 200 con la sentencia del caso de uso", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("el rechazo redirigió a %q: la sentencia se perdería", got)
+	}
+	if !strings.Contains(rec.Body.String(), "solo el Owner y el Admin pueden administrar las cuentas del equipo.") {
+		t.Fatalf("el documento no lleva la sentencia del caso de uso; el cuerpo es\n%s", rec.Body.String())
+	}
+	if len(create.inputs) != 1 {
+		t.Fatalf("llamadas al alta = %d, se espera una: el rechazo es del caso de uso", len(create.inputs))
 	}
 }
 
@@ -1815,10 +1966,10 @@ func TestStaffReadFailureIs500(t *testing.T) {
 	}
 }
 
-// TestStaffRefusesAnotherVerb pins the route's one method: the 405 is the panel's Spanish document
-// with `Allow: GET`, and no use case is reached.
+// TestStaffRefusesAnotherVerb pins the route's two methods: the 405 is the panel's Spanish document
+// with `Allow: POST, GET`, and no use case is reached.
 func TestStaffRefusesAnotherVerb(t *testing.T) {
-	settings, team := staffSettings()
+	settings, team, create, update := staffWritableSettings()
 	panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
 
 	rec := issue(panel, http.MethodPut, pathSettingsStaff, "127.0.0.1:3002", authenticated())
@@ -1826,21 +1977,22 @@ func TestStaffRefusesAnotherVerb(t *testing.T) {
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("PUT %s = %d, se espera 405", pathSettingsStaff, rec.Code)
 	}
-	if got, want := rec.Header().Get("Allow"), "GET"; got != want {
+	if got, want := rec.Header().Get("Allow"), "POST, GET"; got != want {
 		t.Fatalf("Allow = %q, se espera %q", got, want)
 	}
 	if !strings.Contains(rec.Body.String(), msgMethodNotAllowed) {
 		t.Fatalf("el 405 no es un documento en español con la frase del panel; el cuerpo es\n%s", rec.Body.String())
 	}
-	if len(team.callers) != 0 {
+	if len(team.callers) != 0 || len(create.inputs) != 0 || len(update.inputs) != 0 {
 		t.Fatal("un método que la ruta no acepta llegó a un caso de uso")
 	}
 }
 
-// TestStaffPageCarriesNoFormAndNoToken pins what this slice is NOT: the page lists and nothing else.
-// A form would promise a write the slice does not have, and a CSRF field would be a token with no
-// submission to protect.
-func TestStaffPageCarriesNoFormAndNoToken(t *testing.T) {
+// TestStaffPageCarriesTheFormsAndSaysWhatItCannotDo pins the other half of S3b: the page is writable.
+// It carries one creation form and one edit form per row, both with the CSRF field, and it states in
+// its own words what it cannot do — no password reset, no delete, and the Owner row's role and active
+// flag are not up for change.
+func TestStaffPageCarriesTheFormsAndSaysWhatItCannotDo(t *testing.T) {
 	settings, team := staffSettings()
 	team.accounts = teamFixture()
 	panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
@@ -1851,13 +2003,29 @@ func TestStaffPageCarriesNoFormAndNoToken(t *testing.T) {
 		t.Fatalf("GET %s = %d, se espera 200", pathSettingsStaff, rec.Code)
 	}
 	body := rec.Body.String()
-	for _, banned := range []string{"<form", `name="csrf"`, `type="password"`, `type="submit"`} {
-		if strings.Contains(body, banned) {
-			t.Fatalf("la pantalla de lectura contiene %q; el cuerpo es\n%s", banned, body)
+	for _, want := range []string{
+		`<form method="post" action="/settings/staff"`,
+		`name="csrf"`,
+		// Una forma por fila, cada una atada a su cuenta por el id oculto.
+		`name="id" value="` + ownerAccountID + `"`,
+		`name="id" value="` + staffAccountID + `"`,
+		`value="editar"`,
+		`value="crear"`,
+		`type="password"`,
+		`autocomplete="new-password"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("el documento no trae %q; el cuerpo es\n%s", want, body)
 		}
 	}
-	if got := rec.Header().Get("Set-Cookie"); strings.Contains(got, csrfCookieName) {
-		t.Fatalf("la pantalla emitió el token CSRF sin formulario: %q", got)
+	if got := rec.Header().Get("Set-Cookie"); !strings.Contains(got, csrfCookieName) {
+		t.Fatalf("la pantalla con formularios no emitió el token CSRF: %q", got)
+	}
+	// Lo que no hace, dicho con sus palabras.
+	for _, want := range []string{"reemplazar una contraseña", "borrar una cuenta", "sin dueño"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("la pantalla no dice que no puede %q; el cuerpo es\n%s", want, body)
+		}
 	}
 }
 
@@ -1881,5 +2049,438 @@ func TestStaffSemanticRejectionBecomesTheNotice(t *testing.T) {
 	}
 	if strings.Contains(body, "todavía no tiene cuentas internas") {
 		t.Fatalf("un rechazo se renderizó como un equipo vacío; el cuerpo es\n%s", body)
+	}
+}
+
+// --- POST /settings/staff: the two writes ----------------------------------
+
+// TestStaffCreatePostsTheExactCarrier pins the creation path end to end: the form's five fields reach
+// the use case as the carrier it takes, the caller travels with its role, the write redirects (303, so
+// a reload never repeats it) and the confirmation travels as an opaque token.
+func TestStaffCreatePostsTheExactCarrier(t *testing.T) {
+	settings, _, create, update := staffWritableSettings()
+	panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", boardCookies(), staffCreateSubmission(map[string]string{
+		formAccountEmail:    "carla@example.com",
+		formAccountName:     "Carla Gómez",
+		formAccountRole:     string(auth.RoleAdmin),
+		formAccountBookable: "1",
+		formAccountBuffer:   "15",
+	}))
+
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != pathSettingsStaff {
+		t.Fatalf("POST de alta = %d → %q, se espera 303 %s",
+			rec.Code, rec.Header().Get("Location"), pathSettingsStaff)
+	}
+	if len(update.inputs) != 0 {
+		t.Fatalf("una alta llegó a la edición: %d", len(update.inputs))
+	}
+	if len(create.inputs) != 1 {
+		t.Fatalf("altas = %d, se espera una", len(create.inputs))
+	}
+	got := create.inputs[0]
+	if got.Email != "carla@example.com" || got.DisplayName != "Carla Gómez" || got.Role != string(auth.RoleAdmin) {
+		t.Fatalf("carrier = %+v, se esperaban los valores tipeados", got)
+	}
+	if !got.IsBookable {
+		t.Fatalf("carrier = %+v, se esperaba agendable", got)
+	}
+	if got.BufferMinutes == nil || *got.BufferMinutes != 15 {
+		t.Fatalf("buffer = %v, se esperaban 15 minutos", got.BufferMinutes)
+	}
+	if got.Password != staffTypedPassword {
+		t.Fatal("el carrier no llevó la contraseña tipeada: el caso de uso no podría hashearla")
+	}
+	if create.callers[0].Role != auth.RoleOwner {
+		t.Fatalf("el alta viajó con el rol %q, se espera el del que la hizo", create.callers[0].Role)
+	}
+	cookie := responseCookie(t, rec, flashCookieName)
+	if cookie == nil {
+		t.Fatal("el 303 no aparcó la confirmación")
+	}
+	if strings.Contains(cookie.Value, msgOperationDone) {
+		t.Fatalf("la cookie lleva el TEXTO del aviso (%q)", cookie.Value)
+	}
+	// El alta no adelanta la contraseña en ninguna forma.
+	if body := rec.Body.String(); strings.Contains(body, staffTypedPassword) {
+		t.Fatalf("la respuesta del alta repite la contraseña; el cuerpo es\n%s", body)
+	}
+}
+
+// TestStaffCreateAnEmptyBufferIsTheSchemaNull pins the one decision the transport makes about a value:
+// an empty cell is the DTO's nil (the column's NULL, "no buffer configured"), never 0 — the two facts
+// the schema keeps apart.
+func TestStaffCreateAnEmptyBufferIsTheSchemaNull(t *testing.T) {
+	settings, _, create, _ := staffWritableSettings()
+	panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", boardCookies(), staffCreateSubmission(map[string]string{
+		formAccountBuffer: "",
+	}))
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST de alta con el buffer vacío = %d, se espera 303", rec.Code)
+	}
+	if len(create.inputs) != 1 {
+		t.Fatalf("altas = %d, se espera una", len(create.inputs))
+	}
+	if create.inputs[0].BufferMinutes != nil {
+		t.Fatalf("buffer = %d, se esperaba el NULL del esquema", *create.inputs[0].BufferMinutes)
+	}
+}
+
+// TestStaffCreateRejectionKeepsTheTypedValuesAndNeverThePassword pins the shape of a refusal the brief
+// asks for: 200 with the use case's sentence and the OTHER typed values echoed — and the password nowhere,
+// in any form, because a rejection that repeats a secret writes it into the document.
+//
+// The four sentences are the ones the use case writes for the four rejections a person can cause (an address
+// another account holds, a role outside the vocabulary, a short password, a blank name); that NOTHING is
+// written is pinned one layer down, in internal/application/usecase, where the store double counts writes.
+func TestStaffCreateRejectionKeepsTheTypedValuesAndNeverThePassword(t *testing.T) {
+	cases := []struct {
+		name     string
+		sentence string
+		code     usecase.ErrorCode
+		form     url.Values
+	}{
+		{
+			name:     "email de otra cuenta",
+			sentence: "ese email ya pertenece a otra cuenta del negocio. no se escribió nada.",
+			code:     usecase.CodeInvalidInternalAccount,
+			form:     staffCreateSubmission(map[string]string{formAccountEmail: "ana@example.com"}),
+		},
+		{
+			name:     "rol fuera del vocabulario",
+			sentence: "el rol de la cuenta tiene que ser Owner, Admin o Staff: un cliente no es parte del equipo del negocio.",
+			code:     usecase.CodeInvalidInternalAccount,
+			form:     staffCreateSubmission(map[string]string{formAccountRole: string(auth.RoleClient)}),
+		},
+		{
+			name:     "contraseña demasiado corta",
+			sentence: "la contraseña de la cuenta necesita al menos 12 caracteres.",
+			code:     usecase.CodeInvalidInternalAccount,
+			form:     staffCreateSubmission(map[string]string{formAccountPassword: "corta"}),
+		},
+		{
+			name:     "nombre en blanco",
+			sentence: "indicá el nombre de la cuenta: es lo que el equipo lee en el panel.",
+			code:     usecase.CodeInvalidInternalAccount,
+			form:     staffCreateSubmission(map[string]string{formAccountName: "   "}),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, _, create, _ := staffWritableSettings()
+			create.err = domain.NewSemanticError(tc.code, tc.sentence)
+			panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+			rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", boardCookies(), tc.form)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST rechazado = %d, se espera 200 con la sentencia", rec.Code)
+			}
+			if got := rec.Header().Get("Location"); got != "" {
+				t.Fatalf("un rechazo redirigió a %q: la sentencia se perdería", got)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, tc.sentence) {
+				t.Fatalf("el documento no lleva la sentencia del caso de uso; el cuerpo es\n%s", body)
+			}
+			// Lo tipeado vuelve, para no obligar a reescribirlo: el email y el nombre que ESTE envío llevó.
+			for _, want := range []string{
+				tc.form.Get(formAccountEmail),
+				html.EscapeString(tc.form.Get(formAccountName)),
+			} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("el rechazo descartó %q; el cuerpo es\n%s", want, body)
+				}
+			}
+			// La contraseña no vuelve en ninguna forma.
+			if strings.Contains(body, staffTypedPassword) {
+				t.Fatalf("el rechazo re-renderizó la contraseña; el cuerpo es\n%s", body)
+			}
+			if !strings.Contains(body, `type="password"`) || !strings.Contains(body, `autocomplete="new-password"`) {
+				t.Fatal("el campo de la contraseña dejó de ser password/new-password")
+			}
+			if strings.Contains(body, `name="contrasena" type="password" value`) ||
+				strings.Contains(body, `name="contrasena" value`) {
+				t.Fatalf("el campo de la contraseña se renderizó con valor; el cuerpo es\n%s", body)
+			}
+		})
+	}
+}
+
+// TestStaffEditPostsTheExactCarrier pins the row path: the hidden id, the role and the two flags reach
+// the use case as its carrier, and the write redirects.
+func TestStaffEditPostsTheExactCarrier(t *testing.T) {
+	settings, _, create, update := staffWritableSettings()
+	panel := buildStaffPanelForRole(t, settings, auth.RoleAdmin)
+
+	rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", boardCookies(), staffEditSubmission(map[string]string{
+		formAccountID:       staffAccountID,
+		formAccountRole:     string(auth.RoleStaff),
+		formAccountActive:   "0",
+		formAccountBookable: "1",
+		formAccountBuffer:   "",
+	}))
+
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != pathSettingsStaff {
+		t.Fatalf("POST de edición = %d → %q, se espera 303 %s",
+			rec.Code, rec.Header().Get("Location"), pathSettingsStaff)
+	}
+	if len(create.inputs) != 0 {
+		t.Fatalf("una edición llegó al alta: %d", len(create.inputs))
+	}
+	if len(update.inputs) != 1 {
+		t.Fatalf("ediciones = %d, se espera una", len(update.inputs))
+	}
+	got := update.inputs[0]
+	if got.ID != staffAccountID || got.Role != string(auth.RoleStaff) || got.IsActive || !got.IsBookable {
+		t.Fatalf("carrier = %+v, se esperaban los valores enviados", got)
+	}
+	if got.BufferMinutes != nil {
+		t.Fatalf("buffer = %d, la celda vacía es el NULL del esquema", *got.BufferMinutes)
+	}
+	if update.callers[0].Role != auth.RoleAdmin {
+		t.Fatalf("la edición viajó con el rol %q, se espera el del que la hizo", update.callers[0].Role)
+	}
+}
+
+// TestStaffEditRejectionPutsTheValuesOnTheirRow pins the echo of a refused edit: the sentence is the
+// use case's, the document is a 200, and the values come back in the row the id named — not in the
+// creation form, and not in another row.
+func TestStaffEditRejectionPutsTheValuesOnTheirRow(t *testing.T) {
+	settings, team, _, update := staffWritableSettings()
+	team.accounts = teamFixture()
+	update.err = domain.NewSemanticError(usecase.CodeLastOwnerProtected,
+		"el negocio tiene una sola cuenta Owner y no puede quedar sin dueño: no se puede desactivar ni cambiarle el rol. no se escribió nada.")
+	panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", boardCookies(), staffEditSubmission(map[string]string{
+		formAccountID:       ownerAccountID,
+		formAccountRole:     string(auth.RoleStaff),
+		formAccountActive:   "0",
+		formAccountBookable: "1",
+		formAccountBuffer:   "30",
+	}))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST rechazado = %d, se espera 200 con la sentencia", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "no puede quedar sin dueño") {
+		t.Fatalf("el documento no lleva la sentencia del caso de uso; el cuerpo es\n%s", body)
+	}
+	// El rol tipeado queda seleccionado en la fila del Owner, y su buffer tipeado en esa misma fila.
+	if !strings.Contains(body, `value="staff" selected`) {
+		t.Fatalf("la fila rechazada no re-renderizó el rol tipeado; el cuerpo es\n%s", body)
+	}
+	if !strings.Contains(body, `value="30"`) {
+		t.Fatalf("la fila rechazada no re-renderizó el buffer tipeado; el cuerpo es\n%s", body)
+	}
+}
+
+// TestStaffRefusesUnreadableFormValues pins the two values the transport has to READ before any use
+// case exists: a flag that says neither "1" nor "0" and a buffer that is not an integer. Both answer
+// the document with the panel's own sentence and reach no use case — guessing would flip a flag or
+// store a number nobody typed.
+func TestStaffRefusesUnreadableFormValues(t *testing.T) {
+	cases := []struct {
+		name string
+		form url.Values
+		want string
+	}{
+		{
+			name: "agendable vacío",
+			form: staffCreateSubmission(map[string]string{formAccountBookable: ""}),
+			want: msgStaffFlagInvalid,
+		},
+		{
+			name: "agendable inventado",
+			form: staffCreateSubmission(map[string]string{formAccountBookable: "sí"}),
+			want: msgStaffFlagInvalid,
+		},
+		{
+			name: "buffer con decimales",
+			form: staffCreateSubmission(map[string]string{formAccountBuffer: "15,5"}),
+			want: msgStaffBufferInvalid,
+		},
+		{
+			name: "activa inventada",
+			form: staffEditSubmission(map[string]string{formAccountActive: "quizás"}),
+			want: msgStaffFlagInvalid,
+		},
+		{
+			name: "buffer de la edición no numérico",
+			form: staffEditSubmission(map[string]string{formAccountBuffer: "media hora"}),
+			want: msgStaffBufferInvalid,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, _, create, update := staffWritableSettings()
+			panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+			rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", boardCookies(), tc.form)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST con un valor ilegible = %d, se espera 200 con la frase", rec.Code)
+			}
+			if got := rec.Header().Get("Allow"); got != "" {
+				t.Fatalf("Allow = %q, se espera vacío: el verbo es el que la ruta acepta", got)
+			}
+			if !strings.Contains(rec.Body.String(), tc.want) {
+				t.Fatalf("el documento no dice %q; el cuerpo es\n%s", tc.want, rec.Body.String())
+			}
+			if len(create.inputs) != 0 || len(update.inputs) != 0 {
+				t.Fatalf("un valor ilegible llegó a un caso de uso: %d altas, %d ediciones",
+					len(create.inputs), len(update.inputs))
+			}
+		})
+	}
+}
+
+// TestStaffPostWithoutCSRFIs403 pins C6 on the two writes: without the token, or with one that does not
+// match the cookie, the answer is a 403 with no redirect and no use case reached — the request cannot
+// even reach the values it carries.
+func TestStaffPostWithoutCSRFIs403(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func() (map[string]string, url.Values)
+	}{
+		{
+			name: "sin token en el formulario",
+			build: func() (map[string]string, url.Values) {
+				form := staffCreateSubmission(nil)
+				form.Del(formFieldCSRF)
+				return boardCookies(), form
+			},
+		},
+		{
+			name: "token distinto del de la cookie",
+			build: func() (map[string]string, url.Values) {
+				form := staffEditSubmission(nil)
+				form.Set(formFieldCSRF, strings.Repeat("b", 43))
+				return boardCookies(), form
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, team, create, update := staffWritableSettings()
+			team.accounts = teamFixture()
+			panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+			cookies, form := tc.build()
+
+			rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", cookies, form)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("POST sin CSRF válido = %d, se espera 403", rec.Code)
+			}
+			if got := rec.Header().Get("Location"); got != "" {
+				t.Fatalf("el 403 redirigió a %q", got)
+			}
+			if len(create.inputs) != 0 || len(update.inputs) != 0 || len(team.callers) != 0 {
+				t.Fatalf("un POST sin token llegó a un caso de uso: %d lecturas, %d altas, %d ediciones",
+					len(team.callers), len(create.inputs), len(update.inputs))
+			}
+		})
+	}
+}
+
+// TestStaffRefusesAnUnknownAction pins the dispatcher's malformed submission: a POST that names no
+// action answers the document (200) with the panel's sentence and executes nothing. The 405 stays for
+// a verb the route does not accept (advisory R2-001, closed for this screen by S2's rule).
+func TestStaffRefusesAnUnknownAction(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(url.Values)
+	}{
+		{name: "sin accion", mutate: func(form url.Values) { form.Del(formStaffAction) }},
+		{name: "una acción que no existe", mutate: func(form url.Values) { form.Set(formStaffAction, "borrar_todo") }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, team, create, update := staffWritableSettings()
+			team.accounts = teamFixture()
+			panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+			form := staffCreateSubmission(nil)
+			tc.mutate(form)
+
+			rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", boardCookies(), form)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST sin acción = %d, se espera 200 con la frase", rec.Code)
+			}
+			if got := rec.Header().Get("Allow"); got != "" {
+				t.Fatalf("Allow = %q, se espera vacío: el verbo es el que la ruta acepta", got)
+			}
+			if !strings.Contains(rec.Body.String(), msgUnknownAction) {
+				t.Fatalf("el documento no dice %q; el cuerpo es\n%s", msgUnknownAction, rec.Body.String())
+			}
+			if len(create.inputs) != 0 || len(update.inputs) != 0 {
+				t.Fatalf("un envío sin acción llegó a un caso de uso: %d altas, %d ediciones",
+					len(create.inputs), len(update.inputs))
+			}
+			// La página vuelve completa: la lista se lee igual, porque el cuerpo ES la lista.
+			if len(team.callers) != 1 {
+				t.Fatalf("lecturas = %d, se espera una: el documento se renderiza entero", len(team.callers))
+			}
+		})
+	}
+}
+
+// TestStaffWriteFailureIs500 pins the store boundary: a failure that is not a business sentence is the
+// panel's generic 500, never a redirect that would disguise it and never a sentence invented here.
+func TestStaffWriteFailureIs500(t *testing.T) {
+	settings, _, create, _ := staffWritableSettings()
+	create.err = errors.New("disco lleno")
+	panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", boardCookies(), staffCreateSubmission(nil))
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("POST con el almacén roto = %d, se espera 500", rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, msgInternal) {
+		t.Fatalf("el 500 no es el documento del panel; el cuerpo es\n%s", body)
+	}
+	if strings.Contains(rec.Body.String(), "disco lleno") {
+		t.Fatalf("el 500 filtró el error interno; el cuerpo es\n%s", rec.Body.String())
+	}
+}
+
+// TestStaffPasswordNeverReachesALogLine pins the last surface a credential could leak through: the log.
+// The panel logs its refusals (a broken store, a template that cannot render), so a handler that logged the
+// submitted form "for debugging" would write the secret to the operator's journal — where it outlives the
+// request, the session and the fix. Both paths are exercised: the write that succeeds and the one the use
+// case refuses.
+func TestStaffPasswordNeverReachesALogLine(t *testing.T) {
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	settings, _, create, _ := staffWritableSettings()
+	panel := buildStaffPanelForRole(t, settings, auth.RoleOwner)
+
+	if rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", boardCookies(), staffCreateSubmission(nil)); rec.Code != http.StatusSeeOther {
+		t.Fatalf("el alta que se esperaba aceptada = %d, se espera 303", rec.Code)
+	}
+
+	create.err = domain.NewSemanticError(usecase.CodeInvalidInternalAccount,
+		"ese email ya pertenece a otra cuenta del negocio. no se escribió nada.")
+	if rec := post(panel, pathSettingsStaff, "127.0.0.1:3002", boardCookies(), staffCreateSubmission(nil)); rec.Code != http.StatusOK {
+		t.Fatalf("el alta rechazada = %d, se espera 200 con la sentencia", rec.Code)
+	}
+
+	if strings.Contains(logged.String(), staffTypedPassword) {
+		t.Fatalf("la contraseña tipeada llegó al log; la salida es\n%s", logged.String())
 	}
 }

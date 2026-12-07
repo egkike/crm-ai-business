@@ -540,7 +540,7 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
-	accountsAdmin, err := usecase.NewAccountsAdmin(accountsRepo)
+	accountsAdmin, err := usecase.NewAccountsAdmin(accountsRepo, accountsRepo)
 	if err != nil {
 		return app{}, err
 	}
@@ -595,9 +595,12 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			AreaCreate:    areaAdmin,
 			AreaRename:    areaAdmin,
 			AreaDelete:    areaAdmin,
-			// La pantalla del equipo (S3a) lee las cuentas internas con su propio caso de uso: es
-			// una lectura suya, con su regla de rol re-afirmada adentro.
-			InternalAccounts: accountsAdmin,
+			// La pantalla del equipo (S3a/S3b) lee las cuentas internas y las escribe con su propio caso de
+			// uso: son sus reglas, con la de rol re-afirmada adentro, y el alta hashea la contraseña con el
+			// mismo helper del bootstrap del Owner.
+			InternalAccounts:      accountsAdmin,
+			InternalAccountCreate: accountsAdmin,
+			InternalAccountUpdate: accountsAdmin,
 		},
 	})
 	if err != nil {

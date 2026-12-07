@@ -1291,3 +1291,29 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   (`R4-001`, sin tope ni paginación).
 - **Ojo con el wiring**: `BoardDependencies` ganó un noveno puerto requerido; el panel sigue fail-closed y
   todos los fixtures se actualizaron, pero cualquier cableado fuera del árbol tiene que agregarlo.
+
+**L39 — T6 S3b: las cuentas de staff, con contraseña** (2026-12-06)
+
+- **S3b entregado**: `/settings/staff` pasa de lectura a escritura con dos acciones (`crear`, `editar`).
+  El alta hashea con **el mismo helper y los mismos parámetros que `setup --create-owner`** (argon2id,
+  `m=65536, t=3, p=2`), y las reglas de email, contraseña y nombre se movieron a
+  `internal/application/usecase/account_rules.go` para que las dos superficies compartan una sola fuente;
+  las sentencias del bootstrap del Owner quedaron byte-idénticas y sus tests siguen verdes.
+- **La guarda del último Owner vive en la sentencia del adaptador**, no en un read-then-write: el UPDATE
+  lleva `(role <> 'owner' OR (? = 'owner' AND ? = 1))`, así que degradar o desactivar al único Owner
+  falla con un sentinel propio y la fila queda intacta. Mintear un segundo Owner lo sigue frenando el
+  índice único del esquema, y una cuenta desactivada pierde la sesión en el request siguiente: las dos
+  cosas se pinean, no se re-implementan.
+- **Nada de la contraseña se ecoa**: viaja como `type="password"` sin `value`, no aparece en el DTO de
+  resultado, y un rechazo vuelve con los demás valores tipeados y la sentencia. Queda pinneado en el
+  transporte.
+- **Fuera de alcance, por decisión escrita**: reset de contraseña (el PRD no define el flujo y medio flujo
+  de credenciales es peor que ninguno), borrado de cuentas (`is_active` es la operación que RF13 pide y un
+  borrado es un problema de forma *merge*), e identidad de canal de las cuentas nuevas (el binding por chat
+  es su propio paso).
+- **Renumeración honesta**: `L36` dice «S5 incluye crear cuentas»; el slice real es **S3b**, porque el
+  orden se reacomodó al descubrirse que horarios y asignación necesitan la lectura de staff primero. Mismo
+  trabajo, número distinto: vale esta entrada.
+- **Dos reglas nuevas que el modelo de datos no declara**, al backlog: el tope de 120 runas del
+  `display_name` (sin CHECK en el esquema) y la validación de `buffer_min` contra un tope más estricto que
+  el de la columna porque el panel no conoce la duración real de las clases de cita.

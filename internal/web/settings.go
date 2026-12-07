@@ -15,11 +15,13 @@ import (
 	"github.com/egkike/crm-ai-business/internal/domain"
 )
 
-// This file holds the business settings screens (odd/tasks/internal-panel.md, T6): the catalog (S1)
-// and the areas (S2). The first is the list of catalog items searched with RF4's own full-text read
-// and the form that creates and edits one item; the second is RF7's areas with the four operations
-// that reshape them. Each screen keeps its own section below, and the two share the panels of this
-// file (the ports, the wiring and the Spanish sentences of the panel itself).
+// This file holds the business settings screens (odd/tasks/internal-panel.md, T6): the catalog (S1),
+// the areas (S2) and the team (S3a's read, S3b's writes). The first is the list of catalog items
+// searched with RF4's own full-text read and the form that creates and edits one item; the second is
+// RF7's areas with the four operations that reshape them; the third is RF16's internal accounts — the
+// listing, the account created with a password and the edit of one account's role and flags. Each
+// screen keeps its own section below, and the three share the panels of this file (the ports, the
+// wiring and the Spanish sentences of the panel itself).
 //
 // The boundaries that shape it, because each one is easy to move by accident:
 //
@@ -154,6 +156,21 @@ type (
 	InternalAccountsReader interface {
 		List(ctx context.Context, caller auth.Caller) (dto.InternalAccountListResult, error)
 	}
+
+	// InternalAccountCreator is RF16's creation of a staff account: the address shape, the name, the
+	// password floor, the internal-role vocabulary, the buffer range, the argon2id hash and every
+	// collision sentence are the use case's, re-asserted inside it (S3b). *usecase.AccountsAdmin
+	// satisfies it, and the record it answers has no field a credential could travel in.
+	InternalAccountCreator interface {
+		Create(ctx context.Context, caller auth.Caller, account dto.InternalAccountInput) (dto.InternalAccountRecord, error)
+	}
+
+	// InternalAccountUpdater is the edit of one account's role, active flag, bookable flag and buffer.
+	// The last-owner refusal travels as the use case's sentence, which is why this page carries no
+	// second copy of that rule. *usecase.AccountsAdmin satisfies it.
+	InternalAccountUpdater interface {
+		Update(ctx context.Context, caller auth.Caller, account dto.InternalAccountUpdateInput) error
+	}
 )
 
 // SettingsDependencies is the wiring of the business settings screens (T6). One value for the whole
@@ -178,10 +195,15 @@ type SettingsDependencies struct {
 	AreaRename AreaRenamer
 	AreaDelete AreaDeleter
 
-	// InternalAccounts is RF16's team read (S3a): the internal accounts the staff screen lists. It is
-	// a read and only a read — creating an account with a password and editing its role are the
-	// writes of the next slice, and they arrive as their own ports.
+	// InternalAccounts is RF16's team read (S3a): the internal accounts the staff screen lists.
 	InternalAccounts InternalAccountsReader
+
+	// InternalAccountCreate and InternalAccountUpdate are the team's WRITES (S3b): the account created
+	// with a password, and the edit of its role, its active flag, its bookable flag and its buffer. Both
+	// are answered by the same usecase.AccountsAdmin the read is: one use case owns the surface and its
+	// permission rule, and the panel never decides either.
+	InternalAccountCreate InternalAccountCreator
+	InternalAccountUpdate InternalAccountUpdater
 }
 
 // validate refuses partial settings wiring, one missing port per message: a screen missing one
@@ -204,6 +226,10 @@ func (d *SettingsDependencies) validate() error {
 		return errors.New("panel web: se requiere la eliminación de áreas")
 	case d.InternalAccounts == nil:
 		return errors.New("panel web: se requiere el listado de las cuentas internas")
+	case d.InternalAccountCreate == nil:
+		return errors.New("panel web: se requiere la creación de cuentas internas")
+	case d.InternalAccountUpdate == nil:
+		return errors.New("panel web: se requiere la edición de cuentas internas")
 	}
 	return nil
 }
@@ -1104,39 +1130,145 @@ func areaMemberNames(members []domain.AreaMember) string {
 	return strings.Join(names, ", ")
 }
 
-// --- T6 S3a: the team screen (GET /settings/staff) -------------------------
+// --- T6 S3a/S3b: the team screen (GET and POST /settings/staff) ------------
 
-// The team screen is the third slice of the business settings and the first one that only READS: it
-// lists the internal accounts with their role, their active flag, their bookable flag and their
-// buffer, so the person configuring the business sees who is on the team without an account UUID in
-// sight.
+// The team screen is the third slice of the business settings. S3a delivered the READ — the internal
+// accounts with their role, their active flag, their bookable flag and their buffer — and S3b makes it
+// WRITABLE: one account can be created with a password, and the role, the two flags and the buffer of
+// any account can be edited.
 //
-// What this slice deliberately does NOT do is write. Creating an account with a password and editing
-// its role are the next slice's writes, and a form that could do half of either would be a second,
-// weaker authority over the team: the password has to be hashed by a use case that owns that rule, and
-// a role change is a permission decision. The page says, in its own words, that it is read-only.
+// What the screen decides and what it does NOT:
 //
-// The gate is the settings surface's: RF16 puts "staff (roles, `is_bookable`, horarios)" in the panel,
-// and PRD §4.1 gives that surface to the Owner and the Admin. A staff member reads tickets, not the
-// team, and a client reads neither — both answer the login, with no use case called.
+//   - It does not decide who may configure the team, nor what a write may contain. The password rules,
+//     the address shape, the role vocabulary, the buffer range and the role gate are
+//     usecase.AccountsAdmin's, which re-asserts them; this file maps a form to a carrier and an answer
+//     to a status, and renders the use case's sentence verbatim when it refuses.
+//   - It does not hash, echo or store a credential. The password reaches the use case inside its
+//     carrier and comes back in no shape at all: the create form's echo has no password field, so a
+//     rejection cannot re-render it (an echo of a secret in the document is a leak, not a convenience).
+//   - It does not restate the last-owner invariant either. Editing the Owner row into an inactive
+//     account or into another role answers the use case's sentence, and the page says up front that it
+//     cannot be done — a page that hid the control would leave a person unable to understand the rule.
+//   - What it CANNOT do, it says in its own words: there is no password reset (the PRD defines no such
+//     flow) and no delete (deactivating is the operation RF13 gives the product).
+//
+// The gate of the document is the settings surface's: RF16 puts "staff (roles, `is_bookable`,
+// horarios)" in the panel, and PRD §4.1 gives that surface to the Owner and the Admin — the same two
+// roles the use case admits to write. A staff member reads tickets, not the team, and a client reads
+// neither: both answer the login, with no use case called.
 
-// pathSettingsStaff is the screen's single route. GET is its only method: there is nothing to submit.
+// pathSettingsStaff is the screen's single route: GET answers the list and the forms, POST is the
+// dispatcher of its two actions. The method is decided inside the handler, exactly as the catalog's
+// and the areas' are, because a refusal has to be a Spanish document with its `Allow`.
 const pathSettingsStaff = "/settings/staff"
+
+// The hidden field that makes the route a dispatcher — the panel's one name for it, shared with the
+// catalog, the areas and the workflow editor — and the two actions of this screen.
+const (
+	formStaffAction = "accion"
+
+	// actionCreateAccount mints one account with the password the person typed. It is the only place
+	// the product writes a staff credential, and it is the reason S3b was flagged for an independent
+	// verifier.
+	actionCreateAccount = "crear"
+
+	// actionEditAccount replaces the role, the active flag, the bookable flag and the buffer of one
+	// account. Deactivating is the operation RF13 asks for ("cuando el Owner/Admin ... desactiva al
+	// usuario, entonces la sesión queda revocada en el próximo request"), and it is a flag, not a
+	// delete: the row keeps naming the person the tickets and bookings already point at.
+	actionEditAccount = "editar"
+)
+
+// The fields of the two forms: the row being edited, the identity of the new account, the credential,
+// and the three facts RF16 and RF10 configure.
+//
+// The names are the panel's own. There is no MCP tool that speaks this vocabulary yet, so there is no
+// DTO wire vocabulary to borrow — contrary to the catalog, whose form posts the carrier the use cases
+// take. `contrasena` is spelled without the eñe because a form field name travels in a URL body.
+const (
+	formAccountID       = "id"
+	formAccountEmail    = "email"
+	formAccountName     = "nombre"
+	formAccountPassword = "contrasena"
+	formAccountRole     = "rol"
+	formAccountActive   = "activa"
+	formAccountBookable = "agendable"
+	formAccountBuffer   = "buffer"
+)
+
+// The sentences of the two fields this transport has to READ before any use case exists: an integer
+// cell whose text is not an integer, and the two flag selects whose value is neither "1" nor "0".
+//
+// An unreadable integer never becomes a carrier (dto.InternalAccountInput has no way to express a
+// typo), so the sentence is this file's own; the RANGE of the buffer stays the use case's rule
+// (domain.ValidateBufferMin), and restating it here would be a second owner of it.
+const (
+	msgStaffBufferInvalid = "el buffer tiene que ser un número entero de minutos, sin decimales ni separadores; dejalo vacío si esa persona no necesita espacio entre un turno y el siguiente."
+
+	// A flag select that says neither "1" nor "0" is a submission this form did not produce. It is
+	// not a 405 — the verb is the one the route accepts — and it is not a business rejection either:
+	// the panel could not read the request, and it says so instead of guessing "inactiva" (guessing
+	// would deactivate an account on a malformed form).
+	msgStaffFlagInvalid = "el formulario de la cuenta no dice si queda activa y si su agenda se puede reservar: volvé a enviarlo con sus propios botones."
+)
 
 // staffView is everything the team document renders. It is built by the handler and read by the
 // template, and it carries no container and no use case.
 type staffView struct {
-	// Rows are the internal accounts the read answered, in the read's own order.
+	// Rows are the internal accounts the read answered, in the read's own order, each one with the
+	// values its edit form shows.
 	Rows []staffRow
 
 	// Notice is the sentence of a read the use case refused, rendered above the list. Empty when there
 	// is nothing to say.
 	Notice string
+
+	// Create is the creation form's state: the defaults on a first paint, or exactly what the person
+	// submitted when the use case refused it. It has NO password field on purpose: the credential is
+	// never echoed back into a document.
+	Create staffCreateForm
+
+	// Edited is the row whose edit was refused, with the values that were typed. The handler applies it
+	// to the matching row after the read, so the template only ever reads one set of values per row.
+	Edited *staffEditForm
 }
 
-// staffRow is one account of the list: the facts the business configured, already read the way a
-// person reads them.
+// staffCreateForm is the creation form's state. Every field is the page's TEXT, so a typo is echoed
+// back exactly as it was typed instead of being dropped by a parse — except the password, which has no
+// field at all.
+type staffCreateForm struct {
+	Email string
+	Name  string
+
+	// Role is the role value the select shows selected. On the first paint it is `staff`: the least
+	// privilege the vocabulary has, so a form submitted without looking does not mint an admin.
+	Role string
+
+	// Bookable is the bookable select's value ("1"/"0"). The first paint is "0", which is the schema's
+	// own default: a new account has no agenda until somebody configures one.
+	Bookable string
+
+	// Buffer is the digits of the optional buffer, or empty for "not stated" (the column's NULL).
+	Buffer string
+}
+
+// staffEditForm is the state of one row's edit as it was submitted, with its own name so the handler
+// can put it on the row it belongs to.
+type staffEditForm struct {
+	ID       string
+	Role     string
+	Active   string
+	Bookable string
+	Buffer   string
+}
+
+// staffRow is one account of the list: the facts the business configured, read the way a person reads
+// them, plus the values its edit form shows.
 type staffRow struct {
+	// ID is the internal UUID. It is not rendered: it is the hidden field that says which row an edit
+	// belongs to, which is exactly the one thing a person cannot type.
+	ID string
+
 	// Name is the human-facing name, or the answer for a row that carries none — never the UUID.
 	Name string
 
@@ -1144,20 +1276,35 @@ type staffRow struct {
 	// the row has no name (the schema's display_name defaults to the empty string).
 	Email string
 
-	// Role is the stored role, labeled the way the panel names it.
-	Role string
-
-	// Active and Bookable are the two flags, and Buffer the optional gap between appointments.
+	// Role, Active, Bookable and Buffer are the stored facts as the table reads them.
+	Role     string
 	Active   string
 	Bookable string
 	Buffer   string
+
+	// RoleValue, ActiveValue, BookableValue and BufferValue are the same facts as the EDIT FORM shows
+	// them: the stored role value, "1"/"0" for the two flags and the digits of the buffer (empty for
+	// the schema's NULL). The label and the value are two renderings of one stored fact, and both
+	// exist because a label is Spanish prose and a value is the vocabulary the use case parses.
+	RoleValue     string
+	ActiveValue   string
+	BookableValue string
+	BufferValue   string
 }
 
-// handleSettingsStaff answers GET /settings/staff. The method is checked inside the handler, exactly as
-// every other panel route's is, so a refusal is a Spanish document with its `Allow: GET` instead of the
-// mux's bare English line.
+// handleSettingsStaff answers the screen's ONE route, and the METHOD decides which half runs: POST is
+// the dispatcher, GET is the document.
+//
+// The method is checked inside the handler and never as two mux patterns, and the refusal names both
+// methods: a PUT or a DELETE is answered with `Allow: POST, GET`, not with the half of the route a
+// pattern happened to match.
 func (h *Handler) handleSettingsStaff(w http.ResponseWriter, r *http.Request, session sessionState) {
-	if !h.requireMethod(w, r, http.MethodGet) {
+	if r.Method == http.MethodPost {
+		h.handleStaffAction(w, r, session)
+		return
+	}
+	if r.Method != http.MethodGet {
+		h.methodNotAllowed(w, http.MethodPost, http.MethodGet)
 		return
 	}
 
@@ -1182,25 +1329,100 @@ func (h *Handler) handleSettingsStaff(w http.ResponseWriter, r *http.Request, se
 	}
 	// CanManageWorkflows is owner and admin, and it answers false for an unrecognized role: the gate
 	// fails closed. The use case re-asserts the same rule in its own sentence — this gate only decides
-	// who may see the screen, never who may read the team from another adapter.
+	// who may see the screen, never who may read or write the team from another adapter.
 	if !ok || !caller.Role.CanManageWorkflows() {
 		redirectToLogin(w, r)
 		return
 	}
 
-	h.showStaff(w, r, caller, staffView{})
+	h.showStaff(w, r, caller, staffView{Create: staffCreateDefaults()}, "")
 }
 
-// showStaff reads the team and renders the document. The list a person sees is always the store's.
+// handleStaffAction answers POST /settings/staff. It is a DISPATCHER: the form's hidden `accion` field
+// says which of the page's submissions it is.
 //
-// A *domain.SemanticError is the business answer and becomes the page's notice with the sentence the
-// use case wrote. Anything else is the store failing: the panel's generic 500, never an empty list
-// dressed as "no hay cuentas" (S-C2's rule).
-func (h *Handler) showStaff(w http.ResponseWriter, r *http.Request, caller auth.Caller, view staffView) {
+// The prologue is the board's POST prologue, reused rather than copied (beginBoardAction): the session
+// first, because "sin sesión → 303 /login" holds for every POST of the panel; the double-submit token
+// second, BEFORE any use case, so a request without it cannot read, write or disclose anything; the
+// caller last, whose role the rows answer. Every action goes through it, and re-rendering the values
+// the person typed is only safe because of it.
+//
+// A submission that names no action — or one this route does not have — is a malformed submission, not
+// a method problem: the verb is the one the route accepts, so it answers this same document with the
+// panel's sentence and executes nothing (advisory R2-001 of review-7b3bf86d7f351168, closed for this
+// screen by the areas' S2).
+func (h *Handler) handleStaffAction(w http.ResponseWriter, r *http.Request, session sessionState) {
+	caller, ok := h.beginBoardAction(w, r, session)
+	if !ok {
+		return
+	}
+
+	switch strings.TrimSpace(r.PostForm.Get(formStaffAction)) {
+	case actionCreateAccount:
+		h.createAccount(w, r, caller)
+	case actionEditAccount:
+		h.editAccount(w, r, caller)
+	default:
+		// The document comes back with the sentence over a form nobody submitted: the defaults, because
+		// a submission that names no action carries no values this page can trust.
+		h.showStaff(w, r, caller, staffView{Create: staffCreateDefaults()}, msgUnknownAction)
+	}
+}
+
+// createAccount maps the form to the carrier and lets the use case decide. The transport reads, the
+// use case validates, hashes and writes or refuses, and the answer becomes a status.
+//
+// A refusal renders the same document (200) with the sentence over the values the person submitted —
+// the address, the name, the role, the flags and the buffer come back exactly as typed, and the
+// password does not come back at all: the form is empty there, so the person retypes the secret instead
+// of finding it in the page.
+func (h *Handler) createAccount(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	input, echo, refusal := staffCreateInputFromForm(r.PostForm)
+	if refusal != "" {
+		h.showStaff(w, r, caller, staffView{Create: echo}, refusal)
+		return
+	}
+
+	// El registro que el caso de uso devuelve no se guarda: la escritura ya pasó y la confirmación es la
+	// frase del panel, nunca el registro. Lo que importa es que el registro no lleva credencial alguna.
+	if _, err := h.deps.Settings.InternalAccountCreate.Create(r.Context(), caller, input); err != nil {
+		h.staffActionError(w, r, caller, staffView{Create: echo}, err)
+		return
+	}
+	h.staffSaved(w, r, caller)
+}
+
+// editAccount maps one row's form to the carrier of the edit. The id is the hidden field the row
+// carries — the one fact a person cannot type — and the use case refuses an empty one.
+func (h *Handler) editAccount(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	input, echo, refusal := staffEditInputFromForm(r.PostForm)
+	if refusal != "" {
+		h.showStaff(w, r, caller, staffView{Create: staffCreateDefaults(), Edited: &echo}, refusal)
+		return
+	}
+
+	if err := h.deps.Settings.InternalAccountUpdate.Update(r.Context(), caller, input); err != nil {
+		// The use case's refusals — the last owner, a role another account already holds, an account
+		// that no longer exists — arrive with the values the person submitted, in the row they named.
+		h.staffActionError(w, r, caller, staffView{Create: staffCreateDefaults(), Edited: &echo}, err)
+		return
+	}
+	h.staffSaved(w, r, caller)
+}
+
+// showStaff reads the team and renders the document. Every path that answers the page comes through
+// here — the GET, a refused write and a malformed submission — so the list a person sees is always the
+// store's, never an echo of the submission.
+//
+// alert is the sentence THIS request produced: the use case's rejection or the refusal of a form this
+// transport could not read. It is never set by the GET, whose sentence comes from the cookie.
+func (h *Handler) showStaff(w http.ResponseWriter, r *http.Request, caller auth.Caller, view staffView, alert string) {
 	result, err := h.deps.Settings.InternalAccounts.List(r.Context(), caller)
 	if err != nil {
 		var semantic *domain.SemanticError
 		if !errors.As(err, &semantic) {
+			// A broken store is the panel's one 500: an empty list dressed as "no hay cuentas" would be a
+			// different and false answer (S-C2's rule).
 			log.Printf("panel: no se pudieron leer las cuentas del equipo: %v", err)
 			h.renderError(w, http.StatusInternalServerError, msgInternal)
 			return
@@ -1208,14 +1430,210 @@ func (h *Handler) showStaff(w http.ResponseWriter, r *http.Request, caller auth.
 		view.Notice = semantic.Message()
 	} else {
 		view.Rows = staffRowsOf(result.Accounts)
+		// The refused row's form shows what the person typed; the row's LABELS keep showing what the
+		// store holds, because the list is the store's answer and the sentence above it is what explains
+		// why the submission did not change it.
+		applyStaffEdit(view.Rows, view.Edited)
 	}
 
-	// No token is minted for this document: it carries no form, so there is no double-submit field to
-	// fill (C6). A token nobody repeats would be a cookie set for nothing.
+	h.renderStaffPage(w, r, &view, alert)
+}
+
+// renderStaffPage writes the document: the flash of a previous load and the sentence of this one, both
+// decided BEFORE the body — a Set-Cookie after WriteHeader is ignored, and the deletion of a flash must
+// travel with the very body that shows it (B5).
+func (h *Handler) renderStaffPage(w http.ResponseWriter, r *http.Request, view *staffView, alert string) {
+	flash := h.staffFlash(w, r, view, alert)
+
+	// The token is minted after the reads and before the body: every form of this document repeats it,
+	// and a Set-Cookie written after WriteHeader is ignored.
+	csrfValue, err := h.ensureCSRF(w, r)
+	if err != nil {
+		log.Printf("panel: no se pudo emitir el token CSRF de las cuentas del equipo: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+
 	h.render(w, http.StatusOK, templateSettingsStaff, pageData{
 		Stylesheet: h.stylesheetURL(),
-		Staff:      &view,
+		CSRF:       csrfValue,
+		Flash:      flash,
+		Alert:      alert,
+		Staff:      view,
 	})
+}
+
+// staffFlash answers the sentence a PREVIOUS load parked, and only when the page has nothing of its own
+// to say: an alert belongs to this request and a notice to a read this request ran, while the flash
+// belongs to the load before, so the two never share the document. A refused read does not consume it
+// either (the board's rider R3-001 rule).
+func (h *Handler) staffFlash(w http.ResponseWriter, r *http.Request, view *staffView, alert string) string {
+	if alert != "" || view.Notice != "" {
+		return ""
+	}
+	return h.takeFlashSentence(w, r)
+}
+
+// staffSaved is the shape of a write: the confirmation travels as an opaque token and the browser is
+// sent back to the list (Post/Redirect/Get), so a reload never repeats it.
+//
+// A store that cannot mint the token does NOT lose the confirmation (the rider the board, the editor,
+// the catalog and the areas already follow): it is rendered on the document this request answers
+// instead.
+func (h *Handler) staffSaved(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	if h.setFlashText(w, r, msgOperationDone) {
+		seeOther(w, r, pathSettingsStaff)
+		return
+	}
+	h.showStaff(w, r, caller, staffView{Create: staffCreateDefaults()}, msgOperationDone)
+}
+
+// staffActionError maps a failed write onto this page's answer. A *domain.SemanticError is the business
+// answer and becomes the page's alert with the sentence the use case wrote — never a copy of it here —
+// and the values the person submitted come back with it. Anything else is the store failing: the
+// panel's generic 500, never a redirect that would disguise it.
+func (h *Handler) staffActionError(w http.ResponseWriter, r *http.Request, caller auth.Caller, view staffView, err error) {
+	var semantic *domain.SemanticError
+	if errors.As(err, &semantic) {
+		// Nothing was written: the use case validates before it hashes, and its refusals (the role gate,
+		// a blank name, a short password, an address another account holds, the last owner) all come
+		// before the store is touched.
+		h.showStaff(w, r, caller, view, semantic.Message())
+		return
+	}
+	log.Printf("panel: la escritura sobre las cuentas del equipo falló: %v", err)
+	h.renderError(w, http.StatusInternalServerError, msgInternal)
+}
+
+// staffCreateInputFromForm maps the creation form onto the carrier the use case takes, and answers the
+// form's own echo so a refusal can come back to it.
+//
+// It decides TWO things, and both are about the FORM rather than about an account: an empty buffer is
+// the DTO's nil ("not stated"), and a text that is not an integer never reaches the use case (the
+// carrier has no way to express a typo). Every other value crosses exactly as the person wrote it — a
+// blank name, a short password or a role the vocabulary does not have are the use case's sentences.
+func staffCreateInputFromForm(form url.Values) (dto.InternalAccountInput, staffCreateForm, string) {
+	echo := staffCreateForm{
+		Email:    form.Get(formAccountEmail),
+		Name:     form.Get(formAccountName),
+		Role:     form.Get(formAccountRole),
+		Bookable: form.Get(formAccountBookable),
+		Buffer:   form.Get(formAccountBuffer),
+	}
+
+	bookable, ok := staffFlagField(form.Get(formAccountBookable))
+	if !ok {
+		return dto.InternalAccountInput{}, echo, msgStaffFlagInvalid
+	}
+	buffer, refusal := staffBufferField(form.Get(formAccountBuffer))
+	if refusal != "" {
+		return dto.InternalAccountInput{}, echo, refusal
+	}
+
+	return dto.InternalAccountInput{
+		Email:         echo.Email,
+		DisplayName:   echo.Name,
+		Password:      form.Get(formAccountPassword),
+		Role:          echo.Role,
+		IsBookable:    bookable,
+		BufferMinutes: buffer,
+	}, echo, ""
+}
+
+// staffEditInputFromForm maps one row's form onto the carrier of the edit, with the same two
+// form-reading decisions and the same echo.
+func staffEditInputFromForm(form url.Values) (dto.InternalAccountUpdateInput, staffEditForm, string) {
+	echo := staffEditForm{
+		ID:       strings.TrimSpace(form.Get(formAccountID)),
+		Role:     form.Get(formAccountRole),
+		Active:   form.Get(formAccountActive),
+		Bookable: form.Get(formAccountBookable),
+		Buffer:   form.Get(formAccountBuffer),
+	}
+
+	active, ok := staffFlagField(form.Get(formAccountActive))
+	if !ok {
+		return dto.InternalAccountUpdateInput{}, echo, msgStaffFlagInvalid
+	}
+	bookable, ok := staffFlagField(form.Get(formAccountBookable))
+	if !ok {
+		return dto.InternalAccountUpdateInput{}, echo, msgStaffFlagInvalid
+	}
+	buffer, refusal := staffBufferField(form.Get(formAccountBuffer))
+	if refusal != "" {
+		return dto.InternalAccountUpdateInput{}, echo, refusal
+	}
+
+	return dto.InternalAccountUpdateInput{
+		ID:            echo.ID,
+		Role:          echo.Role,
+		IsActive:      active,
+		IsBookable:    bookable,
+		BufferMinutes: buffer,
+	}, echo, ""
+}
+
+// staffFlagField reads one of the two flag selects. "1" and "0" are the only values the document emits;
+// anything else — including the missing field of a hand-written submission — is a form this transport
+// cannot read, and answering it with a guess would flip a flag nobody asked to change.
+func staffFlagField(raw string) (value, ok bool) {
+	switch strings.TrimSpace(raw) {
+	case "1":
+		return true, true
+	case "0":
+		return false, true
+	}
+	return false, false
+}
+
+// staffBufferField reads the optional buffer cell. Empty is the DTO's nil (the column's NULL); anything
+// that is not an integer is a typo, and the sentence that says so is this transport's. The value
+// crosses SIGNED on purpose: the range is domain.ValidateBufferMin's rule, applied by the use case.
+func staffBufferField(raw string) (*int, string) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return nil, ""
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return nil, msgStaffBufferInvalid
+	}
+	return &parsed, ""
+}
+
+// staffCreateDefaults is the creation form on a fresh paint: the least privilege the role vocabulary
+// has, no agenda, and no buffer.
+func staffCreateDefaults() staffCreateForm {
+	return staffCreateForm{
+		Role:     string(auth.RoleStaff),
+		Bookable: staffFlagValue(false),
+	}
+}
+
+// applyStaffEdit puts a refused submission on the row it named, in the form values only. It is a no-op
+// when nothing was refused, and a row the read no longer answers stays as the store told it.
+func applyStaffEdit(rows []staffRow, edited *staffEditForm) {
+	if edited == nil {
+		return
+	}
+	for i := range rows {
+		if rows[i].ID != edited.ID {
+			continue
+		}
+		rows[i].RoleValue = edited.Role
+		rows[i].ActiveValue = edited.Active
+		rows[i].BookableValue = edited.Bookable
+		rows[i].BufferValue = edited.Buffer
+		return
+	}
+}
+
+// staffFlagValue is the form value of a boolean flag: the "1"/"0" the two selects post.
+func staffFlagValue(flag bool) string {
+	if flag {
+		return "1"
+	}
+	return "0"
 }
 
 // staffRowsOf maps the read's accounts onto the list. It decides no business fact: every value is the
@@ -1231,12 +1649,17 @@ func staffRowsOf(accounts []domain.InternalAccount) []staffRow {
 			name = "sin nombre configurado"
 		}
 		rows = append(rows, staffRow{
-			Name:     name,
-			Email:    account.Email,
-			Role:     staffRoleLabel(account.Role),
-			Active:   staffFlagLabel(account.IsActive, "activa", "desactivada"),
-			Bookable: staffFlagLabel(account.IsBookable, "agendable", "no agendable"),
-			Buffer:   staffBufferLabel(account.BufferMinutes),
+			ID:            account.ID,
+			Name:          name,
+			Email:         account.Email,
+			Role:          staffRoleLabel(account.Role),
+			Active:        staffFlagLabel(account.IsActive, "activa", "desactivada"),
+			Bookable:      staffFlagLabel(account.IsBookable, "agendable", "no agendable"),
+			Buffer:        staffBufferLabel(account.BufferMinutes),
+			RoleValue:     account.Role,
+			ActiveValue:   staffFlagValue(account.IsActive),
+			BookableValue: staffFlagValue(account.IsBookable),
+			BufferValue:   staffBufferValue(account.BufferMinutes),
 		})
 	}
 	return rows
@@ -1272,4 +1695,13 @@ func staffBufferLabel(minutes *int) string {
 		return "sin buffer configurado"
 	}
 	return strconv.Itoa(*minutes) + " min"
+}
+
+// staffBufferValue is the edit form's echo of the optional buffer: the digits, or empty for the
+// column's NULL (which is what an empty cell submits).
+func staffBufferValue(minutes *int) string {
+	if minutes == nil {
+		return ""
+	}
+	return strconv.Itoa(*minutes)
 }

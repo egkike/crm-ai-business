@@ -437,6 +437,65 @@ a {
     padding-top: var(--space-5);
     border-top: var(--border-surface);
   }
+
+  /* El formulario de una fila del equipo (T6 S3b). Misma forma que .area-row-form — se reacomoda solo
+     cuando el ancho de la celda deja de alcanzar, sin media query — con los dos controles nuevos del
+     sistema (select) además del campo de texto. Clases propias: ninguna página ya entregada se
+     reestiliza. */
+  .staff-row-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    margin: 0 0 var(--space-2);
+  }
+
+  .staff-row-label {
+    color: var(--muted);
+    font-size: var(--text-meta);
+  }
+
+  /* El campo y los dos selects de la fila viven dentro de una celda, así que no extienden .field (que
+     ocupa todo el ancho): mismo borde, radio y tipografía, con un ancho acotado. */
+  .staff-row-form input,
+  .staff-row-form select {
+    min-width: 120px;
+    max-width: 220px;
+    padding: var(--space-1) var(--space-2);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+  }
+
+  .staff-row-form button {
+    padding: var(--space-2) var(--space-3);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  /* El alta de una cuenta: la misma separación que .area-form-section, para que la pantalla se lea
+     de arriba abajo — el equipo, y después la forma de sumar a alguien. */
+  .staff-form-section {
+    margin-top: var(--space-6);
+    padding-top: var(--space-5);
+    border-top: var(--border-surface);
+  }
+
+  .staff-form-section .field select {
+    width: 100%;
+    padding: var(--space-3) var(--space-4);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+  }
 }
 
 @media (max-width: 880px) {
