@@ -1499,3 +1499,37 @@ que quería decir.
 
 Gate del slice: `gofmt`, `go vet` y `golangci-lint` (0 issues) limpios, `go build` OK y `go test -race
 ./...` verde en los once paquetes.
+
+**L48 — T7 S2: el adaptador de la fusión, y el guard que ninguna prueba alcanza** (2026-12-07)
+
+S2 entrega `domain.ClientMerge` + el port `ClientMergeStore` (`internal/domain/merge.go`) y el adaptador
+`(*ClientsRepo).MergeClients` (`internal/repository/clients_merge.go`). El orden de las escrituras es la
+mitad del trabajo, porque cada paso depende del anterior:
+
+1. Las alertas `posible-duplicado` **pendientes** del absorbido se cierran **antes** del re-point: después
+   ya pertenecen al sobreviviente, y un predicado sobre el sobreviviente empezaría a borrar sus propias
+   sugerencias. Se borran, no se marcan `sent`: `sent` significa que Hermes la entregó (RF11 guarda esa
+   traza) y la fusión es lo contrario de una entrega.
+2. El `ticket_event` por ticket se escribe **antes** de mover los tickets, porque la selección es «los
+   tickets del absorbido» y eso es justo lo que el re-point cambia.
+3. El absorbido se marca y **libera** sus identificadores en la misma sentencia, y recién entonces el
+   sobreviviente los reclama: al revés, el índice UNIQUE rechaza la transferencia.
+4. La fila de `client_merges` es la última, porque sus contadores sólo se conocen al final.
+
+La transferencia es condicional por columna: un identificador se mueve sólo si el sobreviviente no tiene
+valor propio. No hay un tercer dueño posible —la fila absorbida ya lo tiene y la columna es UNIQUE— así que
+el único obstáculo es el valor del sobreviviente, y ése es el caso que se avisa en vez de pisar
+(`R1-enabled-shadow` en su forma de fusión, pineado por nombre en el test).
+
+Los tests los escribió un worker sobre el adaptador ya escrito, así que **no hubo RED**: los 9 tests
+pasaron en la primera corrida y el reporte lo dice en vez de inventar un fallo. Esa carencia se cubrió con
+**pruebas de mutación**, que es lo que realmente prueba que una suite muerde: quitar el cierre de alertas
+hace fallar `ClosesDuplicateAlertsAndRepointsTheRest`; forzar `phoneMoves := false` hace fallar tres tests
+—incluido el de transferencia independiente por columna—. Y la tercera mutación **no la caza nadie**:
+quitar el `AND merged_into IS NULL` de `markAbsorbedClient` deja la suite entera en verde. Ese predicado es
+la barrera contra dos fusiones concurrentes del mismo duplicado, el caso secuencial lo rechaza la lectura
+previa, y alcanzarlo exige que otra fusión commitee entre la lectura y la escritura de esta transacción.
+Queda como defensa en profundidad con su comentario honesto en el código y una fila propia en el backlog,
+en vez de una afirmación de cobertura que no existe.
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `go test -race ./...` verde en los once paquetes.
