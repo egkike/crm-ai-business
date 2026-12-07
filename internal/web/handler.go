@@ -6,8 +6,9 @@
 // Scope: the transport of C2 — the login page and its POST (C3's states, C4's order), logout,
 // the CSRF verification of C6, the Spanish refusals — plus the board of B1 (one document at
 // `/`, four POSTs per ticket, and the single-ticket document at `/tickets/{id}` of S4), the
-// workflow editor (`/workflows`: its document and its save) and the settings screens the next
-// slices add here.
+// workflow editor (`/workflows`: its document and its save), the catalog screen of the business
+// settings (`/settings/catalogo`: its list and search, and the form that creates and edits one
+// item) and the settings screens the next slices add here.
 //
 // The use cases those verbs need are wired at composition (C8 item 7): a missing dependency
 // must refuse to start with a Spanish message, never panic on the first form submission.
@@ -118,6 +119,12 @@ type Dependencies struct {
 	// transport file is the one owner of that rationale.
 	Workflow *WorkflowDependencies
 
+	// Settings is the business settings surface (T6 of odd/tasks/internal-panel.md). One value for
+	// the whole surface, validated together, and extended by each of its slices: S1 wires the
+	// catalog's three use cases (SettingsDependencies, settings.go) and the screens that follow add
+	// their own ports to the same struct instead of one field per screen here.
+	Settings *SettingsDependencies
+
 	// MintCSRF mints the token that ROTATES the double-submit after an authenticated login
 	// (C6). It is an injectable seam, not a configuration knob: crypto/rand cannot be asked to
 	// fail, and the failure of exactly this mint is the one that must be provable — the
@@ -163,11 +170,16 @@ func NewHandler(deps Dependencies) (*Handler, error) {
 		return nil, errors.New("panel web: se requieren los casos de uso del board de tickets")
 	case deps.Workflow == nil:
 		return nil, errors.New("panel web: se requieren los casos de uso del editor de workflows")
+	case deps.Settings == nil:
+		return nil, errors.New("panel web: se requieren los casos de uso de los settings del negocio")
 	}
 	if err := deps.Board.validate(); err != nil {
 		return nil, err
 	}
 	if err := deps.Workflow.validate(); err != nil {
+		return nil, err
+	}
+	if err := deps.Settings.validate(); err != nil {
 		return nil, err
 	}
 
@@ -218,6 +230,10 @@ func (h *Handler) routes() *http.ServeMux {
 	// the login's is — a refusal must be Spanish, and it must name both methods the route
 	// accepts.
 	mux.Handle(pathWorkflows, h.withSession(h.handleWorkflows))
+
+	// T6's catalog screen (S1): ONE route, two methods — its document (GET) and the save of one item
+	// (POST) — and the method is decided inside the handler, for the same reason the editor's is.
+	mux.Handle(pathSettingsCatalog, h.withSession(h.handleSettingsCatalog))
 
 	mux.Handle("/", h.withSession(h.handleDocument))
 	return mux
@@ -367,6 +383,10 @@ type pageData struct {
 	// transitions the server offers for it, and the filters of the board view it was opened from.
 	// It is nil for every other document.
 	Ticket *ticketView
+
+	// Catalog is the state of the catalog screen (T6 S1): the search it was read with, the items it
+	// lists, and the form of the item it edits. It is nil for every other document.
+	Catalog *catalogView
 
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix

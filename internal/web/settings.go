@@ -1,0 +1,652 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/egkike/crm-ai-business/internal/application/dto"
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
+	"github.com/egkike/crm-ai-business/internal/auth"
+	"github.com/egkike/crm-ai-business/internal/domain"
+)
+
+// This file is the catalog screen of the business settings (odd/tasks/internal-panel.md, T6 S1): the
+// list of catalog items searched with RF4's own full-text read, and the form that creates and edits
+// one item.
+//
+// The boundaries that shape it, because each one is easy to move by accident:
+//
+//   - Nothing here decides a catalog rule. Which kinds exist, which fields are mandatory, whether a
+//     product may carry a duration, how long a text may be and whether the caller may write at all
+//     live in internal/application/usecase/catalog.go, re-asserted inside the use cases. This file
+//     maps a query to a read, a form to dto.CatalogItemInput, and an answer to a status.
+//
+//   - The page is Owner and Admin only: RF16 puts the business settings behind that surface, and the
+//     catalog's editor rule is <auth.Role>.CanManageWorkflows. A staff member reads the catalog
+//     through Hermes, not from the panel, so a staff, client or unrecognized role answers exactly
+//     like an account that may no longer act — the login — and no use case is called.
+//
+//   - The SAVE carries no role gate of its own: usecase.CreateCatalogItem and
+//     usecase.UpdateCatalogItem re-assert the editor rule and refuse in their own sentence, which
+//     the page renders verbatim. A second copy of the rule here would be a second owner of a
+//     decision that already exists one layer in.
+//
+//   - The duration belongs to a service, and the form's copy says so, but the transport never
+//     decides it: a product submitted with a duration_min reaches the use case, which answers its
+//     own sentence ("un producto no puede tener duración: solo los servicios son reservables.").
+//
+//   - A rejected save never discards what the person typed: the page comes back (200) with the
+//     submitted values and the sentence above them. Only a real write redirects (Post/Redirect/Get),
+//     and a broken store is the panel's one 500, never disguised as a redirect.
+
+// pathSettingsCatalog is the screen's single route: GET answers the list and the form, POST saves
+// one item. The method is decided INSIDE the handler, exactly as the login's and the editor's are —
+// a refusal has to be a Spanish document that names both methods, and the mux's own 405 is a bare
+// English line.
+const pathSettingsCatalog = "/settings/catalogo"
+
+// The two facts the page carries between its own requests, and the two names it addresses them by:
+// the search the person typed, and the item an edit link names. One name each, because the search
+// and the item are the same two facts whether the browser is reading (`q`, `id` in the query) or
+// submitting them back (the same two names as hidden fields).
+const (
+	fieldCatalogSearch = "q"
+	fieldCatalogItem   = "id"
+)
+
+// The one hidden field that makes this route a dispatcher, and the only action it has (S1).
+const (
+	formCatalogAction     = "accion"
+	actionSaveCatalogItem = "guardar"
+)
+
+// The item's form fields, named exactly as the DTO's own wire vocabulary (the arg* constants of
+// internal/mcp/catalog.go): the form posts the carrier the use cases take, so a rename cannot make
+// the panel speak a dialect of its own.
+const (
+	formCatalogKind        = "kind"
+	formCatalogName        = "name"
+	formCatalogDescription = "description"
+	formCatalogUseCases    = "use_cases"
+	formCatalogLimitations = "limitations"
+	formCatalogPriceCents  = "price_cents"
+	formCatalogSalesURL    = "sales_url"
+	formCatalogDurationMin = "duration_min"
+)
+
+// The copy of the TWO families of answer this transport owns: the form it could not read, and the
+// item an edit link names that the read did not answer.
+//
+// Every catalog rule — a blank name, an unknown kind, a negative price, a duration on a product, a
+// text over its bound, the editor rule itself — is the use case's sentence, and restating one here
+// would be the second owner the panel forbids. What lives below is only what the FORM can get wrong
+// before a catalog item exists at all: an integer field whose text is not an integer.
+const (
+	msgCatalogPriceInvalid    = "el precio tiene que ser un número entero de centavos, sin decimales ni separadores."
+	msgCatalogDurationInvalid = "la duración tiene que ser un número entero de minutos, sin decimales."
+
+	// The not-listed item is not a rejection of the person's work: it is the honest answer of a read
+	// that returns one page. The form comes back EMPTY and WITHOUT the id, so saving it creates an
+	// item instead of overwriting one whose stored values nobody saw.
+	msgCatalogItemNotListed = "no encontramos ese ítem en esta página del catálogo: puede que ya no esté activo o que no entre en los resultados de esta búsqueda. probá buscarlo por su nombre, o creá uno nuevo con el formulario de abajo."
+)
+
+// The ports the catalog screen consumes: the narrow view of each use case, declared here so the
+// panel's tests exercise the transport and never a use case's own suite (the precedent is
+// LoginAuthenticator in handler.go).
+type (
+	// CatalogSearcher is RF4's catalog read: the free text of the person's own words, or the browse
+	// path when it is empty. *usecase.SearchCatalog satisfies it.
+	CatalogSearcher interface {
+		Execute(ctx context.Context, caller auth.Caller, query dto.SearchCatalogQuery) (dto.CatalogSearchResult, error)
+	}
+
+	// CatalogCreator is RF4's creation: the validation, the internal UUID and the read-back are its
+	// decisions, and its editor refusal is a *domain.SemanticError like any other business answer —
+	// which is why the page carries no second role gate. *usecase.CreateCatalogItem satisfies it.
+	CatalogCreator interface {
+		Execute(ctx context.Context, caller auth.Caller, item dto.CatalogItemInput) (dto.CatalogItemRecord, error)
+	}
+
+	// CatalogUpdater is RF4's edition: a full replacement of the fields of one id, refused with its
+	// own sentence when no row carries it. *usecase.UpdateCatalogItem satisfies it.
+	CatalogUpdater interface {
+		Execute(ctx context.Context, caller auth.Caller, id string, item dto.CatalogItemInput) (dto.CatalogItemRecord, error)
+	}
+)
+
+// SettingsDependencies is the wiring of the business settings screens (T6). One value for the whole
+// surface, validated at composition, so the pieces that must arrive together are validated
+// together; the slices after S1 add their own ports to this same struct.
+type SettingsDependencies struct {
+	// CatalogSearch is the catalog's read: the list this screen shows and the item an edit link
+	// names, because one record carries every field the form needs.
+	CatalogSearch CatalogSearcher
+
+	// CatalogCreate and CatalogUpdate are the catalog's two writes, told apart by whether the
+	// submission carried an id.
+	CatalogCreate CatalogCreator
+	CatalogUpdate CatalogUpdater
+}
+
+// validate refuses partial settings wiring, one missing port per message: a screen missing one
+// could only fail on the request that needed it.
+func (d *SettingsDependencies) validate() error {
+	switch {
+	case d.CatalogSearch == nil:
+		return errors.New("panel web: se requiere la búsqueda del catálogo")
+	case d.CatalogCreate == nil:
+		return errors.New("panel web: se requiere la creación de ítems del catálogo")
+	case d.CatalogUpdate == nil:
+		return errors.New("panel web: se requiere la edición de ítems del catálogo")
+	}
+	return nil
+}
+
+// catalogView is everything the catalog document renders. It is built by the handler and read by
+// the template, and it carries no container and no use case: nothing in it can reach past the
+// transport's own decisions.
+type catalogView struct {
+	// Query is the search the list was read with, echoed into the box so the person sees what they
+	// asked for (and the empty string when the page is the browse path).
+	Query string
+
+	// Rows are the items the read answered, in the read's own order.
+	Rows []catalogRow
+
+	// Form is the editor's state: empty for a new item, carrying the id and the stored values when
+	// an edit link named one, or exactly what the person submitted when a save was refused.
+	Form catalogForm
+
+	// NewURL reopens this page without an id: the "ítem nuevo" affordance, which needs no script.
+	NewURL string
+
+	// Notice is the sentence of a read the use case refused — the item is not in this page, the
+	// search was refused — rendered above the list. Empty when there is nothing to say.
+	Notice string
+}
+
+// catalogRow is one item of the list: the facts the person needs to recognise it, and the link that
+// opens it in the form.
+type catalogRow struct {
+	ID          string
+	Kind        string
+	Name        string
+	Description string
+	UseCases    string
+	Limitations string
+
+	// Price is how the page reads a stored price: the amount with the DTO's own unit, or the
+	// literal for an item whose price is not published.
+	Price string
+
+	// Duration is the item's duration when it is a bookable service that states one, and empty
+	// otherwise: a product has no duration to show.
+	Duration string
+
+	SalesURL string
+
+	// EditURL reopens this page with the item in the form. It carries the id and the search, so the
+	// person returns to the same view.
+	EditURL string
+}
+
+// catalogForm is the editor's state: one field per catalog field, all of them the page's TEXT, so a
+// typo is echoed back exactly as it was typed instead of being dropped by a parse.
+type catalogForm struct {
+	// ID is the item being edited, or empty for a new one. That single fact is what decides create
+	// from update when the form is submitted.
+	ID string
+
+	// Query travels with the form so a save can come back to the same search.
+	Query string
+
+	Kind        string
+	Name        string
+	Description string
+	UseCases    string
+	Limitations string
+	SalesURL    string
+
+	// PriceCents and DurationMin are the digits of the optional numbers, or empty for "not stated".
+	// They are NOT the DTO's pointers: the input has to round-trip the text the person typed.
+	PriceCents  string
+	DurationMin string
+}
+
+// handleSettingsCatalog answers the screen's ONE route, and the METHOD decides which half runs: POST
+// is the save, GET is the document.
+//
+// The method is checked inside the handler and never as two mux patterns, and the refusal names
+// both: a PUT or a DELETE is answered with `Allow: POST, GET`, not with the half of the route a
+// pattern happened to match.
+func (h *Handler) handleSettingsCatalog(w http.ResponseWriter, r *http.Request, session sessionState) {
+	if r.Method == http.MethodPost {
+		h.handleSaveCatalogItem(w, r, session)
+		return
+	}
+	if r.Method != http.MethodGet {
+		h.methodNotAllowed(w, http.MethodPost, http.MethodGet)
+		return
+	}
+
+	// The document's order is the panel's:
+	//
+	//  1. the session: without one, the login;
+	//  2. the caller, whose ROLE is read from the rows on every request, and the Owner/Admin gate. A
+	//     staff member, a client or an account that may no longer act answers the login, because
+	//     there is nothing to tell apart for the person;
+	//  3. the read, which is showCatalog.
+	if !session.Active {
+		redirectToLogin(w, r)
+		return
+	}
+
+	caller, ok, err := h.panelCaller(r.Context(), session)
+	if err != nil {
+		log.Printf("panel: no se pudo resolver el caller del catálogo: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+	// CanManageWorkflows is owner and admin, and it answers false for an unrecognized role: the gate
+	// fails closed. The WRITE rule is the use case's, and this gate never replaces it — it only
+	// decides who may see the screen.
+	if !ok || !caller.Role.CanManageWorkflows() {
+		redirectToLogin(w, r)
+		return
+	}
+
+	h.showCatalog(w, r, caller)
+}
+
+// showCatalog answers the catalog document for a GET: the list read with the request's search and,
+// when the request names an item, the same page with that item's form pre-filled.
+func (h *Handler) showCatalog(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	query := r.URL.Query()
+	search := strings.TrimSpace(query.Get(fieldCatalogSearch))
+	editID := strings.TrimSpace(query.Get(fieldCatalogItem))
+
+	items, notice, ok := h.readCatalog(w, r, caller, search)
+	if !ok {
+		return
+	}
+
+	form := catalogForm{Query: search}
+	if editID != "" {
+		// The edit page is pre-filled from the LIST read, and no second read is invented: a
+		// dto.CatalogItemRecord carries every field the form needs (kind, name, description, use
+		// cases, limitations, price, sales URL and duration) because it is the same shape creation
+		// and update answer with. The price of that choice is one line of copy, not a hidden rule: an
+		// item outside this page of results is not offered for editing, and the notice below says so
+		// instead of showing an empty form that would overwrite the row on save.
+		if record, found := catalogItemByID(items, editID); found {
+			form = catalogFormOf(record, search)
+		} else if notice == "" {
+			notice = msgCatalogItemNotListed
+		}
+	}
+
+	h.renderCatalogPage(w, r, &catalogView{
+		Query:  search,
+		Rows:   catalogRowsOf(items, search),
+		Form:   form,
+		NewURL: catalogLocation(search),
+		Notice: notice,
+	}, "")
+}
+
+// readCatalog is the page's ONE read: RF4's search, which is also the browse path when the text is
+// empty. It returns the items, the sentence of a refusal and whether the request can still render.
+//
+// A *domain.SemanticError is the business answer and becomes the page's notice with the sentence the
+// use case wrote (the sentence has one owner). Anything else is the store failing: the panel's
+// generic 500, never an empty list dressed as "0 ítems".
+func (h *Handler) readCatalog(w http.ResponseWriter, r *http.Request, caller auth.Caller, text string) ([]dto.CatalogItemRecord, string, bool) {
+	result, err := h.deps.Settings.CatalogSearch.Execute(r.Context(), caller, dto.SearchCatalogQuery{
+		Text: text,
+		// The largest page the product serves (MaxCatalogSearchLimit). The screen LISTS the catalog,
+		// so the agent's ten-result page would hide most of it; the limit is still the use case's to
+		// normalize and cap, and the transport only states which page it asks for. A pager is not
+		// part of this slice: when the catalog outgrows one page, the search is the way to reach the
+		// rest.
+		Limit: usecase.MaxCatalogSearchLimit,
+	})
+	if err != nil {
+		var semantic *domain.SemanticError
+		if errors.As(err, &semantic) {
+			return nil, semantic.Message(), true
+		}
+		log.Printf("panel: no se pudo leer el catálogo: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return nil, "", false
+	}
+	return result.Items, "", true
+}
+
+// renderCatalogPage writes the document: the notices of the load, and the list with its form.
+//
+// Both sentences are decided BEFORE the body: a Set-Cookie after WriteHeader is ignored, and the
+// deletion of a flash must travel with the very body that shows it (B5).
+func (h *Handler) renderCatalogPage(w http.ResponseWriter, r *http.Request, view *catalogView, alert string) {
+	flash := h.catalogFlash(w, r, view, alert)
+
+	// The token is minted after the reads and before the body: the page's form repeats it, and a
+	// Set-Cookie written after WriteHeader is ignored.
+	csrfValue, err := h.ensureCSRF(w, r)
+	if err != nil {
+		log.Printf("panel: no se pudo emitir el token CSRF del catálogo: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+
+	h.render(w, http.StatusOK, templateSettingsCatalog, pageData{
+		Stylesheet: h.stylesheetURL(),
+		CSRF:       csrfValue,
+		Flash:      flash,
+		Alert:      alert,
+		Catalog:    view,
+	})
+}
+
+// catalogFlash answers the sentence a PREVIOUS load parked, and only when the page has nothing of
+// its own to say: an alert belongs to this request and a notice to a read this request ran, while
+// the flash belongs to the load before, so the two never share the document. A refused read does
+// not consume it either — the sentence nobody saw is not eaten by a load that could not show the
+// list it belongs to (the board's rider R3-001 rule).
+func (h *Handler) catalogFlash(w http.ResponseWriter, r *http.Request, view *catalogView, alert string) string {
+	if alert != "" || view.Notice != "" {
+		return ""
+	}
+	return h.takeFlashSentence(w, r)
+}
+
+// handleSaveCatalogItem answers POST /settings/catalogo. It is a DISPATCHER: the form's hidden
+// `accion` field says which button sent it, and `guardar` is the only one this slice has.
+//
+// The prologue is the board's POST prologue, reused rather than copied (beginBoardAction): the
+// session first, because "sin sesión → 303 /login" holds for every POST of the panel; the
+// double-submit token second, BEFORE any use case, so a request without it cannot read, write or
+// disclose anything (403 sin efectos); the caller last, whose role the rows answer. Every action goes
+// through it, and the form's echo of the submitted values is only safe because of it.
+//
+// A submission that names no action — or one this route does not have — is refused with the panel's
+// Spanish 405, never guessed into a save.
+func (h *Handler) handleSaveCatalogItem(w http.ResponseWriter, r *http.Request, session sessionState) {
+	caller, ok := h.beginBoardAction(w, r, session)
+	if !ok {
+		return
+	}
+
+	if action := strings.TrimSpace(r.PostForm.Get(formCatalogAction)); action != actionSaveCatalogItem {
+		h.methodNotAllowed(w, http.MethodPost)
+		return
+	}
+
+	h.saveCatalogItem(w, r, caller)
+}
+
+// saveCatalogItem maps the form to the carrier and lets the use case decide: the transport reads,
+// the use case writes or refuses, the answer becomes a status.
+//
+// The id is the only thing that tells the two writes apart (empty means create), and it is the same
+// hidden field an edit link filled in. The write authority is the use case's ON PURPOSE: it
+// re-asserts the Owner/Admin rule and validates every field, and its refusal — including
+// "tu rol no permite administrar el catálogo del negocio." — is the sentence the page shows.
+func (h *Handler) saveCatalogItem(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	input, refusal := catalogItemInputFromForm(r.PostForm)
+	if refusal != "" {
+		// The form could not be READ, so nothing reached the use case and nothing was written. The
+		// sentence is this transport's own (no catalog rule was consulted) and it is shown over the
+		// values the person submitted.
+		h.showCatalogSubmission(w, r, caller, refusal)
+		return
+	}
+
+	id := strings.TrimSpace(r.PostForm.Get(fieldCatalogItem))
+	var err error
+	if id == "" {
+		_, err = h.deps.Settings.CatalogCreate.Execute(r.Context(), caller, input)
+	} else {
+		_, err = h.deps.Settings.CatalogUpdate.Execute(r.Context(), caller, id, input)
+	}
+	if err != nil {
+		var semantic *domain.SemanticError
+		if errors.As(err, &semantic) {
+			// Nothing was written: the use case validates before it persists, and its refusals (the
+			// editor rule, an unknown kind, a duration on a product, an id no row carries) all come
+			// before the store is touched. The values come back with the sentence.
+			h.showCatalogSubmission(w, r, caller, semantic.Message())
+			return
+		}
+		log.Printf("panel: no se pudo guardar el ítem del catálogo: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+
+	// A real write: Post/Redirect/Get, so a reload never repeats it, and the confirmation travels as
+	// an opaque token the next load shows once.
+	h.catalogSaved(w, r, caller)
+}
+
+// showCatalogSubmission renders the document around the values THIS request submitted. It is the
+// page a rejection returns to: the rows are the submission, read leniently, so a typo, a blank name
+// or an unknown kind survives exactly as it was typed.
+//
+// The list is read again so the person keeps their bearings — the same read the GET runs, with the
+// search the submission carried. A refused read only adds its notice: the form the person is looking
+// at did not come from the store, so there is nothing to replace.
+func (h *Handler) showCatalogSubmission(w http.ResponseWriter, r *http.Request, caller auth.Caller, sentence string) {
+	form := catalogFormFromForm(r.PostForm)
+
+	items, notice, ok := h.readCatalog(w, r, caller, form.Query)
+	if !ok {
+		return
+	}
+
+	h.renderCatalogPage(w, r, &catalogView{
+		Query:  form.Query,
+		Rows:   catalogRowsOf(items, form.Query),
+		Form:   form,
+		NewURL: catalogLocation(form.Query),
+		Notice: notice,
+	}, sentence)
+}
+
+// catalogSaved parks the confirmation and redirects to the list (Post/Redirect/Get).
+//
+// A store that cannot mint the token does NOT lose the confirmation (the rider the board and the
+// editor already follow): it is rendered on the document this request answers instead, read exactly
+// the way the GET reads it, with the same sentence in the page's alert slot.
+func (h *Handler) catalogSaved(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	location := catalogLocation(strings.TrimSpace(r.PostForm.Get(fieldCatalogSearch)))
+	if h.setFlashText(w, r, msgOperationDone) {
+		seeOther(w, r, location)
+		return
+	}
+	h.showCatalogSubmission(w, r, caller, msgOperationDone)
+}
+
+// catalogItemInputFromForm maps the editor's form onto the carrier the two writes take.
+//
+// It decides TWO things, and both are about the FORM rather than about a catalog item: an empty
+// numeric field is the DTO's nil ("not stated"), and a text that is not an integer never reaches the
+// use case (the carrier has no way to express a typo). Everything else crosses exactly as the
+// person wrote it — including a negative price, a zero duration and a duration on a product, whose
+// sentences already have an owner. No trimming and no normalization happens here either: the use
+// case trims the text fields it validates, so the panel never disagrees with Hermes about what was
+// stored.
+func catalogItemInputFromForm(form url.Values) (dto.CatalogItemInput, string) {
+	input := dto.CatalogItemInput{
+		Kind:        dto.CatalogKind(form.Get(formCatalogKind)),
+		Name:        form.Get(formCatalogName),
+		Description: form.Get(formCatalogDescription),
+		UseCases:    form.Get(formCatalogUseCases),
+		Limitations: form.Get(formCatalogLimitations),
+		SalesURL:    form.Get(formCatalogSalesURL),
+	}
+
+	price, refusal := catalogIntegerField(form.Get(formCatalogPriceCents), msgCatalogPriceInvalid)
+	if refusal != "" {
+		return input, refusal
+	}
+	input.PriceCents = price
+
+	duration, refusal := catalogIntegerField(form.Get(formCatalogDurationMin), msgCatalogDurationInvalid)
+	if refusal != "" {
+		return input, refusal
+	}
+	if duration != nil {
+		minutes := int(*duration)
+		input.DurationMin = &minutes
+	}
+
+	return input, ""
+}
+
+// catalogIntegerField reads one optional integer cell. Empty is the DTO's nil; anything that is not
+// an integer is a typo, and the sentence that says so is the transport's (the number never becomes a
+// catalog item, so no use case rule was skipped). The value crosses SIGNED on purpose: "el precio no
+// puede ser negativo" and the duration's range are the use case's rules, and refusing them here
+// would move a business decision into the transport.
+func catalogIntegerField(raw, refusal string) (*int64, string) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return nil, ""
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return nil, refusal
+	}
+	return &parsed, ""
+}
+
+// catalogFormFromForm rebuilds the editor from what the person submitted. It applies no rule and
+// drops nothing: this is the page's echo, not the carrier.
+func catalogFormFromForm(form url.Values) catalogForm {
+	return catalogForm{
+		ID:          strings.TrimSpace(form.Get(fieldCatalogItem)),
+		Query:       strings.TrimSpace(form.Get(fieldCatalogSearch)),
+		Kind:        form.Get(formCatalogKind),
+		Name:        form.Get(formCatalogName),
+		Description: form.Get(formCatalogDescription),
+		UseCases:    form.Get(formCatalogUseCases),
+		Limitations: form.Get(formCatalogLimitations),
+		PriceCents:  form.Get(formCatalogPriceCents),
+		SalesURL:    form.Get(formCatalogSalesURL),
+		DurationMin: form.Get(formCatalogDurationMin),
+	}
+}
+
+// catalogFormOf maps one stored item onto the editor. It decides nothing: every value is the row's.
+func catalogFormOf(record dto.CatalogItemRecord, search string) catalogForm {
+	return catalogForm{
+		ID:          record.ID,
+		Query:       search,
+		Kind:        string(record.Kind),
+		Name:        record.Name,
+		Description: record.Description,
+		UseCases:    record.UseCases,
+		Limitations: record.Limitations,
+		PriceCents:  catalogCentsValue(record.PriceCents),
+		SalesURL:    record.SalesURL,
+		DurationMin: catalogMinutesValue(record.DurationMin),
+	}
+}
+
+// catalogItemByID finds the item an edit link named among the items the read answered.
+func catalogItemByID(items []dto.CatalogItemRecord, id string) (dto.CatalogItemRecord, bool) {
+	for _, item := range items {
+		if item.ID == id {
+			return item, true
+		}
+	}
+	return dto.CatalogItemRecord{}, false
+}
+
+// catalogRowsOf maps the read's items onto the list. The edit link carries the id AND the search, so
+// the person returns to the view they were reading.
+func catalogRowsOf(items []dto.CatalogItemRecord, search string) []catalogRow {
+	rows := make([]catalogRow, 0, len(items))
+	for _, item := range items {
+		rows = append(rows, catalogRow{
+			ID:          item.ID,
+			Kind:        string(item.Kind),
+			Name:        item.Name,
+			Description: item.Description,
+			UseCases:    item.UseCases,
+			Limitations: item.Limitations,
+			Price:       catalogPriceLabel(item.PriceCents),
+			Duration:    catalogDurationLabel(item.Kind, item.DurationMin),
+			SalesURL:    item.SalesURL,
+			EditURL:     catalogItemLocation(search, item.ID),
+		})
+	}
+	return rows
+}
+
+// catalogPriceLabel is how the list reads a stored price: the amount with the DTO's own unit, or the
+// literal for an item whose price is not published.
+//
+// The unit is the point. The business is single-currency by product decision (there is no currency
+// column in the schema), so the panel has no symbol it could honestly print, and a made-up one would
+// be a business fact this transport invented. The amount is shown in the same unit the form takes,
+// which is also the unit Hermes receives.
+func catalogPriceLabel(cents *int64) string {
+	if cents == nil {
+		return "a consultar"
+	}
+	return strconv.FormatInt(*cents, 10) + " centavos"
+}
+
+// catalogDurationLabel is how the list reads a duration: only a bookable service that states one has
+// a duration to show, and everything else reads "no se reserva" — a product is never booked, so it
+// never carries minutes.
+func catalogDurationLabel(kind dto.CatalogKind, minutes *int) string {
+	if !kind.Bookable() || minutes == nil {
+		return "no se reserva"
+	}
+	return strconv.Itoa(*minutes) + " min"
+}
+
+// catalogCentsValue is the form's echo of the optional price: the digits, or empty for "not stated".
+func catalogCentsValue(cents *int64) string {
+	if cents == nil {
+		return ""
+	}
+	return strconv.FormatInt(*cents, 10)
+}
+
+// catalogMinutesValue is the form's echo of the optional duration.
+func catalogMinutesValue(minutes *int) string {
+	if minutes == nil {
+		return ""
+	}
+	return strconv.Itoa(*minutes)
+}
+
+// catalogLocation is the list document with its search: the redirect's target after a save and the
+// "ítem nuevo" affordance. The text is user data, so it travels escaped.
+func catalogLocation(search string) string {
+	if search == "" {
+		return pathSettingsCatalog
+	}
+	query := url.Values{}
+	query.Set(fieldCatalogSearch, search)
+	return pathSettingsCatalog + "?" + query.Encode()
+}
+
+// catalogItemLocation is the edit document of one item: the id it names, plus the search the person
+// was reading, so the form and the redirect come back to the same list.
+func catalogItemLocation(search, id string) string {
+	query := url.Values{}
+	if search != "" {
+		query.Set(fieldCatalogSearch, search)
+	}
+	query.Set(fieldCatalogItem, id)
+	return pathSettingsCatalog + "?" + query.Encode()
+}

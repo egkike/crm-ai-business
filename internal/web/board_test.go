@@ -243,6 +243,7 @@ func buildBoardPanel(t *testing.T, sessions *stubSessions, board *BoardDependenc
 		Assets:   Assets{},
 		Board:    board,
 		Workflow: panelWorkflowFakes(),
+		Settings: panelSettingsFakes(),
 	})
 }
 
@@ -1246,6 +1247,7 @@ func TestNewHandlerRefusesAnIncompleteBoard(t *testing.T) {
 				Lockout:  stubLockout{},
 				Assets:   Assets{},
 				Board:    board,
+				Settings: panelSettingsFakes(),
 			})
 			if err == nil {
 				t.Fatal("NewHandler() = nil error, se espera el rechazo fail-closed")
@@ -1259,6 +1261,7 @@ func TestNewHandlerRefusesAnIncompleteBoard(t *testing.T) {
 			Login:    stubLogin{},
 			Lockout:  stubLockout{},
 			Assets:   Assets{},
+			Settings: panelSettingsFakes(),
 		})
 		if err == nil {
 			t.Fatal("NewHandler() = nil error, se espera el rechazo de un panel sin board")

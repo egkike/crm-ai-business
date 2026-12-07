@@ -1213,3 +1213,32 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   Los PRs encadenados exigirían un issue aprobado por PR y quedan descartados para una sola feature.
 - **Lo que T5 NO hace, por decisión registrada**: crear un tipo de ticket nuevo desde el panel (fila
   `RF6-ticket-type-creation-missing`, dueño T6) y el JS de cliente para agregar/quitar filas (L33).
+
+**L36 — T6 abierta: settings del negocio (issue #190)** (2026-12-06)
+
+- **Alcance y decisiones del owner**: un issue con slices y **un receipt por slice**; el perfil se edita
+  **por secciones** (datos, canales, dirección, fidelización) para que un rechazo no arrastre el resto;
+  y **S5 incluye crear cuentas de staff desde el panel** con contraseña, en su propio slice y con
+  verificador independiente por ser superficie de credenciales.
+- **Lo que T6 reusa** (no re-implementa reglas): catálogo (`CreateCatalogItem`, `UpdateCatalogItem`,
+  `SearchCatalog`), áreas (`AreaAdmin` con sus cinco métodos) y horarios (`ScheduleAdmin`). Lo nuevo es
+  perfil + umbral de inactividad (caso de uso y puerto de escritura, hoy no existen) y cuentas de staff
+  (hoy el único puerto es `AccountExistsByID`; de ahí el UUID en el board, fila `R3-board-assignee-shows-uuid`).
+- **Corrección de inventario**: el task row citaba `R4-002` (retry-safety de `CreateArea`) como trabajo
+  pendiente y **ya estaba arreglado e idempotente por nombre** (`areas_admin.go:82`, pinned por
+  `TestCreateAreaIsRetrySafe`). Corregido en el row y la fila pasó a cerrada.
+- **S1 entregado — el catálogo** (`/settings/catalogo`): búsqueda por `q`, listado con `kind`, precio,
+  duración de los servicios, `use_cases` y `limitations`, alta y edición en un solo formulario, y un
+  rechazo que vuelve en 200 con lo tipeado y la sentencia del caso de uso. Gate **Owner/Admin** para la
+  página; la escritura conserva la convención del panel (sin segundo gate de rol: la regla y la sentencia
+  son del caso de uso). `SettingsDependencies` se agrega **una sola vez** a `web.Dependencies`, con
+  interfaces angostas y validación fail-closed, y los slices siguientes lo extienden en lugar de tocar el
+  wiring otra vez: los diez literales de `Dependencies` en los tests preexistentes ganaron **una línea
+  cada uno** y nada más.
+- **Detalle de producto que el transporte NO inventa**: el producto es monocurrency y no tiene columna ni
+  formateador de dinero, así que la lista muestra el precio en su unidad (`centavos`, o `a consultar`) y
+  el formulario toma centavos enteros. Imprimir un `$` habría sido un dato de negocio inventado.
+- **CSS**: se agregaron sólo clases nuevas `.catalog-*` en `web/src/styles/panel.css`; `.board*` sigue sin
+  reglas y no se reestiló una página ya entregada (deuda registrada con dueño explícito).
+- **Diferido a los slices siguientes**: paginación del listado, navegación entre las pantallas de settings,
+  y las cinco pantallas restantes.

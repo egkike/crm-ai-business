@@ -1,0 +1,851 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"html"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/egkike/crm-ai-business/internal/application/dto"
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
+	"github.com/egkike/crm-ai-business/internal/auth"
+	"github.com/egkike/crm-ai-business/internal/domain"
+)
+
+// This file is the catalog screen's transport suite (T6 S1): the list with RF4's own read, the
+// Owner/Admin gate of the document, the search that travels as the query it claims, and the save
+// that maps a form to dto.CatalogItemInput and lets the use case decide.
+//
+// Every test runs against DOUBLES: no SQLite, no catalog use case. What is pinned here is the
+// transport's own decisions — who may see the page, which carrier reaches the use case, which status
+// an answer becomes, and what the flash is allowed to say. The catalog's rules (the editor refusal,
+// the kind vocabulary, the duration of a product) have their own suites in
+// internal/application/usecase and internal/mcp; here they arrive as the *domain.SemanticError the
+// use case would have written.
+
+// --- doubles --------------------------------------------------------------
+
+// stubCatalogSearch is RF4's read: it records the query and the caller of every call and answers the
+// items a test scripts. An empty items list is the browse path of an empty catalog, which is a valid
+// answer and never an error.
+type stubCatalogSearch struct {
+	queries []dto.SearchCatalogQuery
+	callers []auth.Caller
+	items   []dto.CatalogItemRecord
+	err     error
+}
+
+func (s *stubCatalogSearch) Execute(_ context.Context, caller auth.Caller, query dto.SearchCatalogQuery) (dto.CatalogSearchResult, error) {
+	s.queries = append(s.queries, query)
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.CatalogSearchResult{}, s.err
+	}
+	return dto.CatalogSearchResult{Items: s.items, Limit: query.Limit, Offset: query.Offset}, nil
+}
+
+// stubCatalogCreate is RF4's creation: the CARRIER the transport built is what the suite reads, and a
+// scripted error is the use case refusing.
+type stubCatalogCreate struct {
+	inputs  []dto.CatalogItemInput
+	callers []auth.Caller
+	result  dto.CatalogItemRecord
+	err     error
+}
+
+func (s *stubCatalogCreate) Execute(_ context.Context, caller auth.Caller, item dto.CatalogItemInput) (dto.CatalogItemRecord, error) {
+	s.inputs = append(s.inputs, item)
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.CatalogItemRecord{}, s.err
+	}
+	return s.result, nil
+}
+
+// stubCatalogUpdate is RF4's edition: the id and the carrier, both recorded, because the id is the
+// one thing that tells the two writes apart.
+type stubCatalogUpdate struct {
+	ids     []string
+	inputs  []dto.CatalogItemInput
+	callers []auth.Caller
+	result  dto.CatalogItemRecord
+	err     error
+}
+
+func (s *stubCatalogUpdate) Execute(_ context.Context, caller auth.Caller, id string, item dto.CatalogItemInput) (dto.CatalogItemRecord, error) {
+	s.ids = append(s.ids, id)
+	s.inputs = append(s.inputs, item)
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.CatalogItemRecord{}, s.err
+	}
+	return s.result, nil
+}
+
+// panelSettingsFakes is the zero-value settings wiring every panel literal starts from: a catalog
+// that reads nothing, creates nothing and edits nothing. A test scripts the field it needs.
+func panelSettingsFakes() *SettingsDependencies {
+	return &SettingsDependencies{
+		CatalogSearch: &stubCatalogSearch{},
+		CatalogCreate: &stubCatalogCreate{},
+		CatalogUpdate: &stubCatalogUpdate{},
+	}
+}
+
+// catalogSettings is the settings wiring of the catalog suite: the three doubles, addressable by the
+// test that scripts them.
+func catalogSettings() (*SettingsDependencies, *stubCatalogSearch, *stubCatalogCreate, *stubCatalogUpdate) {
+	search, create, update := &stubCatalogSearch{}, &stubCatalogCreate{}, &stubCatalogUpdate{}
+	return &SettingsDependencies{CatalogSearch: search, CatalogCreate: create, CatalogUpdate: update},
+		search, create, update
+}
+
+// buildCatalogPanel wires a panel over the settings wiring and the ANSWER of the identity read — the
+// whole dto.AccountEligibility, so a test can also prove the branches an ineligible account takes.
+// The role travels through the panel's real chain (session → Accounts.AccountEligibility →
+// auth.Caller), which is the one RF13 protects.
+func buildCatalogPanel(t *testing.T, settings *SettingsDependencies, standing dto.AccountEligibility) *Handler {
+	t.Helper()
+	board := panelBoardFakes()
+	board.Accounts = &stubStanding{standing: standing}
+	return buildBoardPanelWith(t, Dependencies{
+		Sessions: signedIn(t),
+		Login:    stubLogin{},
+		Lockout:  stubLockout{},
+		Assets:   Assets{},
+		Board:    board,
+		Workflow: panelWorkflowFakes(),
+		Settings: settings,
+	})
+}
+
+// buildCatalogPanelForRole is the same wiring for the account of a known role.
+func buildCatalogPanelForRole(t *testing.T, settings *SettingsDependencies, role auth.Role) *Handler {
+	t.Helper()
+	return buildCatalogPanel(t, settings, dto.AccountEligibility{
+		Exists:  true,
+		Enabled: true,
+		Role:    string(role),
+	})
+}
+
+// --- fixtures -------------------------------------------------------------
+
+const (
+	catalogServiceID = "3f0f0c1e-1111-4111-8111-aaaaaaaaaaaa"
+	catalogProductID = "3f0f0c1e-2222-4222-8222-bbbbbbbbbbbb"
+)
+
+// catalogServiceRecord is one bookable service: the kind that carries a duration, a published price
+// and the v1.11 agent knowledge the list must show.
+func catalogServiceRecord() dto.CatalogItemRecord {
+	price := int64(150000)
+	minutes := 30
+	return dto.CatalogItemRecord{
+		ID:          catalogServiceID,
+		Kind:        dto.CatalogKindServicio,
+		Name:        "Corte de pelo",
+		Description: "Corte con lavado.",
+		UseCases:    "quien quiere un cambio de look",
+		Limitations: "no incluye color",
+		PriceCents:  &price,
+		SalesURL:    "https://example.com/corte",
+		DurationMin: &minutes,
+	}
+}
+
+// catalogProductRecord is one sellable product: never bookable, and with no price published.
+func catalogProductRecord() dto.CatalogItemRecord {
+	return dto.CatalogItemRecord{
+		ID:   catalogProductID,
+		Kind: dto.CatalogKindProducto,
+		Name: "Shampoo de coco",
+	}
+}
+
+// catalogRejection is a semantic failure with the given sentence, built through the domain's own
+// constructor: the transport's rule is "whatever the use case wrote, verbatim", and a test of it has
+// to carry the same TYPE the use case returns (a plain error would take the 500 branch).
+func catalogRejection(sentence string) error {
+	return domain.NewSemanticError(domain.CodeInvalidCatalogKind, sentence)
+}
+
+// catalogSaveForm is the editor's form as a browser submits it, with the token attached unless a test
+// removes it. It names the item's fields exactly as the DTO does.
+func catalogSaveForm() url.Values {
+	form := url.Values{}
+	form.Set(formFieldCSRF, testCSRFToken)
+	form.Set(formCatalogAction, actionSaveCatalogItem)
+	form.Set(formCatalogKind, string(dto.CatalogKindServicio))
+	form.Set(formCatalogName, "Corte de pelo")
+	form.Set(formCatalogDescription, "Corte con lavado.")
+	form.Set(formCatalogUseCases, "quien quiere un cambio de look")
+	form.Set(formCatalogLimitations, "no incluye color")
+	form.Set(formCatalogPriceCents, "150000")
+	form.Set(formCatalogSalesURL, "https://example.com/corte")
+	form.Set(formCatalogDurationMin, "30")
+	return form
+}
+
+// --- GET /settings/catalogo: who reads it and what it shows ----------------
+
+// TestCatalogListRendersForOwnerAndAdmin pins the document of RF16's settings surface: the Owner and
+// the Admin see the catalog, the search box, one row per item with its kind, its price, the duration
+// of a service, the agent knowledge the item states, and the link that opens the item in the form.
+// A product shows no duration, because a product is never booked.
+func TestCatalogListRendersForOwnerAndAdmin(t *testing.T) {
+	for _, role := range []auth.Role{auth.RoleOwner, auth.RoleAdmin} {
+		t.Run(string(role), func(t *testing.T) {
+			settings, search, _, _ := catalogSettings()
+			search.items = []dto.CatalogItemRecord{catalogServiceRecord(), catalogProductRecord()}
+			panel := buildCatalogPanelForRole(t, settings, role)
+
+			rec := get(panel, pathSettingsCatalog, "127.0.0.1:3002", authenticated())
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s como %s = %d, se espera 200", pathSettingsCatalog, role, rec.Code)
+			}
+			body := rec.Body.String()
+			for _, want := range []string{
+				// El buscador: un GET con el nombre que la página dice.
+				`name="q"`,
+				// El servicio: nombre, tipo, precio, duración y los dos textos largos.
+				"Corte de pelo", "servicio", "150000 centavos", "30 min",
+				"quien quiere un cambio de look", "no incluye color",
+				// El producto: sin duración y sin precio publicado.
+				"Shampoo de coco", "producto", "a consultar", "no se reserva",
+				// El enlace que abre el ítem en el formulario.
+				`href="/settings/catalogo?id=` + catalogServiceID + `"`,
+			} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("el documento no muestra %q; el cuerpo es\n%s", want, body)
+				}
+			}
+			if len(search.queries) != 1 {
+				t.Fatalf("lecturas = %d, se espera una", len(search.queries))
+			}
+			if search.callers[0].Role != role {
+				t.Fatalf("la lectura viajó con el rol %q, se espera %q", search.callers[0].Role, role)
+			}
+		})
+	}
+}
+
+// TestCatalogRefusesEveryRoleBelowOwnerAndAdmin pins the gate of the document: a staff member reads
+// the catalog through Hermes, not from the panel, and an account that may no longer act (a client, an
+// unrecognized role, a row that no longer exists) answers the same way — the login — with NO use case
+// called, because a refused page has nothing to read.
+func TestCatalogRefusesEveryRoleBelowOwnerAndAdmin(t *testing.T) {
+	cases := []struct {
+		name     string
+		standing dto.AccountEligibility
+	}{
+		{name: "staff", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleStaff)}},
+		{name: "cliente", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleClient)}},
+		{name: "rol desconocido", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: "fantasma"}},
+		{name: "la cuenta ya no existe", standing: dto.AccountEligibility{}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, search, create, update := catalogSettings()
+			panel := buildCatalogPanel(t, settings, tc.standing)
+
+			rec := get(panel, pathSettingsCatalog, "127.0.0.1:3002", authenticated())
+
+			if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+				t.Fatalf("GET %s = %d → %q, se espera 303 /login",
+					pathSettingsCatalog, rec.Code, rec.Header().Get("Location"))
+			}
+			if len(search.queries) != 0 || len(create.inputs) != 0 || len(update.ids) != 0 {
+				t.Fatalf("un rol sin permiso llegó a un caso de uso: %d lecturas, %d altas, %d ediciones",
+					len(search.queries), len(create.inputs), len(update.ids))
+			}
+		})
+	}
+}
+
+// TestCatalogSearchTravelsAsTheQuery pins the search box: `q` reaches RF4's read as the text the
+// person typed, the screen asks for the largest page the product serves (it LISTS the catalog), and
+// the box echoes the term it was read with.
+func TestCatalogSearchTravelsAsTheQuery(t *testing.T) {
+	settings, search, _, _ := catalogSettings()
+	search.items = []dto.CatalogItemRecord{catalogServiceRecord()}
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsCatalog+"?q=corte+de+pelo", "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET con búsqueda = %d, se espera 200", rec.Code)
+	}
+	if len(search.queries) != 1 {
+		t.Fatalf("lecturas = %d, se espera una", len(search.queries))
+	}
+	if got := search.queries[0].Text; got != "corte de pelo" {
+		t.Fatalf("el texto de la búsqueda = %q, se espera %q", got, "corte de pelo")
+	}
+	if got := search.queries[0].Limit; got != usecase.MaxCatalogSearchLimit {
+		t.Fatalf("limit = %d, se espera la página más grande del producto (%d)", got, usecase.MaxCatalogSearchLimit)
+	}
+	if got := search.queries[0].Offset; got != 0 {
+		t.Fatalf("offset = %d, se espera 0: no hay paginador en este slice", got)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, `value="corte de pelo"`) {
+		t.Fatalf("el buscador no devuelve el término con el que se leyó; el cuerpo es\n%s", body)
+	}
+}
+
+// TestCatalogEditLinkPrefillsTheFormFromTheSameRead pins requirement 3's pre-fill: the edit link
+// names the item, and the SAME read answers it — a dto.CatalogItemRecord carries every field the form
+// needs, so no second read is invented. The form arrives with the id, the stored text and the two
+// optional numbers as the digits the save will post back.
+func TestCatalogEditLinkPrefillsTheFormFromTheSameRead(t *testing.T) {
+	settings, search, _, _ := catalogSettings()
+	search.items = []dto.CatalogItemRecord{catalogServiceRecord(), catalogProductRecord()}
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsCatalog+"?id="+catalogServiceID, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET con id = %d, se espera 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`name="id" value="` + catalogServiceID + `"`,
+		`value="Corte de pelo"`,
+		`name="price_cents"`,
+		`value="150000"`,
+		`name="duration_min"`,
+		`value="30"`,
+		`<option value="servicio" selected>servicio</option>`,
+		"Editar el ítem",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("el formulario no viene precargado con %q; el cuerpo es\n%s", want, body)
+		}
+	}
+	if len(search.queries) != 1 {
+		t.Fatalf("lecturas = %d, se espera una sola: la edición no inventa una lectura nueva", len(search.queries))
+	}
+}
+
+// TestCatalogEditOfAnItemThePageDidNotAnswer pins the honest answer of a paginated read: an id the
+// list did not answer greets the person with the notice and an EMPTY form WITHOUT the id, so saving
+// it creates an item instead of overwriting a row whose stored values nobody saw.
+func TestCatalogEditOfAnItemThePageDidNotAnswer(t *testing.T) {
+	const unknownID = "99999999-9999-4999-8999-999999999999"
+
+	settings, search, _, _ := catalogSettings()
+	search.items = []dto.CatalogItemRecord{catalogProductRecord()}
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsCatalog+"?id="+unknownID, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET con un id que la página no trajo = %d, se espera 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, msgCatalogItemNotListed) {
+		t.Fatalf("el documento no avisa que el ítem no está en esta página; el cuerpo es\n%s", body)
+	}
+	if strings.Contains(body, `name="id" value="`+unknownID) {
+		t.Fatalf("el formulario conservó el id de un ítem que nadie vio: guardarlo lo sobrescribiría")
+	}
+	if !strings.Contains(body, "Ítem nuevo") {
+		t.Fatalf("el formulario no volvió al alta; el cuerpo es\n%s", body)
+	}
+}
+
+// TestCatalogReadRefusalBecomesTheNotice pins the read's business answer: a *domain.SemanticError is
+// the use case's sentence in the page's notice (never a 500, never a silent empty list), and the form
+// stays available so the person can keep working.
+func TestCatalogReadRefusalBecomesTheNotice(t *testing.T) {
+	const sentence = "el texto de búsqueda es demasiado largo."
+
+	settings, search, _, _ := catalogSettings()
+	search.err = catalogRejection(sentence)
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsCatalog+"?q="+url.QueryEscape(strings.Repeat("a", 600)), "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("una lectura rechazada = %d, se espera 200 con el aviso", rec.Code)
+	}
+	if count := strings.Count(rec.Body.String(), sentence); count != 1 {
+		t.Fatalf("la sentencia del caso de uso aparece %d veces, se espera una", count)
+	}
+}
+
+// TestCatalogReadFailureIs500 pins S-C2's rule on this screen: a broken store is the one 500, never an
+// empty list dressed as "0 ítems" and never a redirect.
+func TestCatalogReadFailureIs500(t *testing.T) {
+	settings, search, _, _ := catalogSettings()
+	search.err = errors.New("disco lleno")
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+	logs := captureLog(t)
+
+	rec := get(panel, pathSettingsCatalog, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET con el almacén roto = %d, se espera 500", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("un almacén roto redirigió a %q", got)
+	}
+	if !strings.Contains(rec.Body.String(), msgInternal) {
+		t.Fatalf("el 500 no dice %q", msgInternal)
+	}
+	if !strings.Contains(logs.String(), "no se pudo leer el catálogo") {
+		t.Fatalf("no se registró la causa; el log es %q", logs.String())
+	}
+}
+
+// --- POST /settings/catalogo: the save ------------------------------------
+
+// TestCatalogCreatePostsTheExactDTO pins the create half of `guardar`: an empty id reaches
+// CreateCatalogItem with the carrier built from the form — every field of dto.CatalogItemInput, the
+// two optional numbers as pointers and the text exactly as typed, because the use case is the one that
+// trims — and the answer is a 303 back to the list with the confirmation parked as a token.
+func TestCatalogCreatePostsTheExactDTO(t *testing.T) {
+	settings, _, create, update := catalogSettings()
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleAdmin)
+
+	form := catalogSaveForm()
+	form.Set(fieldCatalogSearch, "corte")
+	form.Set(fieldCatalogItem, "")
+	form.Set(formCatalogName, "  Corte de pelo  ")
+
+	rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST de alta = %d, se espera 303", rec.Code)
+	}
+	if got, want := rec.Header().Get("Location"), "/settings/catalogo?q=corte"; got != want {
+		t.Fatalf("Location = %q, se espera %q: la persona vuelve a la búsqueda que estaba viendo", got, want)
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie == nil {
+		t.Fatal("el alta no aparcó la confirmación")
+	}
+	if len(update.ids) != 0 {
+		t.Fatalf("un alta sin id llamó a la edición: %v", update.ids)
+	}
+	if len(create.inputs) != 1 {
+		t.Fatalf("altas = %d, se espera una", len(create.inputs))
+	}
+
+	got := create.inputs[0]
+	if got.Kind != dto.CatalogKindServicio {
+		t.Fatalf("kind = %q, se espera %q", got.Kind, dto.CatalogKindServicio)
+	}
+	if got.Name != "  Corte de pelo  " {
+		t.Fatalf("name = %q: el transporte no recorta ni normaliza, eso es del caso de uso", got.Name)
+	}
+	if got.Description != "Corte con lavado." || got.UseCases != "quien quiere un cambio de look" ||
+		got.Limitations != "no incluye color" || got.SalesURL != "https://example.com/corte" {
+		t.Fatalf("los campos de texto viajaron distinto de lo tipeado: %+v", got)
+	}
+	if got.PriceCents == nil || *got.PriceCents != 150000 {
+		t.Fatalf("price_cents = %v, se esperan 150000", got.PriceCents)
+	}
+	if got.DurationMin == nil || *got.DurationMin != 30 {
+		t.Fatalf("duration_min = %v, se esperan 30", got.DurationMin)
+	}
+}
+
+// TestCatalogUpdateCarriesTheID pins the update half: an id in the form is what makes the same button
+// an edition, and the use case receives it together with the carrier. The create path is not touched.
+func TestCatalogUpdateCarriesTheID(t *testing.T) {
+	settings, _, create, update := catalogSettings()
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	form := catalogSaveForm()
+	form.Set(fieldCatalogItem, catalogServiceID)
+
+	rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST de edición = %d, se espera 303", rec.Code)
+	}
+	if len(create.inputs) != 0 {
+		t.Fatalf("una edición llamó al alta: %+v", create.inputs)
+	}
+	if len(update.ids) != 1 || update.ids[0] != catalogServiceID {
+		t.Fatalf("ids = %v, se espera [%s]", update.ids, catalogServiceID)
+	}
+	if got := update.inputs[0].Name; got != "Corte de pelo" {
+		t.Fatalf("name de la edición = %q", got)
+	}
+}
+
+// TestCatalogProductDurationReachesTheUseCase pins requirement 5's boundary: the transport does not
+// decide that a product cannot have a duration. The form says the rule in its copy, and the value
+// travels anyway — the sentence "un producto no puede tener duración" belongs to the use case.
+func TestCatalogProductDurationReachesTheUseCase(t *testing.T) {
+	settings, _, create, _ := catalogSettings()
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	form := catalogSaveForm()
+	form.Set(formCatalogKind, string(dto.CatalogKindProducto))
+	form.Set(formCatalogPriceCents, "")
+	form.Set(formCatalogDurationMin, "30")
+
+	rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST de un producto con duración = %d, se espera 303: el caso de uso decide", rec.Code)
+	}
+	got := create.inputs[0]
+	if got.Kind != dto.CatalogKindProducto {
+		t.Fatalf("kind = %q, se espera %q", got.Kind, dto.CatalogKindProducto)
+	}
+	if got.DurationMin == nil || *got.DurationMin != 30 {
+		t.Fatalf("duration_min = %v: el transporte descartó una duración que el caso de uso tiene que juzgar", got.DurationMin)
+	}
+	if got.PriceCents != nil {
+		t.Fatalf("price_cents = %v, se espera nil para un precio vacío (a consultar)", got.PriceCents)
+	}
+}
+
+// TestCatalogSemanticRejectionRendersTheForm pins the rejection of a save the use case refused — the
+// editor rule, the kind vocabulary, a duration on a product: the page comes back (200), the typed
+// values stay in their fields with the id they carried, the sentence is the use case's, and nothing
+// is redirected or parked as a confirmation.
+func TestCatalogSemanticRejectionRendersTheForm(t *testing.T) {
+	const sentence = `el tipo de ítem debe ser "producto" o "servicio".`
+
+	settings, _, create, update := catalogSettings()
+	create.err = catalogRejection(sentence)
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	form := catalogSaveForm()
+	form.Set(formCatalogKind, "regalo")
+	form.Set(formCatalogName, "Corte veraniego")
+	form.Set(formCatalogDurationMin, "45")
+
+	rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rechazo semántico = %d, se espera 200 con el formulario", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("un rechazo semántico redirigió a %q: el redirect descarta lo que la persona escribió", got)
+	}
+	// El documento escapa el texto: la sentencia es la misma, escrita para el navegador.
+	body := rec.Body.String()
+	if count := strings.Count(body, html.EscapeString(sentence)); count != 1 {
+		t.Fatalf("la sentencia del caso de uso aparece %d veces, se espera una", count)
+	}
+	for _, want := range []string{
+		`role="alert"`,
+		`value="Corte veraniego"`,
+		`value="45"`,
+		`name="id" value=""`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("el formulario no devuelve lo tipeado (%q); el cuerpo es\n%s", want, body)
+		}
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+		t.Fatalf("un rechazo aparcó un aviso: %+v", cookie)
+	}
+	if len(create.inputs) != 1 {
+		t.Fatalf("el alta llegó %d veces al caso de uso, se espera una", len(create.inputs))
+	}
+	if len(update.ids) != 0 {
+		t.Fatalf("un rechazo del alta llegó a la edición: %v", update.ids)
+	}
+}
+
+// TestCatalogUpdateRejectionKeepsTheID pins the same rejection on the other write: the id the person
+// was editing survives the page, so the second attempt edits the same row instead of creating a new
+// one.
+func TestCatalogUpdateRejectionKeepsTheID(t *testing.T) {
+	const sentence = "no existe un ítem del catálogo con ese identificador."
+
+	settings, _, _, update := catalogSettings()
+	update.err = catalogRejection(sentence)
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	form := catalogSaveForm()
+	form.Set(fieldCatalogItem, catalogServiceID)
+
+	rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rechazo de la edición = %d, se espera 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, sentence) {
+		t.Fatalf("el documento no lleva la sentencia del caso de uso; el cuerpo es\n%s", body)
+	}
+	if !strings.Contains(body, `name="id" value="`+catalogServiceID+`"`) {
+		t.Fatalf("el formulario perdió el id que estaba editando; el cuerpo es\n%s", body)
+	}
+	if !strings.Contains(body, "Editar el ítem") {
+		t.Fatalf("el formulario volvió a decir «ítem nuevo»; el cuerpo es\n%s", body)
+	}
+}
+
+// TestCatalogRefusesUnreadableNumbers pins the ONE family of refusal this transport owns: the form it
+// could not read. A price or a duration that is not an integer never reaches the use case — the
+// carrier has no way to express a typo — the page comes back with the values and the sentence, and
+// nothing is written or parked.
+func TestCatalogRefusesUnreadableNumbers(t *testing.T) {
+	cases := []struct {
+		name   string
+		field  string
+		value  string
+		wanted string
+	}{
+		{name: "precio con decimales", field: formCatalogPriceCents, value: "1500,00", wanted: msgCatalogPriceInvalid},
+		{name: "precio con separadores", field: formCatalogPriceCents, value: "150.000", wanted: msgCatalogPriceInvalid},
+		{name: "duración con texto", field: formCatalogDurationMin, value: "media hora", wanted: msgCatalogDurationInvalid},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, _, create, update := catalogSettings()
+			panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+			form := catalogSaveForm()
+			form.Set(tc.field, tc.value)
+
+			rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), form)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("un formulario que no se puede leer = %d, se espera 200 con la frase", rec.Code)
+			}
+			if !strings.Contains(rec.Body.String(), tc.wanted) {
+				t.Fatalf("el documento no dice %q; el cuerpo es\n%s", tc.wanted, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), `value="`+tc.value+`"`) {
+				t.Fatalf("el valor tipeado %q no volvió al formulario", tc.value)
+			}
+			if len(create.inputs) != 0 || len(update.ids) != 0 {
+				t.Fatalf("un formulario ilegible llegó a un caso de uso: %d altas, %d ediciones",
+					len(create.inputs), len(update.ids))
+			}
+		})
+	}
+}
+
+// TestCatalogSaveFailureIs500 pins S-C2's rule for the write: a broken store is a 500 with the generic
+// sentence — never a redirect, never a parked confirmation (a flash about an operation that did not
+// happen is a lie the person would act on).
+func TestCatalogSaveFailureIs500(t *testing.T) {
+	settings, _, create, _ := catalogSettings()
+	create.err = errors.New("disco lleno")
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+	logs := captureLog(t)
+
+	rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), catalogSaveForm())
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("POST con el almacén roto = %d, se espera 500", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("un almacén roto redirigió a %q; no puede disfrazarse de 303", got)
+	}
+	if !strings.Contains(rec.Body.String(), msgInternal) {
+		t.Fatalf("el 500 no dice %q", msgInternal)
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+		t.Fatalf("un 500 aparcó un aviso: %+v", cookie)
+	}
+	if !strings.Contains(logs.String(), "no se pudo guardar el ítem del catálogo") {
+		t.Fatalf("no se registró la causa; el log es %q", logs.String())
+	}
+}
+
+// TestCatalogPostWithoutCSRFIs403 pins B1's "403 sin efectos": the double-submit is verified BEFORE any
+// use case, so a submission with a missing or mismatched token cannot read, write or disclose
+// anything.
+func TestCatalogPostWithoutCSRFIs403(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func() (map[string]string, url.Values)
+	}{
+		{
+			name: "sin token en el formulario",
+			build: func() (map[string]string, url.Values) {
+				form := catalogSaveForm()
+				form.Del(formFieldCSRF)
+				return boardCookies(), form
+			},
+		},
+		{
+			name: "token distinto del de la cookie",
+			build: func() (map[string]string, url.Values) {
+				form := catalogSaveForm()
+				form.Set(formFieldCSRF, strings.Repeat("b", 43))
+				return boardCookies(), form
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, search, create, update := catalogSettings()
+			panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+			cookies, form := tc.build()
+
+			rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", cookies, form)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("POST sin CSRF válido = %d, se espera 403", rec.Code)
+			}
+			if got := rec.Header().Get("Location"); got != "" {
+				t.Fatalf("el 403 redirigió a %q", got)
+			}
+			if len(create.inputs) != 0 || len(update.ids) != 0 || len(search.queries) != 0 {
+				t.Fatalf("un POST sin token llegó a un caso de uso: %d lecturas, %d altas, %d ediciones",
+					len(search.queries), len(create.inputs), len(update.ids))
+			}
+		})
+	}
+}
+
+// TestCatalogRefusesAnotherVerb pins the Spanish 405 of the route: the method is decided inside the
+// document's handler, and the refusal names BOTH methods the route accepts instead of the half a mux
+// pattern happened to match.
+func TestCatalogRefusesAnotherVerb(t *testing.T) {
+	settings, _, create, update := catalogSettings()
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := issue(panel, http.MethodPut, pathSettingsCatalog, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT %s = %d, se espera 405", pathSettingsCatalog, rec.Code)
+	}
+	if got, want := rec.Header().Get("Allow"), "POST, GET"; got != want {
+		t.Fatalf("Allow = %q, se espera %q", got, want)
+	}
+	if !strings.Contains(rec.Body.String(), msgMethodNotAllowed) {
+		t.Fatalf("el 405 no es un documento en español con la frase del panel; el cuerpo es\n%s", rec.Body.String())
+	}
+	if len(create.inputs) != 0 || len(update.ids) != 0 {
+		t.Fatal("un método que la ruta no acepta llegó a un caso de uso")
+	}
+}
+
+// TestCatalogSaveFlashIsShownOnce pins B5's one-shot rule on this screen: the confirmation of a save is
+// a server-authored sentence behind an opaque token, shown by exactly one load — the load that shows
+// it also deletes the cookie, so the next one is silent.
+func TestCatalogSaveFlashIsShownOnce(t *testing.T) {
+	settings, _, _, _ := catalogSettings()
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	saved := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), catalogSaveForm())
+
+	if saved.Code != http.StatusSeeOther {
+		t.Fatalf("POST de alta = %d, se espera 303", saved.Code)
+	}
+	cookie := responseCookie(t, saved, flashCookieName)
+	if cookie == nil {
+		t.Fatal("el 303 no aparcó la confirmación")
+	}
+	if strings.Contains(cookie.Value, " ") || strings.Contains(cookie.Value, msgOperationDone) {
+		t.Fatalf("la cookie lleva el TEXTO del aviso (%q): el cliente nunca sostiene la frase", cookie.Value)
+	}
+
+	withFlash := map[string]string{
+		sessionCookieName: "cookie-token",
+		flashCookieName:   cookie.Value,
+	}
+	shown := get(panel, pathSettingsCatalog, "127.0.0.1:3002", withFlash)
+	if shown.Code != http.StatusOK {
+		t.Fatalf("GET con el aviso = %d, se espera 200", shown.Code)
+	}
+	if count := strings.Count(shown.Body.String(), msgOperationDone); count != 1 {
+		t.Fatalf("la confirmación aparece %d veces, se espera una", count)
+	}
+	if deletion := responseCookie(t, shown, flashCookieName); deletion == nil || deletion.MaxAge >= 0 {
+		t.Fatal("la carga que mostró el aviso no lo borró: se vería dos veces")
+	}
+
+	again := get(panel, pathSettingsCatalog, "127.0.0.1:3002", withFlash)
+	if strings.Contains(again.Body.String(), msgOperationDone) {
+		t.Fatal("el aviso se mostró dos veces: el token debe ser de un solo uso")
+	}
+}
+
+// TestCatalogSaveRendersTheConfirmationWhenTheFlashCannotBeMinted pins the rider the board and the
+// editor already follow (R1-flash-claim-loss-on-mint-failure): the save already WROTE, so a document
+// that cannot carry the confirmation would tell the person their save produced nothing. The sentence
+// is rendered on the response instead of being redirected away, and the write is not repeated.
+func TestCatalogSaveRendersTheConfirmationWhenTheFlashCannotBeMinted(t *testing.T) {
+	settings, _, create, _ := catalogSettings()
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+	panel.flash = failingFlash{}
+
+	rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), catalogSaveForm())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST con el aviso imposible de emitir = %d, se espera 200 con la frase", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("sin poder aparcar la frase se redirigió a %q: la confirmación se pierde", got)
+	}
+	if len(create.inputs) != 1 {
+		t.Fatalf("escrituras = %d, se espera una: la operación ya pasó y no se repite", len(create.inputs))
+	}
+	if !strings.Contains(rec.Body.String(), msgOperationDone) {
+		t.Fatalf("el documento no lleva la frase %q; el cuerpo es\n%s", msgOperationDone, rec.Body.String())
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+		t.Fatalf("se aparcó un aviso que no se pudo emitir: %+v", cookie)
+	}
+}
+
+// --- composition ----------------------------------------------------------
+
+// TestNewHandlerRefusesAnIncompleteSettingsSurface pins the fail-closed wiring: the settings surface
+// must arrive complete, one message per missing port, because the alternative is a screen that panics
+// on the request that needed the missing piece.
+func TestNewHandlerRefusesAnIncompleteSettingsSurface(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*SettingsDependencies)
+	}{
+		{name: "sin búsqueda", mutate: func(d *SettingsDependencies) { d.CatalogSearch = nil }},
+		{name: "sin alta", mutate: func(d *SettingsDependencies) { d.CatalogCreate = nil }},
+		{name: "sin edición", mutate: func(d *SettingsDependencies) { d.CatalogUpdate = nil }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := panelSettingsFakes()
+			tc.mutate(settings)
+
+			_, err := NewHandler(Dependencies{
+				Sessions: &stubSessions{},
+				Login:    stubLogin{},
+				Lockout:  stubLockout{},
+				Assets:   Assets{},
+				Board:    panelBoardFakes(),
+				Workflow: panelWorkflowFakes(),
+				Settings: settings,
+			})
+			if err == nil {
+				t.Fatal("NewHandler() = nil error, se espera el rechazo fail-closed")
+			}
+		})
+	}
+
+	t.Run("sin settings", func(t *testing.T) {
+		_, err := NewHandler(Dependencies{
+			Sessions: &stubSessions{},
+			Login:    stubLogin{},
+			Lockout:  stubLockout{},
+			Assets:   Assets{},
+			Board:    panelBoardFakes(),
+			Workflow: panelWorkflowFakes(),
+		})
+		if err == nil {
+			t.Fatal("NewHandler() = nil error, se espera el rechazo de un panel sin settings")
+		}
+	})
+}

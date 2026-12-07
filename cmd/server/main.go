@@ -566,6 +566,14 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			Types:  listTicketTypes,
 			Save:   saveWorkflowConfig,
 		},
+		// Los settings del negocio (F4 T6). La pantalla del catálogo reusa los tres casos de uso de
+		// RF4 que los tools MCP ya usan: la misma decisión, alcanzada desde dos adaptadores, con su
+		// re-afirmación de rol dentro del caso de uso intacta.
+		Settings: &web.SettingsDependencies{
+			CatalogSearch: searchCatalog,
+			CatalogCreate: createCatalogItem,
+			CatalogUpdate: updateCatalogItem,
+		},
 	})
 	if err != nil {
 		return app{}, err

@@ -167,6 +167,7 @@ func buildWorkflowPanelWithStanding(t *testing.T, sessions *stubSessions, workfl
 		Assets:   Assets{},
 		Board:    board,
 		Workflow: workflow,
+		Settings: panelSettingsFakes(),
 	})
 }
 
@@ -1601,6 +1602,7 @@ func TestNewHandlerRefusesAnIncompleteWorkflowSurface(t *testing.T) {
 				Assets:   Assets{},
 				Board:    panelBoardFakes(),
 				Workflow: workflow,
+				Settings: panelSettingsFakes(),
 			})
 			if err == nil {
 				t.Fatal("NewHandler() = nil error, se espera el rechazo fail-closed")
@@ -1615,6 +1617,7 @@ func TestNewHandlerRefusesAnIncompleteWorkflowSurface(t *testing.T) {
 			Lockout:  stubLockout{},
 			Assets:   Assets{},
 			Board:    panelBoardFakes(),
+			Settings: panelSettingsFakes(),
 		})
 		if err == nil {
 			t.Fatal("NewHandler() = nil error, se espera el rechazo de un panel sin editor de workflows")

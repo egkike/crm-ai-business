@@ -16,7 +16,7 @@
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (23)
+## Abiertos (22)
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
@@ -79,7 +79,6 @@
 | R3-arglimit-undeclared (review-9e50b7843687095a) | argLimit/argOffset live in another file of package mcp, so the sync comment does not cover them | **No action** — cosmetic; the names compile from catalog.go |
 | R2-002 (review-8fc68db721abce52) | `CodeInvalidWorkflowState` comment enumerates six sub-rules in prose; a table would keep prose and rules in sync | **No action** — informational; the comment is accurate today |
 | R2-004 (review-8fc68db721abce52) | `validMinimal` under-describes its role as the shared mutation base of the rejection tables (`baseConfig` reads more honestly) | **No action** — informational |
-| R4-002 (review-facf75c0a9cacc06) | CreateArea is not retry-safe (committed insert + lost response → UNIQUE violation on retry); AssignStaff already uses ON CONFLICT DO NOTHING | **No action yet** — no caller retries today; note for T4's tool design |
 | R3-tickets-rotation-no-cursor (review-3541f9c38c60e2af) | NextAreaAssignee returns "" for empty area and for refuse-to-assign alike — callers cannot distinguish; tests cover the paths but production wiring cannot | **No action** — documented contract (empty = no assignment, by design; an empty area is not an error); revisit only if T4/T6 need the distinction |
 | run-stop-scheduler-branch-untested (review-d1c4caf768bf04aa R3-003) | run()'s error branch after RunAlertSweeper is unreachable by construction: buildMCPHandler proves NewAlertSweeper starts with the same tick before run() reaches the call | **Disposition 2026-11-29 (checked)** — accepted as defense-in-depth; a test would need an injection refactor for 3 unreachable lines. Do not test it; revisit only if a second RunAlertSweeper call site appears |
 | mark-alert-not-area-scoped (T6 worker report, mx27hfnc-4-4isw) | mark_alert_as_sent accepts any internal caller's id without area narrowing (RF11 names no scoping; ids surface through the caller's own narrowed page) | **Advisory 2026-11-29** — accepted for F2 with the use case comment; revisit if a non-Hermes internal consumer appears (RF8-style narrowing would be the model) |
@@ -90,12 +89,13 @@
 | R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
 | loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | **Aceptado (verificado 2026-11-29)** — el servicio no tiene logger estructurado (no hay slog/zap; `log.Printf` es la convención); la condición del advisory («si el servicio usa uno») es falsa. Se revisita cuando exista una fachada de logging |
 
-## Cerrados (158)
+## Cerrados (159)
 
-### Fixed (147)
+### Fixed (148)
 
 | ID | Evidencia |
 |---|---|
+| R4-002 (review-facf75c0a9cacc06) | **Fixed — antes de T6**: `AreaAdmin.Create` es idempotente por nombre con chequeo de carrera post-insert (`internal/application/usecase/areas_admin.go:82`, comentario que cita este rider), pineado por `TestCreateAreaIsRetrySafe` (`internal/application/usecase/admin_test.go:776`). Se cerró al abrir T6: el task row lo citaba como trabajo pendiente y ya no lo era |
 | R3-board-transition-as-a-text-field (review T4) | **Fixed — T5, slice S4**: el board ya no pide el estado a mano: cada fila enlaza a `GET /tickets/{id}`, que lee el detalle con el MISMO caso de uso (`usecase.GetBoardTicket`, así que la visibilidad y la autorización siguen en la capa de aplicación) y ofrece la transición como `select` con EXACTAMENTE `detail.Transitions` —lo que el servidor ya filtró por rol—, más el comentario y tomar/asignar según estado y rol. Un detalle por página en vez de uno por fila. Pinned por `TestTicketDetailRendersTheFactsAndTheServerOfferedTransitions` y `TestBoardRowLinksToTheDetailInsteadOfAskingForTheState` (`internal/web/ticket_test.go`), que además fija que el filtro B3 conserva su `name="state"` (es la clave del query del board, no el defecto) |
 | R3-cover-save-mint-fallback (review-c89517f6ea1d16b0) | **Fixed — T5, slice S3b**: el fallback del guardado (si el almacén de avisos no puede mintear, la sentencia se renderiza en el documento de esa respuesta en vez de perderse en un 303 mudo) quedó pineado en la ruta: `TestWorkflowsSaveRendersTheConfirmationWhenTheFlashCannotBeMinted` (`internal/web/workflows_test.go`) inyecta `failingFlash`, exige 200 sin cookie de aviso, la frase en el cuerpo y exactamente un write |
 | R2-001 (review-69804dd8c025db50) | **Fixed — T5, slice S3a**: `showWorkflows` (`internal/web/workflows.go`) sale temprano cuando el listado de tipos falla con una sentencia semántica: renderiza el aviso SIN construir un selector desde un resultado cero y sin pedir la configuración. Pinned por `TestWorkflowsListLevelRejectionIsTheNoticeAndReadsNoConfig`: 200 con la sentencia del caso de uso y cero lecturas de config |

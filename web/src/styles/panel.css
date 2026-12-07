@@ -298,6 +298,54 @@ a {
     font-size: var(--text-meta);
     font-variant-numeric: tabular-nums;
   }
+
+  /* Catálogo de los settings (T6 S1). Las clases son propias de esta pantalla y no tocan la
+     familia .board*: el board y el editor de workflows conservan su aspecto actual. El texto
+     opcional largo (descripción, casos de uso, limitaciones) es un textarea, y su control se
+     viste acá —con el mismo borde, radio y tipografía que .field input— en vez de extender
+     .field, que también renderiza el selector del editor y cambiaría esa pantalla. */
+  .catalog-item-name {
+    display: block;
+    font-weight: var(--weight-strong);
+  }
+
+  .catalog-item-meta {
+    display: block;
+    margin-top: var(--space-1);
+    color: var(--muted);
+    font-size: var(--text-meta);
+    line-height: var(--leading-label);
+  }
+
+  .catalog-item-price {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .catalog-field textarea {
+    width: 100%;
+    padding: var(--space-3) var(--space-4);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    resize: vertical;
+  }
+
+  /* Dos o tres campos cortos por fila, sin media query: la grilla se reacomoda sola en el ancho
+     en que dos columnas dejan de entrar. El ritmo vertical lo sigue poniendo .field. */
+  .catalog-form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    column-gap: var(--space-5);
+  }
+
+  .catalog-form-section {
+    margin-top: var(--space-6);
+    padding-top: var(--space-5);
+    border-top: var(--border-surface);
+  }
 }
 
 @media (max-width: 880px) {
