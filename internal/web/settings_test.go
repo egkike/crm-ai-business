@@ -106,6 +106,10 @@ func panelSettingsFakes() *SettingsDependencies {
 		ScheduleSet:             &stubScheduleSet{},
 		ScheduleExceptionAdd:    &stubScheduleExceptionAdd{},
 		ScheduleExceptionRemove: &stubScheduleExceptionRemove{},
+		ProfileRead:             &stubBusinessProfileRead{},
+		ProfileIdentity:         &stubBusinessIdentitySave{},
+		ProfileAddress:          &stubBusinessAddressSave{},
+		ProfileLoyalty:          &stubBusinessLoyaltySave{},
 	}
 }
 
@@ -3483,4 +3487,670 @@ func scheduleRemovalSubmission() url.Values {
 	})
 	form.Set(formScheduleAction, actionRemoveScheduleException)
 	return form
+}
+
+// --- T6 S5: el perfil del negocio (RF16) -----------------------------------
+
+// This section is the transport suite of the business profile: the read of the three sections, the
+// Owner/Admin gate of the document, the three section submissions and the rule that a rejection comes
+// back with the typed values of ONE section while the other two keep the store's.
+//
+// Everything runs against DOUBLES, so what is pinned is the transport's own decisions: who may see the
+// page, which carrier reaches the use case, what this transport parses (a coordinate, the threshold),
+// which status an answer becomes and what the flash may say. The section rules themselves — the required
+// name, the link shapes, the coordinate pair, the threshold's bound, the Owner-only write — have their
+// own suite in internal/application/usecase and arrive here as the *domain.SemanticError the use case
+// would have written.
+
+// stubBusinessProfileRead is RF16's profile read: it answers the record it holds and records the caller
+// of every call, so "a refused page read nothing" is an observable fact.
+type stubBusinessProfileRead struct {
+	record  dto.BusinessProfileRecord
+	callers []auth.Caller
+	err     error
+}
+
+func (s *stubBusinessProfileRead) Read(_ context.Context, caller auth.Caller) (dto.BusinessProfileRecord, error) {
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.BusinessProfileRecord{}, s.err
+	}
+	return s.record, nil
+}
+
+// stubBusinessIdentitySave is the identity section's write: the CARRIER the transport built is what the
+// suite reads, and a scripted error is the use case refusing.
+type stubBusinessIdentitySave struct {
+	inputs  []dto.BusinessIdentityInput
+	callers []auth.Caller
+	err     error
+}
+
+func (s *stubBusinessIdentitySave) SaveIdentity(_ context.Context, caller auth.Caller, identity dto.BusinessIdentityInput) (dto.BusinessProfileRecord, error) {
+	s.inputs = append(s.inputs, identity)
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.BusinessProfileRecord{}, s.err
+	}
+	return dto.BusinessProfileRecord{Configured: true}, nil
+}
+
+// stubBusinessAddressSave is the address section's write.
+type stubBusinessAddressSave struct {
+	inputs  []dto.BusinessAddressInput
+	callers []auth.Caller
+	err     error
+}
+
+func (s *stubBusinessAddressSave) SaveAddress(_ context.Context, caller auth.Caller, address dto.BusinessAddressInput) (dto.BusinessProfileRecord, error) {
+	s.inputs = append(s.inputs, address)
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.BusinessProfileRecord{}, s.err
+	}
+	return dto.BusinessProfileRecord{Configured: true}, nil
+}
+
+// stubBusinessLoyaltySave is the loyalty section's write.
+type stubBusinessLoyaltySave struct {
+	inputs  []dto.BusinessLoyaltyInput
+	callers []auth.Caller
+	err     error
+}
+
+func (s *stubBusinessLoyaltySave) SaveLoyalty(_ context.Context, caller auth.Caller, loyalty dto.BusinessLoyaltyInput) (dto.BusinessProfileRecord, error) {
+	s.inputs = append(s.inputs, loyalty)
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.BusinessProfileRecord{}, s.err
+	}
+	return dto.BusinessProfileRecord{Configured: true}, nil
+}
+
+// profileSettings is the settings wiring of the profile suite: the four doubles, addressable by the test
+// that scripts them.
+func profileSettings() (*SettingsDependencies, *stubBusinessProfileRead, *stubBusinessIdentitySave, *stubBusinessAddressSave, *stubBusinessLoyaltySave) {
+	read, identity := &stubBusinessProfileRead{}, &stubBusinessIdentitySave{}
+	address, loyalty := &stubBusinessAddressSave{}, &stubBusinessLoyaltySave{}
+	settings := panelSettingsFakes()
+	settings.ProfileRead, settings.ProfileIdentity = read, identity
+	settings.ProfileAddress, settings.ProfileLoyalty = address, loyalty
+	return settings, read, identity, address, loyalty
+}
+
+// buildProfilePanelForRole wires the panel for the account of a known role.
+func buildProfilePanelForRole(t *testing.T, settings *SettingsDependencies, role auth.Role) *Handler {
+	t.Helper()
+	return buildCatalogPanel(t, settings, dto.AccountEligibility{
+		Exists:  true,
+		Enabled: true,
+		Role:    string(role),
+	})
+}
+
+// profileRecordFixture is the configured profile the suite reads: the business's public face, with one
+// social link, a pair of coordinates and a threshold.
+func profileRecordFixture() dto.BusinessProfileRecord {
+	lat, lng := -34.6037, -58.3816
+	days := 30
+	return dto.BusinessProfileRecord{
+		Configured:     true,
+		Name:           "Taller Kike",
+		Description:    "Reparación de bicicletas.",
+		Phone:          "+54 11 5555-1234",
+		Email:          "hola@taller.example",
+		WebsiteURL:     "https://taller.example",
+		OnlineStoreURL: "https://tienda.example",
+		Links:          []dto.BusinessLink{{Network: "instagram", URL: "https://instagram.com/taller"}},
+		Address:        "Av. Siempre Viva 742",
+		Lat:            &lat,
+		Lng:            &lng,
+		MapsURL:        "https://maps.example/taller",
+		InactivityDays: &days,
+	}
+}
+
+// profileIdentitySubmission is one identity section from the form, as a browser sends it.
+func profileIdentitySubmission(fields map[string]string) url.Values {
+	complete := map[string]string{
+		formProfileName:        "Taller Kike",
+		formProfileDescription: "Reparación de bicicletas.",
+		formProfilePhone:       "+54 11 5555-1234",
+		formProfileEmail:       "hola@taller.example",
+		formProfileWebsite:     "https://taller.example",
+		formProfileOnlineStore: "https://tienda.example",
+	}
+	for name, value := range fields {
+		complete[name] = value
+	}
+	form := boardForm(complete)
+	form.Add(formProfileLinkNetwork, "instagram")
+	form.Add(formProfileLinkURL, "https://instagram.com/taller")
+	// La fila vacía que el documento siempre deja al final para agregar una red.
+	form.Add(formProfileLinkNetwork, "")
+	form.Add(formProfileLinkURL, "")
+	form.Set(formProfileAction, actionSaveIdentity)
+	return form
+}
+
+// profileAddressSubmission is one address section from the form.
+func profileAddressSubmission(fields map[string]string) url.Values {
+	complete := map[string]string{
+		formProfileAddress: "Av. Siempre Viva 742",
+		formProfileLat:     "-34.6037",
+		formProfileLng:     "-58.3816",
+		formProfileMapsURL: "https://maps.example/taller",
+	}
+	for name, value := range fields {
+		complete[name] = value
+	}
+	form := boardForm(complete)
+	form.Set(formProfileAction, actionSaveAddress)
+	return form
+}
+
+// profileLoyaltySubmission is one loyalty section from the form.
+func profileLoyaltySubmission(days string) url.Values {
+	form := boardForm(map[string]string{formProfileInactivityDays: days})
+	form.Set(formProfileAction, actionSaveLoyalty)
+	return form
+}
+
+// --- GET /settings/perfil: who reads it and what it shows ------------------
+
+// TestProfileRendersTheThreeSections pins the document: the Owner sees the three section forms with the
+// stored values — the identity, the coordinates rendered back as decimals, the social row and the
+// threshold — and the Admin sees the same facts read-only, never a form the use case would refuse.
+func TestProfileRendersTheThreeSections(t *testing.T) {
+	t.Run("owner", func(t *testing.T) {
+		settings, read, _, _, _ := profileSettings()
+		read.record = profileRecordFixture()
+		panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+		rec := get(panel, pathSettingsProfile, "127.0.0.1:3002", authenticated())
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s como owner = %d, se espera 200", pathSettingsProfile, rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			// Las tres secciones, por su nombre.
+			"Datos y canales", "Dirección", "Fidelización",
+			// Los valores guardados, en su campo.
+			`value="Taller Kike"`, `value="hola@taller.example"`, `value="https://taller.example"`,
+			"Reparación de bicicletas.",
+			// La fila de la red social y el enlace del mapa.
+			`value="instagram"`, `value="https://instagram.com/taller"`, `value="https://maps.example/taller"`,
+			// Las coordenadas rendidas como el número que se guardó, no con ceros de relleno.
+			`value="-34.6037"`, `value="-58.3816"`,
+			// El umbral, y una fila vacía para una red nueva.
+			`value="30"`,
+			// Los tres botones de la ruta, uno por sección.
+			`value="identidad"`, `value="direccion"`, `value="fidelidad"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("el documento no muestra %q; el cuerpo es\n%s", want, body)
+			}
+		}
+		if len(read.callers) != 1 || read.callers[0].Role != auth.RoleOwner {
+			t.Fatalf("lecturas = %+v, se espera una con el rol del owner", read.callers)
+		}
+	})
+
+	t.Run("admin", func(t *testing.T) {
+		settings, read, _, _, _ := profileSettings()
+		read.record = profileRecordFixture()
+		panel := buildProfilePanelForRole(t, settings, auth.RoleAdmin)
+
+		rec := get(panel, pathSettingsProfile, "127.0.0.1:3002", authenticated())
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s como admin = %d, se espera 200", pathSettingsProfile, rec.Code)
+		}
+		body := rec.Body.String()
+		// El admin lee el perfil: los valores están.
+		for _, want := range []string{
+			"Taller Kike", "hola@taller.example", "Av. Siempre Viva 742",
+			"-34.6037, -58.3816", "cada 30 días sin actividad",
+			"Solo el Owner configura el perfil del negocio",
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("el documento del admin no muestra %q; el cuerpo es\n%s", want, body)
+			}
+		}
+		// Y no hay un solo formulario de escritura: la página no le ofrece lo que el caso de uso le va a
+		// rechazar.
+		for _, unwanted := range []string{`action="/settings/perfil"`, `value="identidad"`, `name="dias_inactividad"`} {
+			if strings.Contains(body, unwanted) {
+				t.Fatalf("el documento del admin ofrece %q, que no puede usar", unwanted)
+			}
+		}
+	})
+}
+
+// TestProfileRefusesEveryRoleBelowOwnerAndAdmin pins the gate of the document: a staff member reads the
+// business's public data through Hermes, not from the panel, and an account that may no longer act
+// answers the same way — the login — with no use case called.
+func TestProfileRefusesEveryRoleBelowOwnerAndAdmin(t *testing.T) {
+	cases := []struct {
+		name     string
+		standing dto.AccountEligibility
+	}{
+		{name: "staff", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleStaff)}},
+		{name: "cliente", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleClient)}},
+		{name: "rol desconocido", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: "fantasma"}},
+		{name: "la cuenta ya no existe", standing: dto.AccountEligibility{}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, read, _, _, _ := profileSettings()
+			read.record = profileRecordFixture()
+			panel := buildCatalogPanel(t, settings, tc.standing)
+
+			rec := get(panel, pathSettingsProfile, "127.0.0.1:3002", authenticated())
+
+			if rec.Code != http.StatusSeeOther {
+				t.Fatalf("GET %s como %s = %d, se espera 303 al login", pathSettingsProfile, tc.name, rec.Code)
+			}
+			if got := rec.Header().Get("Location"); got != "/login" {
+				t.Fatalf("Location = %q, se espera /login", got)
+			}
+			if len(read.callers) != 0 {
+				t.Fatalf("lecturas = %d, se espera ninguna: la página se rechazó antes de leer", len(read.callers))
+			}
+		})
+	}
+}
+
+// TestProfileUnconfiguredSaysWhichSectionCreatesTheRow pins the honest state of an installation whose
+// profile does not exist: the document says so and names the section that creates it, instead of
+// presenting empty fields as stored values.
+func TestProfileUnconfiguredSaysWhichSectionCreatesTheRow(t *testing.T) {
+	settings, read, _, _, _ := profileSettings()
+	panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsProfile, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s sin perfil = %d, se espera 200", pathSettingsProfile, rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "todavía no está configurado") {
+		t.Fatalf("el documento no dice que el perfil no está configurado; el cuerpo es\n%s", rec.Body.String())
+	}
+	if read.record.Configured {
+		t.Fatal("el double contestó un perfil configurado en una prueba del estado vacío")
+	}
+}
+
+// TestProfileReadRefusalBecomesTheNotice pins a read the use case refused: the sentence is the page's
+// notice and the sections stay empty — there is no store answer to render.
+func TestProfileReadRefusalBecomesTheNotice(t *testing.T) {
+	settings, read, _, _, _ := profileSettings()
+	sentence := "tu rol no permite consultar el perfil del negocio."
+	read.err = domain.NewSemanticError(usecase.CodeRoleNotAllowed, sentence)
+	panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsProfile, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s con la lectura rechazada = %d, se espera 200 con el aviso", pathSettingsProfile, rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), html.EscapeString(sentence)) {
+		t.Fatalf("el documento no lleva la sentencia de la lectura; el cuerpo es\n%s", rec.Body.String())
+	}
+}
+
+// TestProfileReadFailureIs500 pins the store boundary of the read: a failure that is not a business
+// sentence is the panel's generic 500, never three empty sections dressed as "nothing configured".
+func TestProfileReadFailureIs500(t *testing.T) {
+	settings, read, _, _, _ := profileSettings()
+	read.err = errors.New("disco lleno")
+	panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsProfile, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET con el almacén roto = %d, se espera 500", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "disco lleno") {
+		t.Fatalf("el 500 filtró el error interno; el cuerpo es\n%s", rec.Body.String())
+	}
+}
+
+// --- POST /settings/perfil: the three sections -----------------------------
+
+// TestProfileSavesTheIdentitySection pins the identity submission: every text crosses verbatim, the
+// social rows arrive zipped as the parallel lists they are, the carrier reaches the use case with the
+// caller's role, and a real write answers Post/Redirect/Get with the flash parked.
+func TestProfileSavesTheIdentitySection(t *testing.T) {
+	settings, read, identity, _, _ := profileSettings()
+	read.record = profileRecordFixture()
+	panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+	form := profileIdentitySubmission(map[string]string{formProfileName: "Taller Kike Nuevo"})
+	rec := post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST identidad = %d, se espera 303", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != pathSettingsProfile {
+		t.Fatalf("Location = %q, se espera %q", got, pathSettingsProfile)
+	}
+	if len(identity.inputs) != 1 {
+		t.Fatalf("escrituras = %d, se esperaba una", len(identity.inputs))
+	}
+	saved := identity.inputs[0]
+	if saved.Name != "Taller Kike Nuevo" || saved.Email != "hola@taller.example" {
+		t.Fatalf("carrier de identidad = %+v, se esperaba el tipeado", saved)
+	}
+	if len(saved.Links) != 2 || saved.Links[0].Network != "instagram" || saved.Links[1].Network != "" {
+		t.Fatalf("enlaces = %+v, se esperaban las dos filas del formulario en orden", saved.Links)
+	}
+	if identity.callers[0].Role != auth.RoleOwner {
+		t.Fatalf("el rol del carrier = %q, se espera owner", identity.callers[0].Role)
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie == nil {
+		t.Fatal("una escritura exitosa no aparcó el aviso")
+	}
+}
+
+// TestProfileSavesTheAddressSection pins the one thing this transport parses besides the threshold: the
+// two coordinates are TEXT in the form and reach the use case as a pair of numbers.
+func TestProfileSavesTheAddressSection(t *testing.T) {
+	settings, read, _, address, _ := profileSettings()
+	read.record = profileRecordFixture()
+	panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+	rec := post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), profileAddressSubmission(nil))
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST dirección = %d, se espera 303", rec.Code)
+	}
+	if len(address.inputs) != 1 {
+		t.Fatalf("escrituras = %d, se esperaba una", len(address.inputs))
+	}
+	saved := address.inputs[0]
+	if saved.Address != "Av. Siempre Viva 742" || saved.MapsURL != "https://maps.example/taller" {
+		t.Fatalf("carrier de dirección = %+v, se esperaba el tipeado", saved)
+	}
+	if saved.Lat == nil || saved.Lng == nil || *saved.Lat != -34.6037 || *saved.Lng != -58.3816 {
+		t.Fatalf("coordenadas = %v / %v, se esperaba el par leído", saved.Lat, saved.Lng)
+	}
+}
+
+// TestProfileSavesAndClearsTheLoyaltySection pins the threshold in both directions: the digits become an
+// integer, and an EMPTY field reaches the use case as nil — the column's NULL, which is how the reminder
+// is turned off.
+func TestProfileSavesAndClearsTheLoyaltySection(t *testing.T) {
+	settings, read, _, _, loyalty := profileSettings()
+	read.record = profileRecordFixture()
+	panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+	rec := post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), profileLoyaltySubmission("45"))
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST fidelización = %d, se espera 303", rec.Code)
+	}
+	if len(loyalty.inputs) != 1 || loyalty.inputs[0].InactivityDays == nil || *loyalty.inputs[0].InactivityDays != 45 {
+		t.Fatalf("escrituras = %+v, se esperaba el umbral 45", loyalty.inputs)
+	}
+
+	rec = post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), profileLoyaltySubmission(""))
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST fidelización vacío = %d, se espera 303", rec.Code)
+	}
+	if len(loyalty.inputs) != 2 || loyalty.inputs[1].InactivityDays != nil {
+		t.Fatalf("escrituras = %+v, se esperaba nil para vaciar el umbral", loyalty.inputs)
+	}
+}
+
+// TestProfileRefusesTheTextsItCannotRead pins the two refusals this transport owns, and the fact that they
+// stop BEFORE the use case: a coordinate whose text is not a decimal and a threshold whose text is not an
+// integer come back as the document (200) with the section echoed and no write.
+func TestProfileRefusesTheTextsItCannotRead(t *testing.T) {
+	cases := []struct {
+		name   string
+		form   url.Values
+		want   string
+		stored func(*stubBusinessAddressSave, *stubBusinessLoyaltySave) int
+	}{
+		{
+			name: "latitud que no es un número",
+			form: profileAddressSubmission(map[string]string{formProfileLat: "marte"}),
+			want: msgProfileLatitudeInvalid,
+			stored: func(address *stubBusinessAddressSave, _ *stubBusinessLoyaltySave) int {
+				return len(address.inputs)
+			},
+		},
+		{
+			name: "longitud que no es un número",
+			form: profileAddressSubmission(map[string]string{formProfileLng: "-58,3816"}),
+			want: msgProfileLongitudeInvalid,
+			stored: func(address *stubBusinessAddressSave, _ *stubBusinessLoyaltySave) int {
+				return len(address.inputs)
+			},
+		},
+		{
+			// "NaN" lo parsea ParseFloat y después NINGUNA comparación de rango lo atrapa
+			// (NaN < -90 y NaN > 90 son las dos falsas): sin esta guarda el caso de uso
+			// dejaría pasar la coordenada, SQLite la guardaría como NULL y el Owner leería
+			// "listo" con las coordenadas borradas.
+			name: "latitud no finita",
+			form: profileAddressSubmission(map[string]string{formProfileLat: "NaN"}),
+			want: msgProfileLatitudeInvalid,
+			stored: func(address *stubBusinessAddressSave, _ *stubBusinessLoyaltySave) int {
+				return len(address.inputs)
+			},
+		},
+		{
+			name: "longitud infinita",
+			form: profileAddressSubmission(map[string]string{formProfileLng: "+Inf"}),
+			want: msgProfileLongitudeInvalid,
+			stored: func(address *stubBusinessAddressSave, _ *stubBusinessLoyaltySave) int {
+				return len(address.inputs)
+			},
+		},
+		{
+			name: "umbral que no es un entero",
+			form: profileLoyaltySubmission("treinta"),
+			want: msgProfileDaysInvalid,
+			stored: func(_ *stubBusinessAddressSave, loyalty *stubBusinessLoyaltySave) int {
+				return len(loyalty.inputs)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, read, _, address, loyalty := profileSettings()
+			read.record = profileRecordFixture()
+			panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+			rec := post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), tc.form)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST con texto ilegible = %d, se espera 200 con la frase", rec.Code)
+			}
+			if !strings.Contains(rec.Body.String(), tc.want) {
+				t.Fatalf("el documento no dice %q; el cuerpo es\n%s", tc.want, rec.Body.String())
+			}
+			if got := tc.stored(address, loyalty); got != 0 {
+				t.Fatalf("escrituras = %d, se esperaba ninguna: el texto no llegó a un caso de uso", got)
+			}
+			// La sección se ecoa: lo que la persona tipeó sigue en el documento.
+			if !strings.Contains(rec.Body.String(), "Av. Siempre Viva 742") {
+				t.Fatalf("el rechazo perdió lo tipeado; el cuerpo es\n%s", rec.Body.String())
+			}
+			if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+				t.Fatalf("un rechazo aparcó un aviso: %+v", cookie)
+			}
+		})
+	}
+}
+
+// TestProfileSemanticRejectionKeepsTheTypedSectionOnly pins the whole point of the section split: the use
+// case refuses the identity section, the document comes back with the values THAT section typed and the
+// other two still showing the store's — a rejection never drags the rest with it.
+func TestProfileSemanticRejectionKeepsTheTypedSectionOnly(t *testing.T) {
+	settings, read, identity, _, _ := profileSettings()
+	read.record = profileRecordFixture()
+	sentence := "el sitio web del negocio tiene que ser un enlace completo, con http:// o https://."
+	identity.err = domain.NewSemanticError(usecase.CodeInvalidBusinessProfile, sentence)
+	panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+	form := profileIdentitySubmission(map[string]string{
+		formProfileName:    "Taller Tipeado",
+		formProfileWebsite: "taller.example",
+	})
+	rec := post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST rechazado = %d, se espera 200 con la sentencia", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, html.EscapeString(sentence)) {
+		t.Fatalf("el documento no lleva la sentencia del caso de uso; el cuerpo es\n%s", body)
+	}
+	// La sección rechazada muestra lo tipeado.
+	for _, want := range []string{`value="Taller Tipeado"`, `value="taller.example"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("el documento no conserva lo tipeado (%q); el cuerpo es\n%s", want, body)
+		}
+	}
+	// Las otras dos secciones siguen mostrando la tienda.
+	for _, want := range []string{`value="Av. Siempre Viva 742"`, `value="-34.6037"`, `value="30"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("el rechazo arrastró otra sección: falta %q; el cuerpo es\n%s", want, body)
+		}
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+		t.Fatalf("un rechazo aparcó un aviso: %+v", cookie)
+	}
+}
+
+// TestProfileRefusesAnUnknownAction pins the dispatcher: a submission that names no action, or one this
+// route does not have, is a malformed submission and not a method problem — the document comes back (200,
+// no `Allow`) with the panel's sentence, no section is written and the page is still read.
+func TestProfileRefusesAnUnknownAction(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(url.Values)
+	}{
+		{name: "sin accion", mutate: func(form url.Values) { form.Del(formProfileAction) }},
+		{name: "una acción que no existe", mutate: func(form url.Values) { form.Set(formProfileAction, "guardar_todo") }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, read, identity, address, loyalty := profileSettings()
+			read.record = profileRecordFixture()
+			panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+			form := profileIdentitySubmission(nil)
+			tc.mutate(form)
+			rec := post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), form)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST sin acción = %d, se espera 200 con la frase", rec.Code)
+			}
+			if got := rec.Header().Get("Allow"); got != "" {
+				t.Fatalf("Allow = %q, se espera vacío: el verbo es el que la ruta acepta", got)
+			}
+			if !strings.Contains(rec.Body.String(), msgUnknownAction) {
+				t.Fatalf("el documento no dice %q; el cuerpo es\n%s", msgUnknownAction, rec.Body.String())
+			}
+			if len(identity.inputs) != 0 || len(address.inputs) != 0 || len(loyalty.inputs) != 0 {
+				t.Fatalf("un envío sin acción escribió: %d identidades, %d direcciones, %d umbrales",
+					len(identity.inputs), len(address.inputs), len(loyalty.inputs))
+			}
+			if len(read.callers) != 1 {
+				t.Fatalf("lecturas = %d, se espera una: el cuerpo ES el documento", len(read.callers))
+			}
+		})
+	}
+}
+
+// TestProfilePostWithoutCSRFIs403 pins the prologue the screen reuses: a submission without the
+// double-submit token is refused before any use case sees it.
+func TestProfilePostWithoutCSRFIs403(t *testing.T) {
+	settings, read, identity, _, _ := profileSettings()
+	read.record = profileRecordFixture()
+	panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+	form := profileIdentitySubmission(nil)
+	form.Del(formFieldCSRF)
+	rec := post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST sin token = %d, se espera 403", rec.Code)
+	}
+	if len(identity.inputs) != 0 || len(read.callers) != 0 {
+		t.Fatalf("una petición sin token llegó a un caso de uso: %d escrituras, %d lecturas",
+			len(identity.inputs), len(read.callers))
+	}
+}
+
+// TestProfileRefusesAnotherVerb pins the Spanish 405 of the route, with both methods it accepts.
+func TestProfileRefusesAnotherVerb(t *testing.T) {
+	settings, _, _, _, _ := profileSettings()
+	panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+	rec := issue(panel, http.MethodPut, pathSettingsProfile, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT %s = %d, se espera 405", pathSettingsProfile, rec.Code)
+	}
+	if got, want := rec.Header().Get("Allow"), "POST, GET"; got != want {
+		t.Fatalf("Allow = %q, se espera %q", got, want)
+	}
+}
+
+// TestProfileWriteFailureIs500 pins the store boundary of the three sections: a failure that is not a
+// business sentence is the panel's generic 500, never a redirect that would disguise it.
+func TestProfileWriteFailureIs500(t *testing.T) {
+	cases := []struct {
+		name   string
+		form   url.Values
+		break_ func(*stubBusinessIdentitySave, *stubBusinessAddressSave, *stubBusinessLoyaltySave)
+	}{
+		{
+			name: "datos y canales",
+			form: profileIdentitySubmission(nil),
+			break_: func(identity *stubBusinessIdentitySave, _ *stubBusinessAddressSave, _ *stubBusinessLoyaltySave) {
+				identity.err = errors.New("disco lleno")
+			},
+		},
+		{
+			name: "dirección",
+			form: profileAddressSubmission(nil),
+			break_: func(_ *stubBusinessIdentitySave, address *stubBusinessAddressSave, _ *stubBusinessLoyaltySave) {
+				address.err = errors.New("disco lleno")
+			},
+		},
+		{
+			name: "fidelización",
+			form: profileLoyaltySubmission("30"),
+			break_: func(_ *stubBusinessIdentitySave, _ *stubBusinessAddressSave, loyalty *stubBusinessLoyaltySave) {
+				loyalty.err = errors.New("disco lleno")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, read, identity, address, loyalty := profileSettings()
+			read.record = profileRecordFixture()
+			tc.break_(identity, address, loyalty)
+			panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+			rec := post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), tc.form)
+
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("POST con el almacén roto = %d, se espera 500", rec.Code)
+			}
+			if strings.Contains(rec.Body.String(), "disco lleno") {
+				t.Fatalf("el 500 filtró el error interno; el cuerpo es\n%s", rec.Body.String())
+			}
+		})
+	}
 }

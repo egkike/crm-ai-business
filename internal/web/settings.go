@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -18,11 +19,13 @@ import (
 )
 
 // This file holds the business settings screens (odd/tasks/internal-panel.md, T6): the catalog (S1),
-// the areas (S2) and the team (S3a's read, S3b's writes). The first is the list of catalog items
-// searched with RF4's own full-text read and the form that creates and edits one item; the second is
-// RF7's areas with the four operations that reshape them; the third is RF16's internal accounts — the
-// listing, the account created with a password and the edit of one account's role and flags. Each
-// screen keeps its own section below, and the three share the panels of this file (the ports, the
+// the areas (S2), the team (S3a's read, S3b's writes), the schedules (S4) and the business profile (S5).
+// The first is the list of catalog items searched with RF4's own full-text read and the form that
+// creates and edits one item; the second is RF7's areas with the four operations that reshape them; the
+// third is RF16's internal accounts — the listing, the account created with a password and the edit of
+// one account's role and flags; the fourth is RF10's weekly calendar; and the fifth is RF16's profile,
+// edited in three sections (identity and channels, address and loyalty), with the inactivity threshold of
+// RF12. Each screen keeps its own section below, and they share the panels of this file (the ports, the
 // wiring and the Spanish sentences of the panel itself).
 //
 // The boundaries that shape it, because each one is easy to move by accident:
@@ -173,6 +176,36 @@ type (
 	InternalAccountUpdater interface {
 		Update(ctx context.Context, caller auth.Caller, account dto.InternalAccountUpdateInput) error
 	}
+
+	// BusinessProfileReader is RF16's profile read: the single business_profile row as the settings screen
+	// renders it. *usecase.BusinessProfileAdmin satisfies it, and its rule (the business-settings surface:
+	// Owner and Admin) is re-asserted inside the use case — which is why this page carries no second
+	// permission rule of its own for the read.
+	BusinessProfileReader interface {
+		Read(ctx context.Context, caller auth.Caller) (dto.BusinessProfileRecord, error)
+	}
+
+	// BusinessIdentityWriter is the identity-and-channels section (name, description, contact channels, web,
+	// social links and online store). Every rule of the section — the required name, the e-mail and link
+	// shapes, the folded network keys, the half-row rejection — and the Owner-only write rule are the use
+	// case's, which is why this page carries no copy of them. *usecase.BusinessProfileAdmin satisfies it.
+	BusinessIdentityWriter interface {
+		SaveIdentity(ctx context.Context, caller auth.Caller, identity dto.BusinessIdentityInput) (dto.BusinessProfileRecord, error)
+	}
+
+	// BusinessAddressWriter is the address section: the place, its optional coordinate pair and the map
+	// link. Its pair and range rules travel as the use case's sentence. *usecase.BusinessProfileAdmin
+	// satisfies it.
+	BusinessAddressWriter interface {
+		SaveAddress(ctx context.Context, caller auth.Caller, address dto.BusinessAddressInput) (dto.BusinessProfileRecord, error)
+	}
+
+	// BusinessLoyaltyWriter is RF12's inactivity threshold, which is the loyalty section this slice exposes.
+	// The empty value CLEARS it, so "no reminders" is a state the Owner can choose.
+	// *usecase.BusinessProfileAdmin satisfies it.
+	BusinessLoyaltyWriter interface {
+		SaveLoyalty(ctx context.Context, caller auth.Caller, loyalty dto.BusinessLoyaltyInput) (dto.BusinessProfileRecord, error)
+	}
 )
 
 // SettingsDependencies is the wiring of the business settings screens (T6). One value for the whole
@@ -216,6 +249,15 @@ type SettingsDependencies struct {
 	ScheduleSet             StaffScheduleSetter
 	ScheduleExceptionAdd    StaffScheduleExceptionAdder
 	ScheduleExceptionRemove StaffScheduleExceptionRemover
+
+	// ProfileRead, ProfileIdentity, ProfileAddress and ProfileLoyalty are the business profile (S5): the read
+	// of the single business_profile row and its three SECTION writes. All four are answered by the same
+	// usecase.BusinessProfileAdmin — one use case owns the surface, its validation and its role rule — and
+	// the sections are separate fields because a section is a separate submission with its own columns.
+	ProfileRead     BusinessProfileReader
+	ProfileIdentity BusinessIdentityWriter
+	ProfileAddress  BusinessAddressWriter
+	ProfileLoyalty  BusinessLoyaltyWriter
 }
 
 // validate refuses partial settings wiring, one missing port per message: a screen missing one
@@ -250,6 +292,14 @@ func (d *SettingsDependencies) validate() error {
 		return errors.New("panel web: se requiere el alta de excepciones de horario")
 	case d.ScheduleExceptionRemove == nil:
 		return errors.New("panel web: se requiere la baja de excepciones de horario")
+	case d.ProfileRead == nil:
+		return errors.New("panel web: se requiere la lectura del perfil del negocio")
+	case d.ProfileIdentity == nil:
+		return errors.New("panel web: se requiere el guardado de los datos y canales del negocio")
+	case d.ProfileAddress == nil:
+		return errors.New("panel web: se requiere el guardado de la dirección del negocio")
+	case d.ProfileLoyalty == nil:
+		return errors.New("panel web: se requiere el guardado del umbral de fidelización")
 	}
 	return nil
 }
@@ -2611,4 +2661,551 @@ func scheduleLocation(staffID string) string {
 	query := url.Values{}
 	query.Set(formScheduleStaff, staffID)
 	return pathSettingsSchedules + "?" + query.Encode()
+}
+
+// --- the business profile (T6 S5, RF16) ------------------------------------
+//
+// The screen is `/settings/perfil`: the business's public face and the loyalty threshold, edited in
+// SECTIONS (odd/tasks/internal-panel.md L36: "el perfil se edita por secciones (datos, canales,
+// dirección, fidelización) para que un rechazo no arrastre el resto").
+//
+// The boundaries that shape it, each one easy to move by accident:
+//
+//   - Nothing here decides a profile rule. The required name, the e-mail and link shapes, the folded
+//     network keys, the coordinate pair and its ranges, the threshold's bound and the Owner-only write
+//     rule all live in usecase.BusinessProfileAdmin, which re-asserts them. This file maps a form to the
+//     section's dto, an answer to a status, and a `*domain.SemanticError` to the sentence the page shows.
+//
+//   - The page is Owner and Admin, and the OWNER is the one whose forms are drawn: PRD §4.1 gives the
+//     Owner "configurar el negocio completo (perfil, catálogo, áreas, workflows)" (PRD:331) and gives the
+//     Admin the operation of the business (PRD:330), without the profile. CanEdit decides how the
+//     document is DRAWN and authorizes nothing: an admin submission still reaches the use case and reads
+//     its refusal.
+//
+//   - A SECTION is a submission of its own. It carries three consequences: a refusal re-renders the
+//     typed values of THAT section and shows the other two from the store, the store writes only that
+//     section's columns (domain.BusinessProfileStore documents why that is the safe shape), and the
+//     POST/Redirect/Get after a save keeps a reload from repeating it.
+//
+//   - The two things this transport parses and the use case cannot: a coordinate is TEXT in the form and
+//     becomes a number here (with its own sentence, because "not a number" is not a business rule), and
+//     the threshold's digits become an integer. Everything else crosses verbatim.
+
+// pathSettingsProfile is the screen's single route: GET answers the three sections, POST saves ONE of
+// them. The method is decided inside the handler, as on every other settings route, because a refusal
+// must be a Spanish document that names both methods.
+const pathSettingsProfile = "/settings/perfil"
+
+// The hidden field that makes the route a dispatcher and the three actions it has: one per section, and
+// the value IS the section's name, so a submission says which of the three forms it is.
+const (
+	formProfileAction = "accion"
+
+	// actionSaveIdentity is the identity-and-channels section: the one that creates the profile row.
+	actionSaveIdentity = "identidad"
+
+	// actionSaveAddress is the address section: the place, its optional coordinates and the map link.
+	actionSaveAddress = "direccion"
+
+	// actionSaveLoyalty is RF12's inactivity threshold.
+	actionSaveLoyalty = "fidelidad"
+)
+
+// The fields the three sections post. The identity ones are named in the panel's Spanish vocabulary
+// (there is no DTO wire shape for a form, the same as the areas and the schedules); the coordinate and
+// threshold fields are TEXT because that is what a browser sends, and the transport is what reads them.
+const (
+	formProfileName           = "nombre"
+	formProfileDescription    = "detalle"
+	formProfilePhone          = "telefono"
+	formProfileEmail          = "email"
+	formProfileWebsite        = "sitio_web"
+	formProfileOnlineStore    = "tienda_online"
+	formProfileLinkNetwork    = "red"
+	formProfileLinkURL        = "red_url"
+	formProfileAddress        = "direccion"
+	formProfileLat            = "lat"
+	formProfileLng            = "lng"
+	formProfileMapsURL        = "mapa_url"
+	formProfileInactivityDays = "dias_inactividad"
+)
+
+// The two refusals this transport owns, because they are about the FORM and not about the business: a
+// coordinate whose text is not a number and a threshold whose text is not an integer. Every rule about
+// the VALUE (the ranges, the pair, `> 0`) is the use case's sentence and is not restated here.
+const (
+	msgProfileLatitudeInvalid  = "la latitud tiene que ser un número decimal con punto, por ejemplo -34.6037."
+	msgProfileLongitudeInvalid = "la longitud tiene que ser un número decimal con punto, por ejemplo -58.3816."
+	msgProfileDaysInvalid      = "el umbral de inactividad tiene que ser un número entero de días, sin decimales."
+)
+
+// profileView is everything the profile document renders. It is built by the handler and read by the
+// template, and it carries no container and no use case.
+//
+// The three forms hold the page's TEXT for their section: the store's values on the first paint, or
+// exactly what the person typed when THAT section was refused. The one that was refused is replaced and
+// the other two keep the store's values — that is how a rejection does not drag the rest with it.
+type profileView struct {
+	// Configured reports whether the business_profile row exists. False means the identity section is
+	// the one that creates it, and the document says so instead of presenting empty fields as stored
+	// values.
+	Configured bool
+
+	// CanEdit reports that the document renders the Owner's forms. It authorizes NOTHING: it is how the
+	// page is drawn, and every write is refused by the use case in its own sentence.
+	CanEdit bool
+
+	// Notice is the sentence of a read the use case refused, rendered above the sections. Empty when
+	// there is nothing to say.
+	Notice string
+
+	Identity profileIdentityForm
+	Address  profileAddressForm
+	Loyalty  profileLoyaltyForm
+}
+
+// profileIdentityForm is the identity-and-channels section's state: the seven texts and the social rows,
+// all of them the page's text so a typo is echoed back exactly as it was typed.
+type profileIdentityForm struct {
+	Name           string
+	Description    string
+	Phone          string
+	Email          string
+	WebsiteURL     string
+	OnlineStoreURL string
+
+	// Links are the social rows. The stored ones come first (ordered by network, the read's order) and
+	// the page always keeps ONE empty row at the end, so a new network can be added without a script.
+	Links []profileLinkForm
+}
+
+// profileLinkForm is one social row: the network's name and its URL, as the input shows them.
+type profileLinkForm struct {
+	Network string
+	URL     string
+}
+
+// profileAddressForm is the address section's state. Lat and Lng are the digits the person typed (or the
+// stored number rendered back), and empty is "no coordinates": the pair rule is the use case's.
+type profileAddressForm struct {
+	Address string
+	Lat     string
+	Lng     string
+	MapsURL string
+}
+
+// profileLoyaltyForm is the loyalty section's state: the threshold's digits, or empty for "no reminder
+// configured" — the column's NULL.
+type profileLoyaltyForm struct {
+	InactivityDays string
+}
+
+// profileDraft is the section a submission typed, on its way back into the document after a refusal. A
+// nil field is a section this request did not touch, and the page shows it from the store: that is the
+// whole mechanism behind "a rejection does not drag the rest with it".
+type profileDraft struct {
+	Identity *profileIdentityForm
+	Address  *profileAddressForm
+	Loyalty  *profileLoyaltyForm
+}
+
+// handleSettingsProfile answers the screen's ONE route, and the METHOD decides which half runs: POST is
+// the section dispatcher, GET is the document.
+//
+// The method is checked inside the handler and never as two mux patterns, and the refusal names both
+// methods: a PUT or a DELETE is answered with `Allow: POST, GET`.
+func (h *Handler) handleSettingsProfile(w http.ResponseWriter, r *http.Request, session sessionState) {
+	if r.Method == http.MethodPost {
+		h.handleProfileAction(w, r, session)
+		return
+	}
+	if r.Method != http.MethodGet {
+		h.methodNotAllowed(w, http.MethodPost, http.MethodGet)
+		return
+	}
+
+	// The document's order is the panel's:
+	//
+	//  1. the session: without one, the login;
+	//  2. the caller, whose ROLE is read from the rows on every request, and the Owner/Admin gate. A
+	//     staff member, a client or an account that may no longer act answers the login, because there
+	//     is nothing to tell apart for the person — and no use case is called, because a refused page
+	//     has nothing to read;
+	//  3. the read, which is showProfile.
+	if !session.Active {
+		redirectToLogin(w, r)
+		return
+	}
+
+	caller, ok, err := h.panelCaller(r.Context(), session)
+	if err != nil {
+		log.Printf("panel: no se pudo resolver el caller del perfil: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+	// CanManageWorkflows is owner and admin, and it answers false for an unrecognized role: the gate
+	// fails closed. Who may WRITE, and what a section may contain, is the use case's — this gate only
+	// decides who may see the screen.
+	if !ok || !caller.Role.CanManageWorkflows() {
+		redirectToLogin(w, r)
+		return
+	}
+
+	h.showProfile(w, r, caller, profileDraft{}, "")
+}
+
+// showProfile reads the profile and renders the document. Every path that answers the page comes through
+// here — the GET, a refused section and a malformed submission — so the sections a person sees are the
+// store's, except the one this request typed.
+//
+// alert is the sentence THIS request produced: the use case's rejection, or the refusal of a form this
+// transport could not read. It is never set by the GET, whose sentence comes from the cookie.
+func (h *Handler) showProfile(w http.ResponseWriter, r *http.Request, caller auth.Caller, draft profileDraft, alert string) {
+	view := profileView{}
+
+	record, err := h.deps.Settings.ProfileRead.Read(r.Context(), caller)
+	if err != nil {
+		var semantic *domain.SemanticError
+		if !errors.As(err, &semantic) {
+			// A broken store is the panel's one 500: three empty sections dressed as "nothing configured
+			// yet" would be a different and false answer (S-C2's rule).
+			log.Printf("panel: no se pudo leer el perfil del negocio: %v", err)
+			h.renderError(w, http.StatusInternalServerError, msgInternal)
+			return
+		}
+		view.Notice = semantic.Message()
+	} else {
+		view.Configured = record.Configured
+		view.Identity = profileIdentityOf(record)
+		view.Address = profileAddressOf(record)
+		view.Loyalty = profileLoyaltyOf(record)
+	}
+
+	// The role decides how the page is DRAWN, never what is allowed (the areas screen's shape).
+	view.CanEdit = caller.Role == auth.RoleOwner
+
+	// The typed section wins over the store's, and only that one.
+	if draft.Identity != nil {
+		view.Identity = *draft.Identity
+	}
+	if draft.Address != nil {
+		view.Address = *draft.Address
+	}
+	if draft.Loyalty != nil {
+		view.Loyalty = *draft.Loyalty
+	}
+	// The empty social row is part of the FORM, not of the profile: it is added after the echo so a
+	// refused submission keeps the rows the person wrote and still offers one more.
+	view.Identity.Links = profileWithEmptyLinkRow(view.Identity.Links)
+
+	h.renderProfilePage(w, r, &view, alert)
+}
+
+// renderProfilePage writes the document: the flash of a previous load and the sentence of this one, both
+// decided BEFORE the body — a Set-Cookie after WriteHeader is ignored, and the deletion of a flash must
+// travel with the very body that shows it (B5).
+func (h *Handler) renderProfilePage(w http.ResponseWriter, r *http.Request, view *profileView, alert string) {
+	flash := h.profileFlash(w, r, view, alert)
+
+	// The token is minted after the read and before the body: every form of this document repeats it,
+	// and a Set-Cookie written after WriteHeader is ignored.
+	csrfValue, err := h.ensureCSRF(w, r)
+	if err != nil {
+		log.Printf("panel: no se pudo emitir el token CSRF del perfil: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+
+	h.render(w, http.StatusOK, templateSettingsProfile, pageData{
+		Stylesheet: h.stylesheetURL(),
+		CSRF:       csrfValue,
+		Flash:      flash,
+		Alert:      alert,
+		Profile:    view,
+	})
+}
+
+// profileFlash answers the sentence a PREVIOUS load parked, and only when the page has nothing of its
+// own to say: an alert belongs to this request and a notice to a read this request ran, while the flash
+// belongs to the load before. A refused read does not consume it either (the board's rider R3-001 rule).
+func (h *Handler) profileFlash(w http.ResponseWriter, r *http.Request, view *profileView, alert string) string {
+	if alert != "" || view.Notice != "" {
+		return ""
+	}
+	return h.takeFlashSentence(w, r)
+}
+
+// handleProfileAction answers POST /settings/perfil. It is a DISPATCHER: the hidden `accion` field says
+// which of the three section forms sent it.
+//
+// The prologue is the board's POST prologue, reused rather than copied (beginBoardAction): the session
+// first, the double-submit token second — BEFORE any use case, so a request without it cannot read,
+// write or disclose anything — and the caller last, whose role the rows answer.
+//
+// There is NO Owner gate here on purpose: the write authority and its sentence are the use case's, so an
+// admin who submits a section reads exactly the refusal the use case writes instead of a copy of it in
+// this file.
+//
+// A submission that names no action — or one this route does not have — is a malformed submission and
+// not a method problem: the answer is this document (200) with the panel's sentence and nothing
+// executed, which is the rule every settings screen of T6 follows (advisory R2-001).
+func (h *Handler) handleProfileAction(w http.ResponseWriter, r *http.Request, session sessionState) {
+	caller, ok := h.beginBoardAction(w, r, session)
+	if !ok {
+		return
+	}
+
+	switch strings.TrimSpace(r.PostForm.Get(formProfileAction)) {
+	case actionSaveIdentity:
+		h.saveProfileIdentity(w, r, caller)
+	case actionSaveAddress:
+		h.saveProfileAddress(w, r, caller)
+	case actionSaveLoyalty:
+		h.saveProfileLoyalty(w, r, caller)
+	default:
+		// The document is read and rendered like any other: the body IS the three sections, and an empty
+		// one under this sentence would claim the business has no profile.
+		h.showProfile(w, r, caller, profileDraft{}, msgUnknownAction)
+	}
+}
+
+// saveProfileIdentity maps the section's form onto dto.BusinessIdentityInput and lets the use case decide.
+// Nothing here is parsed: every field is text, and the section's rules (including which rows are links)
+// are the use case's.
+func (h *Handler) saveProfileIdentity(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	typed, input := profileIdentityFromForm(r.PostForm)
+
+	if _, err := h.deps.Settings.ProfileIdentity.SaveIdentity(r.Context(), caller, input); err != nil {
+		h.profileActionError(w, r, caller, profileDraft{Identity: &typed}, err)
+		return
+	}
+	h.profileSaved(w, r, caller)
+}
+
+// saveProfileAddress maps the address section onto dto.BusinessAddressInput. The two coordinates are the
+// only fields this transport reads, and a text it cannot read is ITS refusal — with the whole section
+// echoed, so the place the person typed is not lost over a typo in a digit.
+func (h *Handler) saveProfileAddress(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	typed, input, refusal := profileAddressFromForm(r.PostForm)
+	draft := profileDraft{Address: &typed}
+	if refusal != "" {
+		h.showProfile(w, r, caller, draft, refusal)
+		return
+	}
+
+	if _, err := h.deps.Settings.ProfileAddress.SaveAddress(r.Context(), caller, input); err != nil {
+		h.profileActionError(w, r, caller, draft, err)
+		return
+	}
+	h.profileSaved(w, r, caller)
+}
+
+// saveProfileLoyalty maps the threshold. An empty field is nil — the column's NULL, "no reminder
+// configured" — and the value's bound (the schema's `> 0`) is the use case's sentence.
+func (h *Handler) saveProfileLoyalty(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	typed, input, refusal := profileLoyaltyFromForm(r.PostForm)
+	draft := profileDraft{Loyalty: &typed}
+	if refusal != "" {
+		h.showProfile(w, r, caller, draft, refusal)
+		return
+	}
+
+	if _, err := h.deps.Settings.ProfileLoyalty.SaveLoyalty(r.Context(), caller, input); err != nil {
+		h.profileActionError(w, r, caller, draft, err)
+		return
+	}
+	h.profileSaved(w, r, caller)
+}
+
+// profileSaved is the shape of a write that destroys nothing: the confirmation travels as an opaque token
+// and the browser is sent back to the same page (Post/Redirect/Get), so a reload never repeats a save.
+//
+// A store that cannot mint the token does NOT lose the confirmation (the rider every other settings
+// screen follows): it is rendered on the document this request answers instead.
+func (h *Handler) profileSaved(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	if h.setFlashText(w, r, msgOperationDone) {
+		seeOther(w, r, pathSettingsProfile)
+		return
+	}
+	h.showProfile(w, r, caller, profileDraft{}, msgOperationDone)
+}
+
+// profileActionError maps a failed section onto this page's answer. A *domain.SemanticError is the
+// business answer and becomes the page's alert with the sentence the use case wrote — never a copy of it
+// here — and the values of THAT section come back with it. Anything else is the store failing: the
+// panel's generic 500, never a redirect that would disguise it.
+func (h *Handler) profileActionError(w http.ResponseWriter, r *http.Request, caller auth.Caller, draft profileDraft, err error) {
+	var semantic *domain.SemanticError
+	if errors.As(err, &semantic) {
+		// Nothing was written: the use case validates the whole section before it persists.
+		h.showProfile(w, r, caller, draft, semantic.Message())
+		return
+	}
+	log.Printf("panel: la escritura sobre el perfil del negocio falló: %v", err)
+	h.renderError(w, http.StatusInternalServerError, msgInternal)
+}
+
+// profileIdentityOf seeds the identity form from the store's record.
+func profileIdentityOf(record dto.BusinessProfileRecord) profileIdentityForm {
+	form := profileIdentityForm{
+		Name:           record.Name,
+		Description:    record.Description,
+		Phone:          record.Phone,
+		Email:          record.Email,
+		WebsiteURL:     record.WebsiteURL,
+		OnlineStoreURL: record.OnlineStoreURL,
+	}
+	for _, link := range record.Links {
+		form.Links = append(form.Links, profileLinkForm{Network: link.Network, URL: link.URL})
+	}
+	return form
+}
+
+// profileAddressOf seeds the address form from the store's record. The coordinates are rendered back as
+// the shortest text that reads as the same number, so a saved -34.6037 is not shown as -34.603700.
+func profileAddressOf(record dto.BusinessProfileRecord) profileAddressForm {
+	return profileAddressForm{
+		Address: record.Address,
+		Lat:     profileCoordinateText(record.Lat),
+		Lng:     profileCoordinateText(record.Lng),
+		MapsURL: record.MapsURL,
+	}
+}
+
+// profileLoyaltyOf seeds the loyalty form: the NULL of the column is an empty field.
+func profileLoyaltyOf(record dto.BusinessProfileRecord) profileLoyaltyForm {
+	if record.InactivityDays == nil {
+		return profileLoyaltyForm{}
+	}
+	return profileLoyaltyForm{InactivityDays: strconv.Itoa(*record.InactivityDays)}
+}
+
+// profileCoordinateText renders an optional coordinate for the form.
+func profileCoordinateText(coordinate *float64) string {
+	if coordinate == nil {
+		return ""
+	}
+	return strconv.FormatFloat(*coordinate, 'f', -1, 64)
+}
+
+// profileWithEmptyLinkRow appends one empty social row when the section has none: the page keeps a blank
+// row so a network can be added without a script, and a submission that filled every row gets it back.
+func profileWithEmptyLinkRow(rows []profileLinkForm) []profileLinkForm {
+	for _, row := range rows {
+		if strings.TrimSpace(row.Network) == "" && strings.TrimSpace(row.URL) == "" {
+			return rows
+		}
+	}
+	return append(rows, profileLinkForm{})
+}
+
+// profileIdentityFromForm reads the identity section into both the page's form and the carrier. The
+// social rows arrive as two PARALLEL lists (`red` and `red_url`), which is how an HTML form repeats a
+// pair without a script and without inventing an indexed field name; the two are zipped by position.
+//
+// A list shorter than the other is not a transport refusal: the missing cell is empty, and HALF a row is
+// the use case's rejection with its own sentence ("cada red social necesita su nombre y su enlace").
+func profileIdentityFromForm(form url.Values) (profileIdentityForm, dto.BusinessIdentityInput) {
+	networks, addresses := form[formProfileLinkNetwork], form[formProfileLinkURL]
+	rows := max(len(networks), len(addresses))
+
+	typed := profileIdentityForm{
+		Name:           form.Get(formProfileName),
+		Description:    form.Get(formProfileDescription),
+		Phone:          form.Get(formProfilePhone),
+		Email:          form.Get(formProfileEmail),
+		WebsiteURL:     form.Get(formProfileWebsite),
+		OnlineStoreURL: form.Get(formProfileOnlineStore),
+		Links:          make([]profileLinkForm, 0, rows),
+	}
+	input := dto.BusinessIdentityInput{
+		Name:           typed.Name,
+		Description:    typed.Description,
+		Phone:          typed.Phone,
+		Email:          typed.Email,
+		WebsiteURL:     typed.WebsiteURL,
+		OnlineStoreURL: typed.OnlineStoreURL,
+		Links:          make([]dto.BusinessLinkInput, 0, rows),
+	}
+	for index := 0; index < rows; index++ {
+		network, address := profileCell(networks, index), profileCell(addresses, index)
+		typed.Links = append(typed.Links, profileLinkForm{Network: network, URL: address})
+		input.Links = append(input.Links, dto.BusinessLinkInput{Network: network, URL: address})
+	}
+	return typed, input
+}
+
+// profileCell reads one value of a repeated form field, or the empty string when the list is shorter.
+func profileCell(values []string, index int) string {
+	if index >= len(values) {
+		return ""
+	}
+	return values[index]
+}
+
+// profileAddressFromForm reads the address section: the page's form, the carrier and the sentence of a
+// coordinate this transport could not read. Empty coordinates are nil — "no coordinates" — and the pair
+// rule is the use case's, never this file's.
+func profileAddressFromForm(form url.Values) (profileAddressForm, dto.BusinessAddressInput, string) {
+	typed := profileAddressForm{
+		Address: form.Get(formProfileAddress),
+		Lat:     form.Get(formProfileLat),
+		Lng:     form.Get(formProfileLng),
+		MapsURL: form.Get(formProfileMapsURL),
+	}
+
+	lat, refusal := profileDecimalField(typed.Lat, msgProfileLatitudeInvalid)
+	if refusal != "" {
+		return typed, dto.BusinessAddressInput{}, refusal
+	}
+	lng, refusal := profileDecimalField(typed.Lng, msgProfileLongitudeInvalid)
+	if refusal != "" {
+		return typed, dto.BusinessAddressInput{}, refusal
+	}
+
+	return typed, dto.BusinessAddressInput{
+		Address: typed.Address,
+		Lat:     lat,
+		Lng:     lng,
+		MapsURL: typed.MapsURL,
+	}, ""
+}
+
+// profileLoyaltyFromForm reads the threshold: the page's form, the carrier and the sentence of a text
+// that is not an integer. An empty field is nil — the column's NULL — which is how the threshold is
+// CLEARED.
+func profileLoyaltyFromForm(form url.Values) (profileLoyaltyForm, dto.BusinessLoyaltyInput, string) {
+	typed := profileLoyaltyForm{InactivityDays: form.Get(formProfileInactivityDays)}
+
+	digits := strings.TrimSpace(typed.InactivityDays)
+	if digits == "" {
+		return typed, dto.BusinessLoyaltyInput{}, ""
+	}
+	days, err := strconv.Atoi(digits)
+	if err != nil {
+		return typed, dto.BusinessLoyaltyInput{}, msgProfileDaysInvalid
+	}
+	return typed, dto.BusinessLoyaltyInput{InactivityDays: &days}, ""
+}
+
+// profileDecimalField reads one optional decimal. It refuses the text that is not a number and nothing
+// else: the range and the pair are the use case's rules, and restating them here would be a second owner
+// of the same decision.
+func profileDecimalField(raw, refusal string) (*float64, string) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return nil, ""
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return nil, refusal
+	}
+	// "NaN" e "Inf" los parsea ParseFloat y después NINGUNA comparación de rango los
+	// atrapa (`NaN < -90` y `NaN > 90` son las dos falsas), así que la validación del caso
+	// de uso los dejaría pasar, SQLite los guardaría como NULL y el Owner leería "listo"
+	// con las coordenadas borradas. Se rechazan donde ya vive "no es un número".
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return nil, refusal
+	}
+	return &value, ""
 }

@@ -544,6 +544,18 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+	// El perfil del negocio (F4 T6 S5, RF16): la lectura de la fila única de business_profile y sus tres
+	// escrituras POR SECCIÓN. El adaptador es propio y no un método de BookingsRepo —esa pieza es de las
+	// reservas de RF10 y comparte la fila, no las reglas—, y el caso de uso re-afirma la regla de rol y
+	// valida cada sección antes de escribir.
+	profileRepo, err := repository.NewProfileRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	businessProfile, err := usecase.NewBusinessProfileAdmin(profileRepo)
+	if err != nil {
+		return app{}, err
+	}
 	// The compiled design layer, embedded in the binary. A tree without a build is a valid
 	// development state (documents render without a stylesheet); an AMBIGUOUS asset set —
 	// more than one CSS bundle, which is a half-published dist — refuses the start here.
@@ -608,6 +620,13 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			ScheduleSet:             scheduleAdmin,
 			ScheduleExceptionAdd:    scheduleAdmin,
 			ScheduleExceptionRemove: scheduleAdmin,
+			// El perfil del negocio (S5) es una pantalla de lectura y TRES formularios —datos y canales,
+			// dirección, fidelización—: un mismo caso de uso responde los cuatro puertos, porque una sola
+			// instancia posee la validación de las tres secciones y la regla de quién escribe.
+			ProfileRead:     businessProfile,
+			ProfileIdentity: businessProfile,
+			ProfileAddress:  businessProfile,
+			ProfileLoyalty:  businessProfile,
 		},
 	})
 	if err != nil {

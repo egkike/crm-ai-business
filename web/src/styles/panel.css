@@ -580,6 +580,75 @@ a {
   .schedules-exception-form {
     margin-top: var(--space-5);
   }
+
+  /* Perfil del negocio (T6 S5). Clases propias de esta pantalla, como las del catálogo, las áreas y
+     los horarios: no se cambia el estilo de ninguna página ya entregada. La sección repite el bloque
+     de las otras pantallas de settings —separación y borde superior— porque separa secciones que se
+     guardan por separado, y la grilla de dos campos es la misma idea que la del catálogo. */
+  .profile-section {
+    margin-top: var(--space-6);
+    padding-top: var(--space-5);
+    border-top: var(--border-surface);
+  }
+
+  /* El texto largo del perfil (la descripción) es un textarea, y el campo se viste acá —con el mismo
+     borde, radio y tipografía que .field input— en vez de tocar la regla del textarea del catálogo,
+     que pertenece a una pantalla ya entregada. */
+  .profile-field textarea {
+    width: 100%;
+    padding: var(--space-3) var(--space-4);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    resize: vertical;
+  }
+
+  /* Las redes sociales son filas de dos campos (red y enlace). El fieldset no trae borde ni relleno
+     propios: la agrupación es semántica, y la jerarquía la pone el legend. */
+  .profile-links {
+    margin: 0 0 var(--space-5);
+    padding: 0;
+    border: 0;
+  }
+
+  .profile-links legend {
+    padding: 0;
+    font-size: var(--text-label);
+    font-weight: var(--weight-strong);
+    line-height: var(--leading-label);
+  }
+
+  .profile-link-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    column-gap: var(--space-5);
+  }
+
+  /* La lectura del Admin: la misma información sin formularios. Una lista de definiciones en dos
+     columnas, sin colores nuevos ni sombras. */
+  .profile-readonly {
+    display: grid;
+    grid-template-columns: minmax(160px, 220px) 1fr;
+    gap: var(--space-2) var(--space-5);
+    margin: 0;
+  }
+
+  .profile-readonly dt {
+    color: var(--muted);
+    font-size: var(--text-label);
+    line-height: var(--leading-label);
+  }
+
+  .profile-readonly dd {
+    margin: 0;
+  }
+
+  .profile-link-list {
+    margin: 0;
+    padding-left: var(--space-5);
+  }
 }
 
 @media (max-width: 880px) {

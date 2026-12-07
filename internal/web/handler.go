@@ -254,6 +254,11 @@ func (h *Handler) routes() *http.ServeMux {
 	// flags and buffer). The method is decided inside the handler, as on every other settings route.
 	mux.Handle(pathSettingsStaff, h.withSession(h.handleSettingsStaff))
 
+	// T6's business profile (S5): ONE route and two methods — the three sections of the profile (identity and
+	// channels, address, loyalty) and the dispatcher of the save of ONE of them. The method is decided inside
+	// the handler, as on every other settings route.
+	mux.Handle(pathSettingsProfile, h.withSession(h.handleSettingsProfile))
+
 	// T6's schedules screen (S4): ONE route and two methods — the calendar of one bookable account, and the
 	// dispatcher of its three writes (the whole week, one exception, the removal of one exception). The
 	// method is decided inside the handler, as on every other settings route.
@@ -425,6 +430,11 @@ type pageData struct {
 	// Schedules is the state of the schedules screen (T6 S4): the bookable accounts it offers, the calendar
 	// of the one it shows, and the state of the exception being added. It is nil for every other document.
 	Schedules *schedulesView
+
+	// Profile is the state of the business profile screen (T6 S5): its three sections — identity and
+	// channels, address, loyalty — with the text each form holds, or the one a refused submission typed.
+	// It is nil for every other document.
+	Profile *profileView
 
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix
