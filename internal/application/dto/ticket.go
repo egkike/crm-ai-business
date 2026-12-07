@@ -67,6 +67,15 @@ const (
 	// and to states, so the history reads "who, when and from/to which state"
 	// (RF5 acceptance criterion).
 	TicketEventKindTransition = "transicion"
+
+	// TicketEventKindAssigned is an assignment change outside a transition: the
+	// staff member who took an unassigned ticket (RF9: "tomar un ticket no
+	// asignado de su área"), or the owner/admin who assigned one to somebody
+	// (odd/tasks/internal-panel.md B2). Its payload carries the account the ticket
+	// now belongs to. RF5 requires every assignment change to be audited, and the
+	// round-robin case is already audited by the transition event it happens
+	// inside (TicketEventKindTransition).
+	TicketEventKindAssigned = "asignacion"
 )
 
 // TicketRecord is one stored ticket as every consumer reads it.
@@ -252,6 +261,67 @@ type TicketTransition struct {
 	Event NewTicketEvent
 }
 
+// TicketAssignment is one assignment of a ticket to an account, audited by the
+// event it carries.
+//
+// It is the carrier of BOTH assignment writes the panel performs (the staff's
+// "tomar" and the owner/admin's "asignar"), because the row they write is the
+// same one — only the GUARD differs, and the guard belongs to the operation, not
+// to the data: `TakeTicket` applies it only while the ticket is unassigned, and
+// `AssignTicket` applies it unconditionally. A second identical carrier would be
+// two names for one row.
+//
+// The event travels with the assignment for the reason the transition's does: an
+// assignment without its audit row is an unaudited change of who owns a
+// conversation, and an audit row without the assignment is a lie about the
+// history.
+type TicketAssignment struct {
+	// TicketID is the internal UUID of the ticket.
+	TicketID string
+
+	// AssigneeID is the internal UUID of the accounts row that now owns the
+	// ticket. For the take it is the caller; for the assignment it is the account
+	// the owner/admin chose. It is never a clients row: the use cases reject a
+	// target that is not an internal account before this carrier exists.
+	AssigneeID string
+
+	// At is the instant the use case read ONCE for this operation, in the
+	// canonical stored form. The adapter binds it instead of asking SQL for its
+	// own now, so the assignment's activity stamp is the instant the use case
+	// computed from.
+	At string
+
+	// Event is the audited assignment event.
+	Event NewTicketEvent
+}
+
+// AccountEligibility is what an assignment needs to know about the account it
+// points at (odd/tasks/internal-panel.md B2: "asignar valida que la cuenta
+// destino sea interna y esté activa, y rechaza con error semántico en español si
+// no lo es").
+//
+// It is three facts instead of one boolean because the use case phrases two
+// different rejections from them: an account nobody carries is "no existe una
+// cuenta con ese identificador" (a typo, or a clients row), while an account that
+// exists and may not receive a ticket names the requirement it fails. Answering
+// both with one "no" would send the operator hunting for a typo in a row that is
+// simply deactivated.
+type AccountEligibility struct {
+	// Exists reports whether an accounts row carries the id. False means the id
+	// belongs to no internal account — a clients row is not one.
+	Exists bool
+
+	// Role is `accounts.role` verbatim. It is NOT an authorization type here (the
+	// dto layer names no role): the consumer maps it with auth.Role and asks
+	// IsInternal, so an unrecognized value fails closed into "not an internal
+	// account" instead of granting anything.
+	Role string
+
+	// Enabled mirrors `accounts.is_active`, and only the stored 1 means enabled:
+	// any other value is a deactivated account (fail-closed).
+	Enabled bool
+}
+
 // TicketNoteAppend is one note to append to a ticket's history, guarded by the
 // ticket still being open.
 //
@@ -310,6 +380,15 @@ type TicketVisibility struct {
 // ticket's type — never from a fixed state name. Limit and Offset arrive already
 // normalized by the application layer (a caller asks for a page, not for a page
 // size).
+//
+// The BOARD filters (AreaID, State, AssignedTo, UnassignedOnly) are the narrowing
+// the panel's board adds on top of the caller's RF8 view (odd/tasks/
+// internal-panel.md, B3). They are all optional — an empty string or false means
+// "no filter" — and every one of them COMPOSES with Visibility: it narrows the
+// rows the caller may already see, it never replaces or widens that narrowing
+// (B3: "el filtro compone con la visibilidad, nunca la reemplaza"). That is why
+// they are carriers of a value and not of a view: the view is derived from the
+// caller and cannot be transported.
 type TicketQuery struct {
 	// ClientID filters the tickets of one client. Empty means "no client
 	// filter" — which the application layer only ever allows for an internal
@@ -325,6 +404,35 @@ type TicketQuery struct {
 
 	// IncludeClosed includes the tickets whose conversation is closed.
 	IncludeClosed bool
+
+	// AreaID filters the tickets of one area (B3's `area` key: "tickets de esa
+	// área"). Empty means "no area filter". It COMPOSES with Visibility and
+	// never replaces it: a staff filtering by an area outside its view reads an
+	// empty board, never the tickets of that area.
+	AreaID string
+
+	// State filters the tickets whose stored state carries this NAME (B3's
+	// `state` key). Empty means "no state filter". The name is not validated
+	// here: a value no type declares is not an error, it matches no row (B3: "un
+	// valor que no existe no es un error"). It COMPOSES with Visibility and
+	// never replaces it.
+	State string
+
+	// AssignedTo filters the tickets assigned to one account, by internal UUID
+	// (B3's `assignee` key). Empty means "no assignee filter". It COMPOSES with
+	// Visibility and never replaces it: naming another staff's id reads an empty
+	// board, never that staff's work.
+	//
+	// It is mutually exclusive with UnassignedOnly: the application layer rejects
+	// the pair with a semantic error instead of resolving the contradiction in a
+	// silent precedence rule.
+	AssignedTo string
+
+	// UnassignedOnly filters the tickets in the unassigned pool (B3's `assignee`
+	// key with the value `none`). false means "no filter", not "assigned only".
+	// It COMPOSES with Visibility and never replaces it, and it is mutually
+	// exclusive with AssignedTo (see above).
+	UnassignedOnly bool
 
 	// Limit is the page size already normalized.
 	Limit int
@@ -346,6 +454,65 @@ type TicketView struct {
 
 	// Events is the ticket's history, oldest first.
 	Events []TicketEventRecord
+}
+
+// BoardTransition is one state change the panel's ticket detail offers: a
+// transition the ticket's type declares FROM the state the ticket is in right
+// now.
+//
+// Notifies is the answer to B6 of odd/tasks/internal-panel.md ("una transición
+// pide confirmación explícita cuando el estado destino tiene `OnEnterAlert` o el
+// origen tiene `OnExitAlert`"), and it is the fact that makes that extra
+// confirmation DUE: when it is true the panel renders the transition's consequence
+// and executes it only on the second POST, and when it is false the transition is
+// applied without a confirmation (B6: "una transición que no avisa no pide
+// confirmación: pedirla siempre enseña a confirmar sin leer").
+//
+// It is computed SERVER-SIDE by the application layer (GetBoardTicket) from the
+// ticket's type configuration, never derived by the transport from a `type`/`from`
+// field of a form: a client that could name the source state or the type would be
+// choosing whether the gate applies (B2: the transport decides neither who may act
+// nor on what).
+type BoardTransition struct {
+	// State is the NAME of the destination state, as the ticket's type declares it:
+	// the value the transition form submits back, and the name the confirmation
+	// shows.
+	State string
+
+	// Notifies reports that this transition produces an alert — the destination
+	// state's OnEnterAlert or the current state's OnExitAlert — so entering it owes
+	// B6's explicit confirmation.
+	Notifies bool
+}
+
+// BoardTicketDetail is ONE ticket as the board's detail needs it: the ticket with
+// its audited history, plus the transitions available from its current state.
+//
+// The read exists because neither half is a transport decision. The ticket must be
+// resolved with the LISTING's visibility rule INSIDE the application layer (B2:
+// "toda acción resuelve primero el ticket con la misma regla de visibilidad del
+// listado"), and the transitions owe B6's confirmation flag (see BoardTransition).
+// A transport carrying the ticket's type and source state would be deciding both.
+type BoardTicketDetail struct {
+	// Ticket is the stored ticket with its history — the shape every ticket read
+	// already answers with, never a second projection of the same row.
+	Ticket TicketView
+
+	// Transitions are the transitions the type declares FROM the ticket's current
+	// state **that the caller is allowed to execute** (the same role rule the
+	// transition use case enforces at execution time), in the configuration's
+	// declaration order (the order the panel renders).
+	//
+	// The role filter is a filter and never an authorization: execution still
+	// re-asserts it. It is here so the panel never offers a button that can only
+	// fail, and so a reader below a transition's minimum role does not learn that
+	// the transition exists.
+	//
+	// An empty list is a real answer — the ticket sits in a terminal state, or no
+	// transition above the caller's role is declared — and it is deliberately
+	// distinguishable from a failed read: a type configuration that cannot be read
+	// is an internal error, because an empty list would silently skip B6's gate.
+	Transitions []BoardTransition
 }
 
 // CreateTicketCommand is the input of the creation use case.
@@ -423,11 +590,55 @@ type TransitionTicketResult struct {
 	Events []TicketEventRecord
 }
 
+// TakeCommand is the input of the take use case (RF9:486, "tomar un ticket no
+// asignado de su área").
+//
+// It carries no account on purpose: taking a ticket is a SELF-assignment, so the
+// assignee is the caller's resolved identity and never a field of the request
+// (the same rule the creation follows with the client of a client-role caller).
+type TakeCommand struct {
+	// TicketID is the internal UUID of the ticket to take.
+	TicketID string
+}
+
+// AssignCommand is the input of the assignment use case (odd/tasks/
+// internal-panel.md B2: "asignar | owner, admin | cuenta interna activa; nunca
+// un cliente").
+type AssignCommand struct {
+	// TicketID is the internal UUID of the ticket.
+	TicketID string
+
+	// AccountID is the internal UUID of the accounts row that receives the
+	// ticket. It is validated: a clients row, an inactive account or an id nobody
+	// carries is a semantic rejection, and nothing is written.
+	AccountID string
+}
+
+// TicketAssignmentResult is the answer of an assignment (take or assign): the
+// ticket as it is stored after the write plus its full history, which is where
+// the audited assignment is readable.
+type TicketAssignmentResult struct {
+	// Ticket is the ticket after the assignment.
+	Ticket TicketRecord
+
+	// Events is the ticket's history, oldest first (the assignment is the last
+	// one).
+	Events []TicketEventRecord
+}
+
 // TicketListResult is a page of tickets with their histories, plus the pagination
 // the application layer applied.
 type TicketListResult struct {
 	// Tickets are the matching tickets, most recently active first.
 	Tickets []TicketView
+
+	// Total is how many tickets match the query's predicate — the WHOLE match,
+	// not the page (B4: "el conteo que muestra el encabezado es el total del
+	// mismo predicado, no el de la página"). It is the count of the same
+	// visibility narrowing plus the same filters the page was read with, so a
+	// long board stays below a million rows per page while its header still
+	// says the truth.
+	Total int
 
 	// Limit is the page size applied.
 	Limit int

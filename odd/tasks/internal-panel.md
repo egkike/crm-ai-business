@@ -115,7 +115,7 @@ nunca son claves foráneas.)*
 | T1b | S1 | gate de login completo (escalera como única regla, sin fail-open), `SustainedThrottle` como observabilidad y la **salida real del operador**: `usecase.LockoutAdmin` + `setup --clear-login-attempts` con la misma normalización que el gate (L16). El tool MCP `clear_login_attempts` **sale de F4**: queda como mejora de canal opcional, porque la salida del operador ya existe sin panel ni chat | inline | `2b1c84e` (#163) |
 | T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`). **Contrato fijado en `## Contrato — C1–C12`** (render, estados con sus mensajes exactos, orden del handler, cookie, CSRF, sliceo) | inline | `S-C1` `780d5b4` (#175), `S-C2` `495f641` (#177), `S-D` ver L26 — **cerrada** |
 | T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) y la **revisión PRD 1.15** (reescribe la frase de «único paso de terminal» de RF18 y corrige el typo «resuelvable», L8) | inline | **cerrada** — S1 `2face09`, S2 `1eb569a`, S3 `6ccd606`, S4 `817a909`, cierre L29 (#183) |
-| T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | — |
+| T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | **cerrada** — S1 `c4c420e`, S2 `1350f25`, S3 `c3c04ce`, S4 `a09aee8`, S5 `9badeca`, S6a `4b89d98`, S6b `397ea37`, cierre L31 (#184) |
 | T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | — |
 | T6 | S4 | settings del negocio: perfil y canales, catálogo, staff (roles, `is_bookable`, horarios), áreas y umbral de fidelización; incluye la retry-safety de `CreateArea` (backlog `R4-002`, `odd/tasks/backlog.md:47`) | inline | — |
 | T7 | S8 | `merge_clients` desde el panel (Owner/Admin) con re-point transaccional de FKs, más el aviso de transferencia de identificadores que pide el advisory aceptado `R1-enabled-shadow` (`odd/tasks/backlog.md:39`) | inline | — |
@@ -336,6 +336,133 @@ intento (C3/C4).
 - No `setup --create-owner` (T3): el login se ejercita con fixtures sembradas (S6).
 - No el tool MCP `clear_login_attempts` (opcional, L16).
 - No board ni settings (T4–T8); no TOTP (Could); no export ni gráficos (T8).
+
+## Contrato — board de tickets (T4)
+
+Fijado antes de escribir plantillas o Go, por la lección de T1/L15: un contrato sin números se rechaza
+dos veces. Lo que no esté acá no entra en la unidad sin una línea nueva de Log.
+
+### B1 — Rutas, métodos y códigos
+
+| Ruta | Método | Sin sesión | Con sesión |
+|---|---|---|---|
+| `/` | GET | 303 `/login` | 200 board (filtros por query) |
+| `/tickets/{id}/transicion` | POST | 303 `/login` | 303 `/` con flash · 200 confirmación (B6) · 403 CSRF |
+| `/tickets/{id}/comentario` | POST | 303 `/login` | 303 `/` con flash · 403 CSRF |
+| `/tickets/{id}/tomar` | POST | 303 `/login` | 303 `/` con flash · 403 CSRF |
+| `/tickets/{id}/asignar` | POST | 303 `/login` | 303 `/` con flash · 403 CSRF |
+
+- `/` **es el board**: reemplaza la página mínima que C2 declaró provisional. Con sesión, 200.
+- Los cuatro POST redirigen a `/` **conservando los filtros** del formulario oculto, para que la
+  persona vuelva a la misma vista y no al principio de la lista.
+- **Todo rechazo semántico es 303 + flash**, nunca un 500 y nunca una página de error seca: el
+  mensaje es el de `*domain.SemanticError` (el mismo que ya usan los tools). El flash **no lleva la
+  frase**: lleva un token opaco y el servidor guarda el texto (B5), así el mensaje tiene un solo dueño
+  —el caso de uso— y una cookie forjada no puede inyectar una oración en el panel.
+- **404** es ruta inexistente o ticket inexistente *para quien pregunta* (B2). **405** es método no
+  permitido. **500** es fallo del almacén, y nunca se disfraza de 303 (la regla de S-C2).
+- Los POST exigen CSRF double-submit como el login: **403 sin efectos**, verificado antes de tocar
+  cualquier caso de uso.
+
+### B2 — Quién puede cada acción
+
+Toda acción resuelve primero el ticket **con la misma regla de visibilidad del listado**
+(`usecase.visibilityFor`, `internal/application/usecase/tickets.go:610`) y se ejecuta en el caso de uso,
+no en el handler: un ticket invisible responde como inexistente y no revela que existe.
+
+| Acción | Quién | Precondición |
+|---|---|---|
+| transicionar | quien ya autoriza `TransitionTicket` (operador + regla por transición) | ticket visible |
+| comentar | quien ya autoriza `AddTicketNote` (lector) | ticket visible |
+| tomar | staff, owner, admin | **sin asignar** y de un área del staff (RF9:486) |
+| asignar | owner, admin | cuenta interna **activa**; nunca un cliente |
+
+- `tomar` es autoadjudicación **sólo a sí mismo**: RF9 le da al staff «tomar un ticket no asignado de
+  su área» y no le da asignar a un tercero; L4 le da «board de su visibilidad», no gestión de
+  personas. Owner/Admin pueden tomar igual que el staff.
+- `asignar` valida que la cuenta destino sea interna y esté activa, y rechaza con error semántico en
+  español si no lo es.
+
+### B3 — Filtros
+
+Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valores vacíos = sin filtro:
+
+| Clave | Dominio | Semántica |
+|---|---|---|
+| `area` | id de área | tickets de esa área |
+| `state` | nombre de estado | tickets en ese estado |
+| `assignee` | id de cuenta, o `none` | asignados a esa cuenta, o sin asignar |
+| `include_closed` | `1` | incluye cerrados (por omisión, sólo abiertos) |
+| `page` | entero ≥ 1 | página, por omisión 1 |
+
+- **Un valor que no existe no es un error**: devuelve board vacío con su encabezado. Un 500 por un
+  query string editado a mano es un defecto.
+- **El filtro compone con la visibilidad, nunca la reemplaza**: la sentencia conserva el predicado de
+  RF8 y le agrega el filtro. Un staff que filtra por el id de otro staff ve vacío, no los tickets
+  ajenos.
+- `assignee` **no** se ofrece en la UI al staff con la lista de cuentas: el staff filtra `none`
+  (su cola real) y su propio id. La lista de cuentas es un dato de gestión (L4).
+
+### B4 — Paginación y conteo
+
+- Tamaño de página fijo: **25**. `page` es 1-based; una página más allá del final renderiza board
+  vacío con encabezado, nunca 404.
+- Orden total ya existente: `ORDER BY t.updated_at DESC, t.id` (servido por `tickets_activity_idx`).
+  No se cambia: es lo que hace que la paginación no pierda ni duplique filas.
+- El conteo que muestra el encabezado es el total **del mismo predicado**, no el de la página.
+
+### B5 — Flash de una sola vez
+
+`flash-caducidad` y el resultado de las acciones comparten un único mecanismo:
+
+- Cookie `crm_panel_flash`, `HttpOnly`, `SameSite=Strict`, `Path=/`, `Max-Age=60`, `Secure` salvo
+  loopback (la misma regla de L3).
+- **Un solo uso**: el GET que la consume la borra en la misma respuesta que la muestra. La segunda
+  carga ya no la ve.
+- El texto es **siempre del servidor**: mensaje de sesión vencida o el mensaje de un
+  `*domain.SemanticError`. Nunca se ecoa input de la persona (un identificador, si hiciera falta,
+  sale enmascarado por `auth.MaskIdentifier`).
+- **Cómo viaja el texto sin viajar en la cookie** (decisión de S5/S6). S5 transporta un *kind*
+  cerrado, y eso alcanza para el aviso de sesión vencida porque esa frase es del transporte. Cuando
+  la frase la redacta un caso de uso —un rechazo o la confirmación de una acción— la cookie lleva un
+  **token opaco** de un solo uso y el servidor guarda el par token→texto con el mismo vencimiento de
+  60 s: el cliente nunca sostiene la frase, un token desconocido no renderiza nada, y no hay copia
+  de los mensajes en el transporte que pueda derivar de la del caso de uso. Es la única forma que
+  satisface a la vez las tres cosas que B1 y B5 piden (PRG, un solo dueño de la frase, forja nula).
+  Alternativa rechazada y registrada: duplicar la copia por familia de rechazo en el panel (se
+  desincroniza del caso de uso) o firmar la frase con HMAC (criptografía en el transporte para un
+  detalle de interfaz, y un reinicio invalida lo pendiente de todos modos).
+- Por qué cookie y no query flag: un `?expirada=1` queda en el historial, viaja en los referrers y es
+  trivial de forjar; la cookie la emite el servidor y no la puede escribir el cliente.
+
+### B6 — Confirmación de lo que avisa
+
+- Una transición pide confirmación explícita cuando el **estado destino** tiene `OnEnterAlert` o el
+  **origen** tiene `OnExitAlert` (`domain.StateConfig`, `internal/domain/workflow.go:59,62`). Son las
+  que producen alertas que el equipo (y por lo tanto el cliente) va a ver; el backend nunca envía
+  mensajes, y esta confirmación nombra esa consecuencia en vez de insinuarla.
+- Mecanismo sin JS: el primer POST con `state` renderiza **200** una confirmación con la transición y
+  su consecuencia y un campo oculto `confirm=1`; el segundo POST ejecuta. Es el doble gate que
+  `design/system.md` ya declara para acciones con efecto, generalizado a las que avisan (R3-003).
+- Una transición que no avisa **no** pide confirmación: pedirla siempre enseña a confirmar sin leer.
+- La confirmación muestra el nombre de la transición y su destino; nunca ejecuta con el primer POST.
+
+### B7 — Qué NO entra en T4
+
+- No isla JS: el board es server-rendered; la confirmación de B6 usa el doble POST.
+- No export, no tiempo real, no notificaciones push (T8 y después).
+- No settings, workflows ni cuentas (T5, T6, L4).
+- No reasignación masiva: las cuatro acciones son por ticket.
+
+### B8 — Lo que los tests deben fijar
+
+- El filtro no amplía la visibilidad, en la misma base con dos llamadores (staff A, staff B).
+- `tomar` sobre un ticket ya asignado, o de un área ajena, no cambia `assigned_to`.
+- `asignar` desde staff devuelve rol no permitido y no escribe.
+- Un POST sin CSRF responde 403 y no deja rastro en la base.
+- La transición que avisa no ejecuta con el primer POST y sí con el segundo.
+- El flash se muestra una vez y desaparece en la carga siguiente.
+- Paginación sin pérdidas ni duplicados con más filas que una página.
 
 ## Log
 
@@ -871,3 +998,48 @@ intento (C3/C4).
   - **Pipeline**: `gofmt -l .` sin salida · `go vet ./...` · `go build -o /dev/null ./...` ·
     `go test -race ./...` **ok** en los diez paquetes · guard de identificadores `clean` con el árbol
     stageado · `pnpm --dir web build` completa.
+
+**L31 — T4 entregada: el board con sus cuatro acciones y la confirmación de lo que avisa** (issue #184, 2026-12-06)
+
+  - **Siete slices, cada rango con su receipt** (disposición del owner: review por slice). S1 `c4c420e`
+    contrato B1–B8 + filas de advisories de T3 (`review-af82585660fd6381`, cerrado por regla 7 con **0
+    runs**, `non_executable_only`); S2 `1350f25` los tres advisories de T3; S3 `c3c04ce` filtros y total
+    (`review-3338ff7497f36f9a`); S4 `a09aee8` tomar/asignar (`review-8e517be1e68f32ee`); S5 `9badeca`
+    flash (`review-565c8859b18401a2`); S6a `4b89d98` lectura del detalle (`review-fe6240f419dfea2d`);
+    S6b `397ea37` el board y sus acciones.
+  - **Fronteras de slice, con su razón, porque tres se pasaron de la guía de ~400 líneas**: S3 (910) y
+    S6b (2834) quedaron como unidades porque los filtros y el total comparten predicado y builders —un
+    corte por hunks habría dado commits verdes pero artificiales— y porque la pantalla, sus cuatro
+    acciones y el wiring no se pueden partir sin dejar el panel a medio cablear. S4 (1482) incluye ~900
+    líneas de tests. No se reescribió la historia después de quemar receipts.
+  - **La invariante del board es que el filtro compone con la visibilidad, nunca la reemplaza.** Un staff
+    que filtra por otra cuenta ve vacío, no tickets ajenos; está pineado con dos llamadores sobre la misma
+    base. Y el total del encabezado es del mismo predicado, no del tamaño de página: por eso `CountTickets`
+    entró al puerto `TicketStore` y no a una capacidad aparte.
+  - **`tomar` y `asignar` abrieron el primer camino de escritura de `assigned_to` que acepta una cuenta
+    elegida.** Hasta T4 el único escritor era la rotación de área. `tomar` es autoadjudicación sobre un
+    ticket sin asignar y de un área propia, con `WHERE assigned_to IS NULL` + `RowsAffected`: dos tomas
+    concurrentes no pueden ganar las dos. `asignar` es Owner/Admin a una cuenta interna activa. Sin
+    oráculo: un staff que intenta un ticket fuera de su vista recibe el mismo rechazo que uno inexistente.
+  - **La confirmación de B6 la decide el servidor, y esa decisión exigió una lectura nueva.** El transporte
+    no puede saber si una transición avisa sin (a) re-crear `visibilityFor` fuera de la capa de aplicación
+    —lo que revelaría la existencia de tickets invisibles— o (b) aceptar `type`/`from` de un campo oculto,
+    que dejaría al cliente decidir si el gate aplica. Por eso S6a existe: `GetBoardTicket` resuelve el
+    ticket con la regla del listado y devuelve sus transiciones con `Notifies` calculado en el servidor.
+    El review de S6a encontró que la lectura ofrecía transiciones por debajo del rol del llamador: el
+    filtro se movió a la capa de aplicación, junto a la regla que ya usaba la ejecución, y nunca a la
+    plantilla.
+  - **El flash terminó en token opaco, y el contrato se enmendó para decirlo** (B5). El worker de S5
+    levantó la tensión real: B1 pedía mostrar el mensaje del caso de uso y B5 prohibía transportar texto.
+    Duplicar la copia en el panel se desincroniza del caso de uso; firmar la frase con HMAC mete
+    criptografía en el transporte para un detalle de interfaz. La cookie lleva un token de un solo uso y
+    el servidor guarda el texto 60 s: un solo dueño de la frase, PRG intacto, forja nula.
+  - **Dos WARNING del review de S5 se arreglaron en S6b en vez de archivarse**: una primera visita sin
+    sesión ya no dice «tu sesión venció» (la diferencia es si el request llegó con cookie), y los kinds
+    `done`/`rejected` murieron con el token — una cookie escrita a mano ya no puede hacer que el panel
+    afirme que una operación se completó.
+  - **Deuda honesta que queda declarada, no escondida**: las celdas de asignado muestran el UUID crudo
+    (`sin asignar` / `vos` / `<uuid>`) porque no existe lectura de cuentas antes de T6; el formulario de
+    transición toma el estado destino como campo de texto porque pedir las opciones por fila costaría un
+    `GetBoardTicket` por cada una de las 25 filas — una página de detalle con `select` es el seguimiento
+    natural de T5/T6. Ambas quedan como filas de backlog con dueño.

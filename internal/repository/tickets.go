@@ -70,6 +70,30 @@ SELECT ?, tt.id, ?, ?, ?, ?, ?, ? FROM ticket_types tt WHERE tt.name = ?`
 	// stored as-is and later compared lexicographically by the scheduler.
 	canonicalInstantLayout = "2006-01-02T15:04:05.000Z"
 
+	// ticketBoardFilters is the WHERE fragment the panel's board adds on top of
+	// the visibility predicate (odd/tasks/internal-panel.md B3). It is ONE constant
+	// shared by the page read and the count read for two reasons:
+	//
+	//   - B4: "el conteo ... es el total del mismo predicado". A second copy of the
+	//     clause is a second chance for the header to disagree with the page, so
+	//     both statements are built from the same text.
+	//   - B3: "el filtro compone con la visibilidad, nunca la reemplaza". The
+	//     fragment is APPENDED after the closed and visibility predicates and it
+	//     only ever ANDs: a filter can remove rows the caller may see and can never
+	//     produce a row the visibility clause excluded.
+	//
+	// Every clause is BOUND, in declaration order, and an empty value is "no
+	// filter": no caller input shapes SQL text, and a value that matches no row is
+	// an empty board instead of an error (B3). The assignee key is two clauses
+	// because it has two mutually exclusive shapes; both empty means "any
+	// assignee", and the use case rejects the contradictory pair before it gets
+	// here (its intersection would be empty, never wider).
+	ticketBoardFilters = `
+  AND (? = '' OR t.area_id = ?)
+  AND (? = '' OR t.state = ?)
+  AND (? = 1 OR t.assigned_to IS NULL)
+  AND (? = '' OR t.assigned_to = ?)`
+
 	// selectTickets is the single list statement of both views. Its filters are
 	// BOUND, not built: an empty client filter means "every client" and
 	// includeClosed=false means "open conversations only", so one statement serves
@@ -77,9 +101,18 @@ SELECT ?, tt.id, ?, ?, ?, ?, ?, ? FROM ticket_types tt WHERE tt.name = ?`
 	selectTickets = `
 SELECT ` + ticketColumns + ticketSource + `
 WHERE (? = 1 OR ` + ticketIsOpen + `)
-  AND (? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?)
+  AND (? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?)` + ticketBoardFilters + `
 ORDER BY t.updated_at DESC, t.id
 LIMIT ? OFFSET ?`
+
+	// countTickets answers the board's header: how many tickets the SAME predicate
+	// of selectTickets matches (B4). It is that WHERE minus the page, built from
+	// the same constants so the count cannot drift from the page it counts.
+	countTickets = `
+SELECT COUNT(*)
+FROM tickets t JOIN ticket_types tt ON tt.id = t.ticket_type_id
+WHERE (? = 1 OR ` + ticketIsOpen + `)
+  AND (? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?)` + ticketBoardFilters
 
 	// selectTicketsByClient is the client view as its own statement. It is not a
 	// second dialect of SQL for style's sake: the `(? = '' OR client_id = ?)`
@@ -94,6 +127,18 @@ WHERE t.client_id = ?
   AND (? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?)
 ORDER BY t.updated_at DESC, t.id
 LIMIT ? OFFSET ?`
+
+	// countTicketsByClient is the count of the client view: the companion of
+	// selectTicketsByClient, split for the same index reason. The board filters do
+	// NOT reach it, because they are the team board's and the client view carries
+	// none — queryTickets refuses the combination instead of silently ignoring a
+	// filter a caller believed it applied.
+	countTicketsByClient = `
+SELECT COUNT(*)
+FROM tickets t JOIN ticket_types tt ON tt.id = t.ticket_type_id
+WHERE t.client_id = ?
+  AND (? = 1 OR ` + ticketIsOpen + `)
+  AND (? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?)`
 
 	// countTicketsByState answers "how many tickets sit in each state of this
 	// type?". It is the read behind the fail-closed config save (rider R4-001): a
@@ -141,6 +186,36 @@ WHERE id = ? AND state = ?`
 UPDATE tickets
 SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?`
+
+	// takeUnassignedTicket is the self-assignment of RF9 ("tomar un ticket no
+	// asignado de su área", odd/tasks/internal-panel.md B2). The
+	// `assigned_to IS NULL` predicate IS the guard, and it is the whole reason this
+	// is one statement instead of read-then-write: the database decides who won, so
+	// two people pressing "tomar" on the same ticket produce one assignment and one
+	// RowsAffected = 0 — never two assignments, and never an overwrite of the person
+	// who was there first.
+	takeUnassignedTicket = `
+UPDATE tickets
+SET assigned_to = ?, updated_at = ?
+WHERE id = ? AND assigned_to IS NULL`
+
+	// assignTicketTo writes the assignee an owner/admin chose (B2: "asignar |
+	// owner, admin | cuenta interna activa; nunca un cliente"). The use case has
+	// already refused every ineligible target, so the only thing left to guard is
+	// the ROW: `WHERE id = ?` makes RowsAffected = 0 mean "no ticket carries that
+	// id" and nothing else. There is no assignment predicate on purpose —
+	// reassignment is a legitimate owner/admin action, and assigning the account that
+	// already holds the ticket is a no-op that still audits the call.
+	assignTicketTo = `
+UPDATE tickets
+SET assigned_to = ?, updated_at = ?
+WHERE id = ?`
+
+	// accountEligibility reads the standing of one accounts row for an assignment
+	// (B2). It is one primary-key read of the two columns the decision needs; the
+	// adapter decides nothing about them, it reports role and is_active verbatim so
+	// the use case can phrase the Spanish rejection.
+	accountEligibility = `SELECT role, is_active FROM accounts WHERE id = ?`
 
 	// touchOpenTicket records activity ONLY while the ticket is open. The guard is
 	// ticketIsOpen against the row being updated — spelled with the table name
@@ -293,9 +368,45 @@ func (r *TicketsRepo) GetTicket(ctx context.Context, id string) (dto.TicketRecor
 // queues the query carries the caller's RF8 visibility (dto.TicketVisibility),
 // which the WHERE applies as a second bound clause: an unrestricted caller
 // (owner/admin) reads the whole business, a bound staff reads the unassigned
-// pool plus their own assignments.
+// pool plus their own assignments. The board filters (area, state, assignee) are
+// ANDed AFTER that clause, so they narrow the visible set and can never widen it.
 func (r *TicketsRepo) ListTickets(ctx context.Context, query dto.TicketQuery) ([]dto.TicketRecord, error) {
 	return r.queryTickets(ctx, query)
+}
+
+// CountTickets counts the tickets the query's predicate matches, PAGELESS: it is
+// the total the board's header renders (odd/tasks/internal-panel.md B4: "el
+// conteo que muestra el encabezado es el total del mismo predicado, no el de la
+// página"), not the size of a page.
+//
+// It is a second statement and not a `COUNT(*) OVER ()` column on the page read
+// because the two answer different questions (a page of rows versus one number)
+// and the count must also answer for a page far past the end, where the page read
+// returns nothing at all. What must NOT be a second copy is the PREDICATE: both
+// reads bind the same argument builders (ticketVisibilityArgs, ticketBoardArgs)
+// against the same ticketBoardFilters text, and the equality is pinned by
+// TestCountTicketsCountsTheSamePredicate — that is what keeps the header from
+// disagreeing with the rows under it.
+//
+// The RF8 narrowing is part of that shared predicate, so the count can never
+// reveal work the list would hide: a staff's header counts that staff's own view.
+func (r *TicketsRepo) CountTickets(ctx context.Context, query dto.TicketQuery) (int, error) {
+	if err := validateTicketFilters(query); err != nil {
+		return 0, err
+	}
+
+	statement := countTickets
+	args := append(ticketVisibilityArgs(query), ticketBoardArgs(query)...)
+	if query.ClientID != "" {
+		statement = countTicketsByClient
+		args = append([]any{query.ClientID}, ticketVisibilityArgs(query)...)
+	}
+
+	var total int
+	if err := r.db.QueryRowContext(ctx, statement, args...).Scan(&total); err != nil {
+		return 0, fmt.Errorf("repositorio de tickets: contar: %w", err)
+	}
+	return total, nil
 }
 
 // ListTicketsByClient returns the tickets of one client, most recently active
@@ -316,17 +427,29 @@ func (r *TicketsRepo) ListTicketsByClient(ctx context.Context, clientID string, 
 	})
 }
 
-// queryTickets runs the shared list statements, split by the same index seek
-// they always were. The visibility clause is BOUND, not built: the unrestricted
-// flag and the viewer id are placeholders, so no caller input shapes SQL text.
-func (r *TicketsRepo) queryTickets(ctx context.Context, query dto.TicketQuery) ([]dto.TicketRecord, error) {
-	if query.Limit <= 0 {
-		return nil, errors.New("repositorio de tickets: la lista requiere un límite positivo")
+// validateTicketFilters holds the invariants BOTH ticket reads share, so the page
+// and its count accept and refuse the same queries.
+//
+// The client view carries no board filters, and that is a refusal instead of a
+// silent ignore: a caller that asked for one area of one client would otherwise
+// read every area of that client while believing it had filtered. Failing closed
+// here keeps a wrong answer from being rendered as a right one.
+func validateTicketFilters(query dto.TicketQuery) error {
+	if query.ClientID != "" && (query.AreaID != "" || query.State != "" || query.AssignedTo != "" || query.UnassignedOnly) {
+		return errors.New("repositorio de tickets: los filtros del board no aplican a la vista de un cliente")
 	}
-	if query.Offset < 0 {
-		return nil, errors.New("repositorio de tickets: la lista requiere un desplazamiento no negativo")
-	}
+	return nil
+}
 
+// ticketVisibilityArgs is the argument list of the predicate every ticket read
+// shares, in the exact order the statements declare it: the closed flag and the
+// RF8 visibility (the flag and its viewer). ONE builder for the page and the count
+// is what makes "the same predicate" a fact instead of a promise (B4).
+//
+// The convention every optional clause here and in ticketBoardArgs follows is
+// "1 (or a non-empty value) means the clause is OFF": a filter that arrives empty
+// is bound as the value that makes its conjunct true, so it narrows nothing.
+func ticketVisibilityArgs(query dto.TicketQuery) []any {
 	includeClosedFlag := 0
 	if query.IncludeClosed {
 		includeClosedFlag = 1
@@ -337,23 +460,58 @@ func (r *TicketsRepo) queryTickets(ctx context.Context, query dto.TicketQuery) (
 		unrestrictedFlag = 1
 	}
 
+	return []any{includeClosedFlag, unrestrictedFlag, query.Visibility.ViewerID}
+}
+
+// ticketBoardArgs is the argument list ticketBoardFilters declares, in declaration
+// order: the area, the state and the two assignee shapes.
+//
+// anyAssigneeFlag is the "clause is off" form of the unassigned clause: it is 1
+// unless the caller asked for the unassigned pool, which is the same polarity the
+// visibility flags use. Both assignee clauses therefore read the same query from
+// two directions without a second dialect of SQL per combination.
+func ticketBoardArgs(query dto.TicketQuery) []any {
+	anyAssigneeFlag := 1
+	if query.UnassignedOnly {
+		anyAssigneeFlag = 0
+	}
+
+	return []any{
+		query.AreaID, query.AreaID,
+		query.State, query.State,
+		anyAssigneeFlag, query.AssignedTo, query.AssignedTo,
+	}
+}
+
+// queryTickets runs the shared list statements, split by the same index seek
+// they always were. The visibility clause is BOUND, not built: the unrestricted
+// flag and the viewer id are placeholders, so no caller input shapes SQL text. The
+// board filters are bound the same way and ANDed after it, so they narrow the
+// visible set and can never widen it.
+func (r *TicketsRepo) queryTickets(ctx context.Context, query dto.TicketQuery) ([]dto.TicketRecord, error) {
+	if err := validateTicketFilters(query); err != nil {
+		return nil, err
+	}
+	if query.Limit <= 0 {
+		return nil, errors.New("repositorio de tickets: la lista requiere un límite positivo")
+	}
+	if query.Offset < 0 {
+		return nil, errors.New("repositorio de tickets: la lista requiere un desplazamiento no negativo")
+	}
+
 	var (
 		rows *sql.Rows
 		err  error
 	)
 	if query.ClientID == "" {
-		rows, err = r.db.QueryContext(ctx, selectTickets,
-			includeClosedFlag,
-			unrestrictedFlag, query.Visibility.ViewerID,
-			query.Limit, query.Offset,
-		)
+		args := append(ticketVisibilityArgs(query), ticketBoardArgs(query)...)
+		rows, err = r.db.QueryContext(ctx, selectTickets, append(args, query.Limit, query.Offset)...)
 	} else {
-		rows, err = r.db.QueryContext(ctx, selectTicketsByClient,
-			query.ClientID,
-			includeClosedFlag,
-			unrestrictedFlag, query.Visibility.ViewerID,
-			query.Limit, query.Offset,
-		)
+		// The client statement declares no board filters (see
+		// validateTicketFilters): its argument list is the client id, the shared
+		// visibility predicate and the page, in that order.
+		args := append([]any{query.ClientID}, ticketVisibilityArgs(query)...)
+		rows, err = r.db.QueryContext(ctx, selectTicketsByClient, append(args, query.Limit, query.Offset)...)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("repositorio de tickets: listar: %w", err)
@@ -573,6 +731,108 @@ func (r *TicketsRepo) AddTicketNote(ctx context.Context, note dto.TicketNoteAppe
 	return record, true, nil
 }
 
+// TakeTicket applies the self-assignment of RF9 and appends the event that audits
+// it, both inside one transaction guarded by the ticket still being unassigned
+// (usecase.TakeTicket).
+//
+// The guard is decided by the database: RowsAffected = 0 means the ticket is gone
+// or somebody else assigned it first, and in that case NOTHING is written — no
+// assignment and no event — because a transaction that touched a row it did not
+// change would audit an assignment that never happened. The use case owns the
+// Spanish rejection.
+func (r *TicketsRepo) TakeTicket(ctx context.Context, assignment dto.TicketAssignment) (bool, error) {
+	return r.assignGuarded(ctx, takeUnassignedTicket, assignment, "tomar el ticket")
+}
+
+// AssignTicket applies the assignment an owner/admin chose and appends its event
+// inside one transaction, reporting whether the ticket existed
+// (usecase.AssignTicket).
+//
+// Unlike the take, the statement carries no assignment predicate: reassigning a
+// ticket somebody already holds is a legitimate action of the role that performs it,
+// and the write stays guarded by the ticket's own existence.
+func (r *TicketsRepo) AssignTicket(ctx context.Context, assignment dto.TicketAssignment) (bool, error) {
+	return r.assignGuarded(ctx, assignTicketTo, assignment, "asignar el ticket")
+}
+
+// assignGuarded is the one shape both assignment writes share: run the guarded
+// statement and, only when it matched, append the event that audits it in the same
+// transaction. The statement is a package constant (never built from input) and it is
+// the only difference between the two callers, which is what keeps "take" and
+// "assign" from drifting into two dialects of the same write.
+func (r *TicketsRepo) assignGuarded(ctx context.Context, statement string, assignment dto.TicketAssignment, what string) (bool, error) {
+	if err := validateAssignment(assignment); err != nil {
+		return false, err
+	}
+	payload, err := eventPayload(assignment.Event.Payload)
+	if err != nil {
+		return false, err
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("repositorio de tickets: abrir la asignación: %w", err)
+	}
+	// The deferred rollback is the leak guard and the atomicity of a failed write: if
+	// the event insert fails, the assignment above it is discarded with the
+	// transaction.
+	defer func() { _ = tx.Rollback() }()
+
+	result, err := tx.ExecContext(ctx, statement, assignment.AssigneeID, assignment.At, assignment.TicketID)
+	if err != nil {
+		return false, fmt.Errorf("repositorio de tickets: %s: %w", what, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("repositorio de tickets: confirmar la asignación: %w", err)
+	}
+	if affected == 0 {
+		// The guard refused (somebody took it first) or no row carries the id: either
+		// way nothing was written, so there is nothing to audit.
+		return false, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, insertTicketEvent,
+		assignment.TicketID,
+		assignment.Event.Actor,
+		assignment.Event.Kind,
+		payload,
+	); err != nil {
+		return false, fmt.Errorf("repositorio de tickets: insertar el evento de la asignación: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("repositorio de tickets: confirmar la asignación: %w", err)
+	}
+	return true, nil
+}
+
+// AccountEligibility reports what an assignment needs to know about accounts row
+// accountID (usecase.TicketAssigneeDirectory): whether it exists, the role it carries
+// verbatim and whether it is active.
+//
+// is_active is mapped strictly — only the stored 1 means enabled — so a value the
+// schema forbids but a hand-edited file could carry fails closed into "deactivated"
+// instead of being read as a grant. The role is NOT interpreted here (the adapter maps
+// no authorization): the use case asks auth.Role.IsInternal about it.
+func (r *TicketsRepo) AccountEligibility(ctx context.Context, accountID string) (dto.AccountEligibility, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return dto.AccountEligibility{}, errors.New("repositorio de tickets: se requiere el id de la cuenta destino")
+	}
+
+	var (
+		role   string
+		active int
+	)
+	if err := r.db.QueryRowContext(ctx, accountEligibility, accountID).Scan(&role, &active); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return dto.AccountEligibility{}, nil
+		}
+		return dto.AccountEligibility{}, fmt.Errorf("repositorio de tickets: verificar la cuenta destino: %w", err)
+	}
+	return dto.AccountEligibility{Exists: true, Role: role, Enabled: active == 1}, nil
+}
+
 // TouchTicket records activity on the ticket and reports whether the row existed.
 func (r *TicketsRepo) TouchTicket(ctx context.Context, id string) (bool, error) {
 	if id == "" {
@@ -723,6 +983,33 @@ func validateTransition(transition dto.TicketTransition) error {
 		Actor:    transition.Event.Actor,
 		Kind:     transition.Event.Kind,
 		Payload:  transition.Event.Payload,
+	})
+}
+
+// validateAssignment rejects an assignment that cannot be written before a
+// transaction exists.
+//
+// The guards differ per operation (the take requires an unassigned ticket, the
+// assignment only a real one) and live in the statements; what both need is the same
+// complete row, so this is the shape check they share.
+func validateAssignment(assignment dto.TicketAssignment) error {
+	if assignment.TicketID == "" {
+		return errors.New("repositorio de tickets: la asignación no tiene ticket")
+	}
+	if strings.TrimSpace(assignment.AssigneeID) == "" {
+		return errors.New("repositorio de tickets: la asignación no tiene cuenta destino")
+	}
+	if assignment.At == "" {
+		return errors.New("repositorio de tickets: la asignación requiere el instante de la operación")
+	}
+	if err := validateInstant("la asignación", assignment.At); err != nil {
+		return err
+	}
+	return validateNewEvent(dto.NewTicketEvent{
+		TicketID: assignment.TicketID,
+		Actor:    assignment.Event.Actor,
+		Kind:     assignment.Event.Kind,
+		Payload:  assignment.Event.Payload,
 	})
 }
 

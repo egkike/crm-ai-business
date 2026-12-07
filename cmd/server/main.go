@@ -509,6 +509,28 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+
+	// The board of tickets (F4 T4, B1-B8): the four actions, the detail that owes B6's
+	// confirmation flag, and the two reads the document needs. The three ticket use cases the
+	// board shares with the MCP surface (list, note, transition) are already wired above and
+	// serve both transports: they are the same decisions, reached from two adapters.
+	//
+	// The assignment reuses the ticket adapter as its account directory — the same three facts
+	// the assignment precondition reads (exists, role, active) — and the take reads the area
+	// membership of the same areas adapter RF8 uses. A second adapter for either question would
+	// be a second dialect of one read.
+	takeTicket, err := usecase.NewTakeTicket(ticketsRepo, areas)
+	if err != nil {
+		return app{}, err
+	}
+	assignTicket, err := usecase.NewAssignTicket(ticketsRepo, ticketsRepo)
+	if err != nil {
+		return app{}, err
+	}
+	getBoardTicket, err := usecase.NewGetBoardTicket(ticketsRepo, workflows)
+	if err != nil {
+		return app{}, err
+	}
 	// The compiled design layer, embedded in the binary. A tree without a build is a valid
 	// development state (documents render without a stylesheet); an AMBIGUOUS asset set —
 	// more than one CSS bundle, which is a half-published dist — refuses the start here.
@@ -521,6 +543,20 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 		Login:    login,
 		Lockout:  lockout,
 		Assets:   web.Assets{Files: assetTree, Stylesheet: stylesheet},
+		// The board (F4 T4). Every one of its eight ports is required: a panel missing one
+		// refuses to start here instead of failing on the first form submission.
+		Board: &web.BoardDependencies{
+			List:       listTickets,
+			Detail:     getBoardTicket,
+			Transition: transitionTicket,
+			Comment:    addTicketNote,
+			Take:       takeTicket,
+			Assign:     assignTicket,
+			// The panel's identity read: a session carries the account id, never a role, so the
+			// role of a panel request is read from the rows on every request (RF13).
+			Accounts: ticketsRepo,
+			Areas:    areas,
+		},
 	})
 	if err != nil {
 		return app{}, err

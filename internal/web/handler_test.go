@@ -107,6 +107,10 @@ func buildPanel(t *testing.T, sessions *stubSessions, assets Assets) *Handler {
 		Login:    stubLogin{},
 		Lockout:  stubLockout{},
 		Assets:   assets,
+		// The board is part of every panel from F4 T4 on (B1: `/` IS the board). The zero-value
+		// wiring lives beside its own suite in board_test.go, so a transport test that does not
+		// script it gets an empty board and actions that answer their zero value.
+		Board: panelBoardFakes(),
 	})
 	if err != nil {
 		t.Fatalf("NewHandler() = %v", err)
@@ -340,13 +344,17 @@ func TestDocumentRoutes(t *testing.T) {
 		}
 	})
 
-	t.Run("raíz con sesión es un documento", func(t *testing.T) {
+	t.Run("raíz con sesión es el board", func(t *testing.T) {
 		rec := get(panel, "/", "127.0.0.1:3002", authenticated())
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET / con sesión = %d, se espera 200", rec.Code)
 		}
-		if !strings.Contains(rec.Body.String(), "Tu sesión está activa") {
-			t.Fatalf("el documento no dice que la sesión está activa")
+		// B1: `/` IS the board from F4 T4 on; the provisional session page it replaced is gone.
+		if !strings.Contains(rec.Body.String(), "board-table") {
+			t.Fatalf("el documento de / no es el board")
+		}
+		if strings.Contains(rec.Body.String(), "Tu sesión está activa") {
+			t.Fatalf("el documento de / sigue siendo la página mínima de sesión")
 		}
 		if got := rec.Header().Get("Content-Type"); got != "text/html; charset=utf-8" {
 			t.Fatalf("Content-Type = %q", got)
@@ -642,7 +650,12 @@ func TestStoreFailureIsNotALogout(t *testing.T) {
 // TestNewHandlerRefusesIncompleteWiring pins C8 item 7's fail-closed composition: the pieces
 // S-C2 will call must be present now, and a nil is a startup error, never a panic later.
 func TestNewHandlerRefusesIncompleteWiring(t *testing.T) {
-	complete := Dependencies{Sessions: &stubSessions{}, Login: stubLogin{}, Lockout: stubLockout{}}
+	complete := Dependencies{
+		Sessions: &stubSessions{},
+		Login:    stubLogin{},
+		Lockout:  stubLockout{},
+		Board:    panelBoardFakes(),
+	}
 
 	cases := []struct {
 		name   string

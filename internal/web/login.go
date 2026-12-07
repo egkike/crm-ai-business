@@ -93,7 +93,12 @@ func (h *Handler) renderLoginPage(w http.ResponseWriter, r *http.Request, sessio
 		return
 	}
 
-	h.render(w, http.StatusOK, templateLogin, h.loginPage(csrfValue))
+	// B5's one-shot flash (C3's expired session) is taken before rendering: its deletion header
+	// must travel in the response that shows it.
+	flash, _ := takeFlash(w, r)
+	page := h.loginPage(csrfValue)
+	page.Flash = flash.sentence()
+	h.render(w, http.StatusOK, templateLogin, page)
 }
 
 // submitLogin is POST /login: C6's token, then C4's sequence, then the state of C3.

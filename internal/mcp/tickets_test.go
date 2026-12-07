@@ -168,6 +168,18 @@ func (f *fakeTicketStore) ListTickets(_ context.Context, query dto.TicketQuery) 
 	return f.page(query.ClientID, query.IncludeClosed, query.Visibility, query.Limit, query.Offset), nil
 }
 
+// CountTickets answers the panel board's header from the SAME predicate page()
+// applies: the double counts the page it would produce with an unbounded limit, so
+// its total can never disagree with the rows it returns (the inequality a
+// len(ListTickets()) header would introduce).
+func (f *fakeTicketStore) CountTickets(_ context.Context, query dto.TicketQuery) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	const unbounded = 1 << 20
+	return len(f.page(query.ClientID, query.IncludeClosed, query.Visibility, unbounded, 0)), nil
+}
+
 // page filters and sorts the stored tickets, assuming the caller holds the lock.
 func (f *fakeTicketStore) page(clientID string, includeClosed bool, visibility dto.TicketVisibility, limit, offset int) []dto.TicketRecord {
 	matches := make([]dto.TicketRecord, 0, len(f.tickets))
@@ -240,6 +252,19 @@ func (f *fakeTicketStore) ListTicketEvents(_ context.Context, ticketID string) (
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]dto.TicketEventRecord(nil), f.events[ticketID]...), nil
+}
+
+// TakeTicket and AssignTicket are the panel's assignment writes (F4 T4). They are
+// refused loudly instead of imitated because NO MCP tool performs them: the internal
+// panel is the only surface that takes or assigns a ticket, and a fake that answered
+// them here would suggest the tool contract has a write it does not have. The day a
+// tool does, this double fails and forces a faithful implementation.
+func (f *fakeTicketStore) TakeTicket(context.Context, dto.TicketAssignment) (bool, error) {
+	return false, errors.New("fakeTicketStore: tomar tickets no es una operación del transporte MCP")
+}
+
+func (f *fakeTicketStore) AssignTicket(context.Context, dto.TicketAssignment) (bool, error) {
+	return false, errors.New("fakeTicketStore: asignar tickets no es una operación del transporte MCP")
 }
 
 // fakeWorkflows is the domain.WorkflowConfigStore double of this package: the
