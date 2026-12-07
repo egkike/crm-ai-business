@@ -35,10 +35,11 @@
 | R3-5 (review-68f3ef68636ecdaa) | La tabla de hashes ilegibles duplica dos casos de `TestVerifyRejectsForeignParameters`; con dos suites separadas los bordes (vacío, campos de más, base64 roto, largos, cola truncada) pueden derivar | **Próxima unidad que toque `password_test.go`** — consolidar en una sola tabla sin perder ningún borde |
 | R4-001 (review-a66bc54473160a48) | Con la escalera como única regla, un atacante que falla una vez por ventana mantiene al identificador en denegación indefinida (RF13 prohíbe el lock-out permanente); las salidas son un login exitoso o el comando del operador, y hoy no hay handler que llame al gate | **T2** — al conectar el handler: emitir la alerta de `SustainedThrottle` y documentar la receta del operador en el README de instalación. Decisión del owner registrada en L15 |
 
-## Aceptados (38)
+## Aceptados (39)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
+| R1-transport-relies-on-unseen-usecase-authorization (review-c89517f6ea1d16b0) | El `POST /workflows` no tiene gate de rol en el transporte: la autoridad Owner-only vive en `usecase.SaveWorkflowConfig`, que el propio review no puede ver desde el candidato | **Aceptada — sigue la convención del panel**: `handleAssignTicket` (`internal/web/board.go`) tampoco gatea el rol en el transporte y deja la regla y la sentencia al caso de uso; el doble RBAC del repo se cumple donde importa (el caso de uso re-afirma). El comentario junto a la llamada lo dice, para que no se lea como un olvido |
 | R3-touch-cut-at-robustness (review-52a597e2f906a31d) | El test nuevo corta el registro del stub en `@` para extraer el instante; si el stub cambiara de formato, el fallo sería confuso en lugar de claro | **Aceptada** — el stub emite `hash@instant` por construcción; se revisa si el doble cambia de forma |
 | R3-head-logout-inherits-405 (review-7bc5802b0956a50f) | `HEAD /logout` hereda el 405 en español del `GET`: `serveHead` normaliza el método a GET y `/logout` es POST-only. Un cliente HEAD recibe el `Allow: POST` de C2 en vez de un 303 | **Aceptada**: HEAD no cambia estado y la respuesta declara el método permitido, así que informa en vez de engañar. Negociar HEAD-produce-el-303 exigiría una segunda semántica de sesión para un verbo que ningún navegador usa en un logout |
 | R3-loadclearrace (review-a66bc54473160a48) | `LockoutAdmin.Clear` lee el estado y después borra, en dos statements: un `RegisterLoginFailure` concurrente se borra junto con el resto (aceptable en un desbloqueo) pero el conteo reportado puede ser menor al que realmente se borró | **Aceptada como está** — el desbloqueo es del operador y el reporte es informativo; se documenta la ventana en el doc comment |
@@ -78,12 +79,13 @@
 | R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
 | loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | **Aceptado (verificado 2026-11-29)** — el servicio no tiene logger estructurado (no hay slog/zap; `log.Printf` es la convención); la condición del advisory («si el servicio usa uno») es falsa. Se revisita cuando exista una fachada de logging |
 
-## Cerrados (156)
+## Cerrados (157)
 
-### Fixed (145)
+### Fixed (146)
 
 | ID | Evidencia |
 |---|---|
+| R3-cover-save-mint-fallback (review-c89517f6ea1d16b0) | **Fixed — T5, slice S3b**: el fallback del guardado (si el almacén de avisos no puede mintear, la sentencia se renderiza en el documento de esa respuesta en vez de perderse en un 303 mudo) quedó pineado en la ruta: `TestWorkflowsSaveRendersTheConfirmationWhenTheFlashCannotBeMinted` (`internal/web/workflows_test.go`) inyecta `failingFlash`, exige 200 sin cookie de aviso, la frase en el cuerpo y exactamente un write |
 | R2-001 (review-69804dd8c025db50) | **Fixed — T5, slice S3a**: `showWorkflows` (`internal/web/workflows.go`) sale temprano cuando el listado de tipos falla con una sentencia semántica: renderiza el aviso SIN construir un selector desde un resultado cero y sin pedir la configuración. Pinned por `TestWorkflowsListLevelRejectionIsTheNoticeAndReadsNoConfig`: 200 con la sentencia del caso de uso y cero lecturas de config |
 | R2-002 (review-69804dd8c025db50) | **Fixed — T5, slice S3a**: las dos razones para omitir la lectura de la configuración quedaron en un solo local nombrado (`asksNoType`), así que agregar caminos de fallo en S3 no puede romper la intención en silencio |
 | R2-003 (review-69804dd8c025db50) | **Fixed — T5, slice S3a**: el comentario del campo `Workflow` en `internal/web/handler.go` remite a `WorkflowDependencies` (`internal/web/workflows.go`) en vez de repetir la razón de los puertos; un solo archivo tiene la justificación del wiring |

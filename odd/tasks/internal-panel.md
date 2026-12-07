@@ -1128,3 +1128,38 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   el commit anterior. Se registra el límite en vez de reescribir la historia.
 - **Siguiente**: S3b (JS mínimo mismo origen + agregar/quitar filas + crear un tipo nuevo), S4
   (detalle por ticket con `select` de transiciones).
+
+**L33 — El owner cambia la decisión: las filas se editan SIN JS, y el guardado rechazado ya no pierde lo tipeado** (2026-12-06)
+
+- **Pedido del owner, verbatim**: *"los estados de un tipo de ticket no deberían estar en alguna
+  tabla de la db? o esto no se tuvo en cuenta en el diseño de la db?"* — respondido con el DDL:
+  `ticket_states` (`internal/db/schema.go:820`), `ticket_transitions` (`:846`) y `ticket_types`
+  (`:624`). Las filas del editor SON esas filas, y `UpsertConfig` las reescribe en una transacción.
+- **Decisión del owner, verbatim**: *"B (recomendada): sin JS por ahora"*. Supersede el «script
+  mínimo» que L32 registraba para agregar/quitar filas. Motivo medido: el CSP del panel es
+  `script-src 'self'` sin inline (`internal/web/middleware.go:25`), así que el JS exigía un archivo
+  propio servido same-origin Y renumerar los índices de los checkboxes en el cliente — lógica que
+  ningún test de Go cubre y que, si se equivoca, guarda un aviso en el estado equivocado sin mostrar
+  error. Contra eso, un round-trip en un panel de loopback no se percibe.
+- **S3b entregado** — el editor se edita sin una línea de JS: `POST /workflows` despacha por un campo
+  oculto `accion` (`guardar`, `agregar_estado`, `agregar_transicion`, `quitar_estado:<fila>`,
+  `quitar_transicion:<fila>`); los tres caminos de re-render reconstruyen la página desde lo ENVIADO
+  con un lector permisivo (deadline inválido, nombre en blanco y la fila vacía se conservan), agregan
+  o quitan una fila y no guardan nada. Un guardado rechazado —forma o `*domain.SemanticError`,
+  incluida la negativa Owner-only del admin— responde 200 con las filas y la sentencia en `.Alert`:
+  **la limitación declarada de S3a quedó cerrada**. El 303 con aviso queda sólo para el guardado
+  exitoso.
+- **Dos correcciones del worker sobre el brief, aceptadas**: (1) un `<button>` lleva un solo par
+  nombre/valor, así que la fila viaja en el propio valor (`quitar_estado:3`); el servidor acepta
+  además la forma de dos campos (`accion` + `fila`), pinned por test; (2) el formulario lleva un botón
+  submit `hidden` primero en el árbol, porque sin él un Enter en un campo disparaba el primer
+  `quitar` y borraba una fila en silencio.
+- **Cerrados en ese commit**: `R3-cover-save-mint-fallback` (test del fallback de mint en
+  `/workflows`) y la observación del verificador sobre el par CSRF desparejado en esa ruta.
+  `R1-transport-relies-on-unseen-usecase-authorization` queda **aceptado** con el precedente de
+  `handleAssignTicket`, y el comentario junto a la llamada lo explica.
+- **Tamaño de S3b**: ~1071 líneas (439 `workflows.go`, ~700 de tests, 46 de plantilla). Misma regla:
+  se registra en vez de reescribir la historia.
+- **Pendiente de decisión del owner**: crear un tipo de ticket NUEVO desde el panel — RF6 lo pide,
+  el issue #188 sólo cubre editar uno existente (hoy `tipo` viaja oculto).
+- **Siguiente**: S4 (detalle por ticket con `select` de transiciones).

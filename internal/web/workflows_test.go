@@ -16,10 +16,10 @@ import (
 	"github.com/egkike/crm-ai-business/internal/domain"
 )
 
-// This file is the workflow editor (odd/tasks/internal-panel.md, T5 S2 + S3a) as the TRANSPORT
-// sees it: the route and its methods, the roles the document admits, the selector, the read-only
-// tables, the editable form and the save, and the ways a read or a write can fail (the use case's
-// sentence, the form that cannot be read, or the store).
+// This file is the workflow editor (odd/tasks/internal-panel.md, T5 S2 + S3a + S3b) as the
+// TRANSPORT sees it: the route and its methods, the roles the document admits, the selector, the
+// read-only tables, the editable form with its add/remove row controls, and the ways a read or a
+// write can fail (the use case's sentence, the form that cannot be read, or the store).
 //
 // Everything here goes through httptest against DOUBLES. No SQLite is opened and no use case of
 // the application layer runs: those decisions have their own suites. What the doubles model is
@@ -187,13 +187,14 @@ func buildWorkflowPanel(t *testing.T, workflow *WorkflowDependencies, role auth.
 	return buildWorkflowPanelFor(t, signedIn(t), workflow, role)
 }
 
-// workflowSaveForm is the editor's form as a browser submits it: the scalar fields, one entry per
-// row of each table and — deliberately — the trailing blank row of each that the document always
-// renders. The checkboxes carry the row INDEX of the row they mark, because an unchecked box is
-// not submitted at all.
+// workflowSaveForm is the editor's form as a browser submits it: the action its save button
+// carries, the scalar fields, one entry per row of each table and — deliberately — the trailing
+// blank row of each that the document always renders. The checkboxes carry the row INDEX of the
+// row they mark, because an unchecked box is not submitted at all.
 func workflowSaveForm() url.Values {
 	form := url.Values{}
 	form.Set(formFieldCSRF, testCSRFToken)
+	form.Set(formWorkflowAction, actionSaveWorkflow)
 	form.Set(queryWorkflowType, "consulta")
 	form.Set(formWorkflowArea, "Ventas")
 	form.Set(formWorkflowInitial, "nuevo")
@@ -374,6 +375,15 @@ func TestWorkflowsRendersTheEditorFormForTheOwner(t *testing.T) {
 		`name="trans_rol" type="text" value="admin"`,
 		`name="trans_round_robin" type="checkbox" value="1" checked`,
 		"Guardar la configuración",
+		// S3b: los botones de fila son submits comunes, sin una línea de JS.
+		`name="accion" value="guardar"`,
+		`name="accion" value="agregar_estado"`,
+		`name="accion" value="agregar_transicion"`,
+		`name="accion" value="quitar_estado:0"`,
+		`name="accion" value="quitar_estado:2"`, // la fila vacía también se puede quitar
+		`name="accion" value="quitar_transicion:1"`,
+		"+ agregar estado",
+		"+ agregar transición",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("el formulario del Owner no contiene %q; el cuerpo es\n%s", want, body)
@@ -697,8 +707,13 @@ func TestWorkflowsSaveParksTheConfirmationAndTheDocumentShowsItOnce(t *testing.T
 // TestWorkflowsSaveRefusedByTheUseCaseWritesNothing pins the write gate the L32 decision fixes:
 // the panel carries NO second role gate, so an admin's POST reaches the use case and it is the
 // USE CASE's own sentence — "solo el Owner puede configurar los workflows del negocio." — that
-// comes back, as B1's 303 plus flash. Nothing was written, and the document says so in the use
-// case's words, not in a copy of them authored here.
+// comes back. Nothing was written, and the document says so in the use case's words, not in a
+// copy of them authored here.
+//
+// S3b moved the ANSWER, not the gate: a rejection is a 200 that renders the submitted rows around
+// that sentence (a 303 with a flash discarded everything the person typed). The rows it renders
+// come from the FORM, never from a second read, and because the caller is not the Owner the page
+// shows them as read-only tables — rendering is not authorizing.
 func TestWorkflowsSaveRefusedByTheUseCaseWritesNothing(t *testing.T) {
 	workflow, _, config, save := scriptedWorkflow()
 	config.result = workflowConsulta()
@@ -712,26 +727,38 @@ func TestWorkflowsSaveRefusedByTheUseCaseWritesNothing(t *testing.T) {
 
 	rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), workflowSaveForm())
 
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("POST %s como admin = %d, se espera el 303 del rechazo", pathWorkflows, rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST %s como admin = %d, se espera el 200 con las filas y la sentencia", pathWorkflows, rec.Code)
 	}
-	if got, want := rec.Header().Get("Location"), "/workflows?tipo=consulta"; got != want {
-		t.Fatalf("Location = %q, se espera %q", got, want)
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("el rechazo redirigió a %q: eso descarta lo que la persona tipeó", got)
 	}
 	if len(save.written) != 0 {
 		t.Fatalf("el rechazo escribió: %v", save.written)
 	}
-	cookie := responseCookie(t, rec, flashCookieName)
-	if cookie == nil {
-		t.Fatal("el rechazo del caso de uso no dejó su sentencia en el aviso")
+	if len(config.types) != 0 {
+		t.Fatalf("la página del rechazo leyó la configuración del almacén en vez de las filas enviadas: %v", config.types)
 	}
 
-	shown := get(panel, pathWorkflows+"?tipo=consulta", "127.0.0.1:3002", map[string]string{
-		sessionCookieName: "cookie-token",
-		flashCookieName:   cookie.Value,
-	})
-	if !strings.Contains(shown.Body.String(), "solo el Owner puede configurar los workflows del negocio.") {
-		t.Fatalf("el documento no muestra la sentencia del caso de uso; el cuerpo es\n%s", shown.Body.String())
+	body := rec.Body.String()
+	if !strings.Contains(body, "solo el Owner puede configurar los workflows del negocio.") {
+		t.Fatalf("el documento no muestra la sentencia del caso de uso; el cuerpo es\n%s", body)
+	}
+	// Las filas que la persona envió vuelven, en las tablas de solo lectura que le corresponden.
+	for _, want := range []string{"nuevo", "atendido", "staff", "round-robin", "Ventas"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("la página del rechazo no conserva %q; el cuerpo es\n%s", want, body)
+		}
+	}
+	// El admin sigue sin formulario: lo que se renderiza depende del rol, y lo que se escribe
+	// sigue dependiendo del caso de uso.
+	for _, forbidden := range []string{`method="post"`, `name="csrf"`} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("el admin recibió el formulario del Owner (%q) en el rechazo; el cuerpo es\n%s", forbidden, body)
+		}
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+		t.Fatalf("un rechazo aparcó un aviso: la sentencia ya no viaja por redirect (`%s`)", cookie.Value)
 	}
 }
 
@@ -753,6 +780,14 @@ func TestWorkflowsSaveRequiresTheCSRF(t *testing.T) {
 			name:    "sin la cookie",
 			mutate:  func(url.Values) {},
 			cookies: authenticated(),
+		},
+		{
+			// La observación del verificador de S3a: el par DESIGUAL — el campo está y no
+			// coincide con la cookie — es un 403 como el que no trae campo, y no toca ningún caso
+			// de uso.
+			name:    "el campo no coincide con la cookie",
+			mutate:  func(form url.Values) { form.Set(formFieldCSRF, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") },
+			cookies: boardCookies(),
 		},
 	}
 
@@ -803,8 +838,14 @@ func TestWorkflowsSaveWithoutASessionAnswersTheLogin(t *testing.T) {
 // TestWorkflowsSaveRefusesAFormItCannotRead pins the FOUR things this transport decides before any
 // use case runs, one Spanish sentence each: a repeated column that does not line up, a deadline
 // that is not hours, and a list over the domain's caps. Nothing reaches the use case, so nothing
-// is written, and the refusal travels as B1's 303 plus flash like every other refusal of the
-// panel.
+// is written.
+//
+// S3b changed the ANSWER of every one of them: the page comes back (200) with the sentence AND the
+// rows the person submitted, because a 303 with a flash threw their work away. The rows are
+// rebuilt LENIENTLY, so a deadline the save rejects comes back as it was typed. The two shapes
+// that leave nothing to rebuild — a checkbox naming a row the table does not have, and a table
+// beyond the cap that may not be echoed — render the sentence without a table, and the bound is
+// pinned here too: no page ever renders more rows than the domain allows plus the blank one.
 func TestWorkflowsSaveRefusesAFormItCannotRead(t *testing.T) {
 	manyStates := func(count int) func(url.Values) {
 		return func(form url.Values) {
@@ -835,54 +876,68 @@ func TestWorkflowsSaveRefusesAFormItCannotRead(t *testing.T) {
 	}
 
 	cases := []struct {
-		name     string
-		mutate   func(url.Values)
-		sentence string
+		name      string
+		mutate    func(url.Values)
+		sentence  string
+		keepsRows bool
+		echoes    []string
 	}{
 		{
 			name: "una fila de estados sin su deadline",
 			mutate: func(form url.Values) {
 				form[formStateDeadline] = []string{"48"}
 			},
-			sentence: msgWorkflowStateFieldsMisaligned,
+			sentence:  msgWorkflowStateFieldsMisaligned,
+			keepsRows: true,
+			// La fila que sí traía deadline vuelve tal cual; las otras dos, con la celda vacía.
+			echoes: []string{`value="nuevo"`, `value="48"`},
 		},
 		{
 			name: "un deadline que no es un número",
 			mutate: func(form url.Values) {
 				form[formStateDeadline] = []string{"cuarenta", "", ""}
 			},
-			sentence: msgWorkflowDeadlineInvalid,
+			sentence:  msgWorkflowDeadlineInvalid,
+			keepsRows: true,
+			echoes:    []string{`value="cuarenta"`}, // el tipeo vuelve intacto: nadie lo normalizó
 		},
 		{
 			name: "un deadline negativo",
 			mutate: func(form url.Values) {
 				form[formStateDeadline] = []string{"-3", "", ""}
 			},
-			sentence: msgWorkflowDeadlineInvalid,
+			sentence:  msgWorkflowDeadlineInvalid,
+			keepsRows: true,
+			echoes:    []string{`value="-3"`},
 		},
 		{
 			name: "una fila de transiciones sin su rol",
 			mutate: func(form url.Values) {
 				form[formTransitionRole] = []string{"staff"}
 			},
-			sentence: msgWorkflowTransitionFieldsMisaligned,
+			sentence:  msgWorkflowTransitionFieldsMisaligned,
+			keepsRows: true,
+			echoes:    []string{`name="trans_desde" type="text" value="nuevo"`},
 		},
 		{
 			name: "un checkbox de una fila que no existe",
 			mutate: func(form url.Values) {
 				form[formStateOnEnter] = []string{"9"}
 			},
-			sentence: msgWorkflowStateFieldsMisaligned,
+			sentence:  msgWorkflowStateFieldsMisaligned,
+			keepsRows: false,
 		},
 		{
-			name:     "más estados que el tope del dominio",
-			mutate:   manyStates(domain.MaxWorkflowStates + 1),
-			sentence: fmt.Sprintf("el workflow declara más estados de los que el panel acepta (máximo %d).", domain.MaxWorkflowStates),
+			name:      "más estados que el tope del dominio",
+			mutate:    manyStates(domain.MaxWorkflowStates + 1),
+			sentence:  fmt.Sprintf("el workflow declara más estados de los que el panel acepta (máximo %d).", domain.MaxWorkflowStates),
+			keepsRows: true, // el tope del panel es el del dominio + la fila en blanco
 		},
 		{
-			name:     "más transiciones que el tope del dominio",
-			mutate:   manyTransitions(domain.MaxWorkflowTransitions + 1),
-			sentence: fmt.Sprintf("el workflow declara más transiciones de las que el panel acepta (máximo %d).", domain.MaxWorkflowTransitions),
+			name:      "más transiciones que el tope del dominio",
+			mutate:    manyTransitions(domain.MaxWorkflowTransitions + 1),
+			sentence:  fmt.Sprintf("el workflow declara más transiciones de las que el panel acepta (máximo %d).", domain.MaxWorkflowTransitions),
+			keepsRows: true,
 		},
 	}
 
@@ -897,23 +952,37 @@ func TestWorkflowsSaveRefusesAFormItCannotRead(t *testing.T) {
 
 			rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
 
-			if rec.Code != http.StatusSeeOther {
-				t.Fatalf("POST %s = %d, se espera el 303 del rechazo", pathWorkflows, rec.Code)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST %s = %d, se espera el 200 con las filas y la sentencia", pathWorkflows, rec.Code)
+			}
+			if got := rec.Header().Get("Location"); got != "" {
+				t.Fatalf("el rechazo redirigió a %q: eso descarta lo que la persona tipeó", got)
 			}
 			if len(save.inputs) != 0 || len(save.written) != 0 {
 				t.Fatalf("un formulario ilegible alcanzó el guardado: %v", save.inputs)
 			}
-			cookie := responseCookie(t, rec, flashCookieName)
-			if cookie == nil {
-				t.Fatal("el rechazo del formulario no dejó su sentencia en el aviso")
-			}
 
-			shown := get(panel, pathWorkflows+"?tipo=consulta", "127.0.0.1:3002", map[string]string{
-				sessionCookieName: "cookie-token",
-				flashCookieName:   cookie.Value,
-			})
-			if !strings.Contains(shown.Body.String(), html.EscapeString(tc.sentence)) {
-				t.Fatalf("el aviso no es %q; el cuerpo es\n%s", tc.sentence, shown.Body.String())
+			body := rec.Body.String()
+			if !strings.Contains(body, html.EscapeString(tc.sentence)) {
+				t.Fatalf("la página no dice %q; el cuerpo es\n%s", tc.sentence, body)
+			}
+			for _, want := range tc.echoes {
+				if !strings.Contains(body, want) {
+					t.Fatalf("la página del rechazo no conserva %q; el cuerpo es\n%s", want, body)
+				}
+			}
+			if got := strings.Count(body, `name="estado_nombre"`) > 0; got != tc.keepsRows {
+				t.Fatalf("la página conservó las filas = %v, se espera %v; el cuerpo es\n%s", got, tc.keepsRows, body)
+			}
+			// El tope: ninguna respuesta ecoa más filas de las que el panel acepta.
+			if got := strings.Count(body, `name="estado_nombre"`); got > maxWorkflowFormStates {
+				t.Fatalf("la página reconstruyó %d filas de estado, el tope es %d", got, maxWorkflowFormStates)
+			}
+			if got := strings.Count(body, `name="trans_desde"`); got > maxWorkflowFormTransitions {
+				t.Fatalf("la página reconstruyó %d filas de transición, el tope es %d", got, maxWorkflowFormTransitions)
+			}
+			if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+				t.Fatalf("el rechazo del formulario aparcó un aviso: %+v", cookie)
 			}
 		})
 	}
@@ -940,6 +1009,538 @@ func TestWorkflowsSaveStoreFailureIs500(t *testing.T) {
 	}
 	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
 		t.Fatalf("un 500 aparcó un aviso: %+v", cookie)
+	}
+}
+
+// --- the row controls (S3b) ------------------------------------------------
+
+// TestWorkflowsSaveRendersTheConfirmationWhenTheFlashCannotBeMinted pins the S3a rider
+// R3-cover-save-mint-fallback (review-c89517f6ea1d16b0): the save already WROTE, so a document that
+// cannot carry the confirmation would tell the person their save produced nothing. The sentence is
+// rendered on the response instead of being redirected away, and the write is not repeated.
+func TestWorkflowsSaveRendersTheConfirmationWhenTheFlashCannotBeMinted(t *testing.T) {
+	workflow, _, config, save := scriptedWorkflow()
+	config.result = workflowConsulta()
+	save.result = dto.WorkflowConfigResult{Config: domain.WorkflowConfig{TypeName: "consulta"}}
+	panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+	panel.flash = failingFlash{}
+
+	rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), workflowSaveForm())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST con el aviso imposible de emitir = %d, se espera 200 con la frase", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("sin poder aparcar la frase se redirigió a %q: la confirmación se pierde", got)
+	}
+	if len(save.written) != 1 {
+		t.Fatalf("escrituras = %d, se espera 1: la operación ya pasó y no se repite", len(save.written))
+	}
+	if !strings.Contains(rec.Body.String(), msgOperationDone) {
+		t.Fatalf("el documento no lleva la frase %q; el cuerpo es\n%s", msgOperationDone, rec.Body.String())
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+		t.Fatalf("se aparcó un aviso que no se pudo emitir: %+v", cookie)
+	}
+}
+
+// TestWorkflowsEditorAddsAStateRowWithoutSaving pins `+ agregar estado`: an ordinary submission
+// that rebuilds the page from what the person typed and adds ONE blank row. Nothing is saved and
+// no configuration is read (the page shows the submission, not the store), every typed value comes
+// back in its own row — including a deadline the save would REJECT, which is the whole point of a
+// lenient reading — and each checkbox still marks the row it belonged to.
+func TestWorkflowsEditorAddsAStateRowWithoutSaving(t *testing.T) {
+	workflow, types, config, save := scriptedWorkflow()
+	panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+	form := workflowSaveForm()
+	form.Set(formWorkflowAction, actionAddWorkflowState)
+	// La fila que la persona estaba llenando, con un deadline que el guardado rechazaría y una
+	// marca en su casilla de salida.
+	form[formStateName][2] = "en curso"
+	form[formStateDeadline][2] = "abc"
+	form[formStateOnExit] = []string{"2"}
+
+	rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST accion=%s = %d, se espera 200 con la tabla reconstruida", actionAddWorkflowState, rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("agregar una fila redirigió a %q: perdería lo tipeado", got)
+	}
+	if len(save.inputs) != 0 || len(save.written) != 0 {
+		t.Fatalf("agregar una fila guardó: %v", save.inputs)
+	}
+	if len(config.types) != 0 {
+		t.Fatalf("la página reconstruida leyó la configuración del almacén: %v", config.types)
+	}
+	if types.calls != 1 {
+		t.Fatalf("ListTicketTypes se llamó %d veces: el selector sigue en la página", types.calls)
+	}
+
+	body := rec.Body.String()
+	// Las filas que la persona vio (3) más la nueva, en blanco.
+	if got := strings.Count(body, `name="estado_nombre"`); got != 4 {
+		t.Fatalf("la tabla tiene %d filas de estado, se esperan 4 (3 enviadas + 1 nueva); el cuerpo es\n%s", got, body)
+	}
+	for _, want := range []string{
+		`name="estado_nombre" type="text" value="nuevo"`,
+		`name="estado_deadline" type="text" inputmode="numeric" value="48"`,
+		`name="estado_nombre" type="text" value="atendido"`,
+		`name="estado_nombre" type="text" value="en curso"`,
+		`name="estado_deadline" type="text" inputmode="numeric" value="abc"`,
+		`name="area" type="text" value="Ventas"`,
+		`name="inicial" type="text" value="nuevo"`,
+		// Cada casilla sigue marcando SU fila.
+		`name="estado_on_enter" type="checkbox" value="0" checked`,
+		`name="estado_on_exit" type="checkbox" value="2" checked`,
+		// La otra tabla cruza intacta.
+		`name="trans_desde" type="text" value="nuevo"`,
+		`name="trans_rol" type="text" value="admin"`,
+		`name="trans_round_robin" type="checkbox" value="1" checked`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("la página reconstruida no contiene %q; el cuerpo es\n%s", want, body)
+		}
+	}
+	if got := strings.Count(body, `name="trans_desde"`); got != 3 {
+		t.Fatalf("las transiciones cambiaron: %d filas, se esperan 3", got)
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+		t.Fatalf("agregar una fila aparcó un aviso: %+v", cookie)
+	}
+}
+
+// TestWorkflowsEditorAddsATransitionRowWithoutSaving is the same affordance on the other table:
+// one more transition row, every typed value kept, the states table untouched.
+func TestWorkflowsEditorAddsATransitionRowWithoutSaving(t *testing.T) {
+	workflow, _, _, save := scriptedWorkflow()
+	panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+	form := workflowSaveForm()
+	form.Set(formWorkflowAction, actionAddWorkflowTransition)
+	form[formTransitionRole][2] = "operador"
+
+	rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST accion=%s = %d, se espera 200 con la tabla reconstruida", actionAddWorkflowTransition, rec.Code)
+	}
+	if len(save.inputs) != 0 || len(save.written) != 0 {
+		t.Fatalf("agregar una transición guardó: %v", save.inputs)
+	}
+
+	body := rec.Body.String()
+	if got := strings.Count(body, `name="trans_desde"`); got != 4 {
+		t.Fatalf("la tabla tiene %d filas de transición, se esperan 4 (3 enviadas + 1 nueva); el cuerpo es\n%s", got, body)
+	}
+	for _, want := range []string{
+		`name="trans_desde" type="text" value="nuevo"`,
+		`name="trans_rol" type="text" value="staff"`,
+		`name="trans_rol" type="text" value="admin"`,
+		`name="trans_rol" type="text" value="operador"`,
+		`name="trans_round_robin" type="checkbox" value="1" checked`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("la página reconstruida no contiene %q; el cuerpo es\n%s", want, body)
+		}
+	}
+	// Los estados cruzan intactos: la misma tabla, las mismas tres filas.
+	if got := strings.Count(body, `name="estado_nombre"`); got != 3 {
+		t.Fatalf("los estados cambiaron: %d filas, se esperan 3", got)
+	}
+}
+
+// TestWorkflowsEditorRemovesAMiddleStateRowAndKeepsTheRestAligned pins the one thing a removal is
+// for: the row that was clicked goes and the rows around it keep their own content AND their own
+// marks. The checkbox of the third row (the row that was index 2) belongs to that row, so after
+// the removal it is the mark of index 1 — it must not travel to row 0, and the removed row's mark
+// must not survive on anybody.
+func TestWorkflowsEditorRemovesAMiddleStateRowAndKeepsTheRestAligned(t *testing.T) {
+	workflow, _, _, save := scriptedWorkflow()
+	panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+	form := workflowSaveForm()
+	form.Set(formWorkflowAction, actionRemoveWorkflowState+":1")
+	form[formStateName] = []string{"nuevo", "atendido", "otro", ""}
+	form[formStateDeadline] = []string{"48", "", "12", ""}
+	form[formStateOnEnter] = []string{"0"}
+	form[formStateOnExit] = []string{"2"}
+
+	rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST accion=%s = %d, se espera 200 con la tabla reconstruida", actionRemoveWorkflowState, rec.Code)
+	}
+	if len(save.inputs) != 0 || len(save.written) != 0 {
+		t.Fatalf("quitar una fila guardó: %v", save.inputs)
+	}
+
+	body := rec.Body.String()
+	if got := strings.Count(body, `name="estado_nombre"`); got != 3 {
+		t.Fatalf("la tabla tiene %d filas de estado, se esperan 3 (4 enviadas − 1 quitada); el cuerpo es\n%s", got, body)
+	}
+	if strings.Contains(body, `name="estado_nombre" type="text" value="atendido"`) {
+		t.Fatalf("la fila quitada sigue en la tabla; el cuerpo es\n%s", body)
+	}
+	for _, want := range []string{
+		`name="estado_nombre" type="text" value="nuevo"`,
+		`name="estado_nombre" type="text" value="otro"`,
+		`name="estado_deadline" type="text" inputmode="numeric" value="12"`,
+		// La marca de la fila 0 se queda en la fila 0.
+		`name="estado_on_enter" type="checkbox" value="0" checked`,
+		// La marca que era de la fila 2 ahora pertenece a la fila 1: la fila se movió con ella.
+		`name="estado_on_exit" type="checkbox" value="1" checked`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("la tabla reconstruida no contiene %q; el cuerpo es\n%s", want, body)
+		}
+	}
+	// Ni la marca de salida viajó a la fila 0, ni la que se fue sobrevivió en la fila nueva.
+	for _, forbidden := range []string{
+		`name="estado_on_exit" type="checkbox" value="0" checked`,
+		`name="estado_on_exit" type="checkbox" value="2" checked`,
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("una marca de fila viajó a otra fila (%q); el cuerpo es\n%s", forbidden, body)
+		}
+	}
+}
+
+// TestWorkflowsEditorRemovesAMiddleTransitionRowAndKeepsTheRestAligned is the same contract on the
+// transitions table: the round-robin mark of the row that goes leaves with it instead of landing on
+// its successor.
+func TestWorkflowsEditorRemovesAMiddleTransitionRowAndKeepsTheRestAligned(t *testing.T) {
+	workflow, _, _, save := scriptedWorkflow()
+	panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+	form := workflowSaveForm()
+	form.Set(formWorkflowAction, actionRemoveWorkflowTransition+":1")
+	form[formTransitionFrom] = []string{"nuevo", "atendido", "cerrado", ""}
+	form[formTransitionTo] = []string{"atendido", "nuevo", "cerrado", ""}
+	form[formTransitionRole] = []string{"staff", "admin", "owner", ""}
+	form[formTransitionRoundRobin] = []string{"1"} // la que se quita era la round-robin
+
+	rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST accion=%s = %d, se espera 200 con la tabla reconstruida", actionRemoveWorkflowTransition, rec.Code)
+	}
+	if len(save.inputs) != 0 || len(save.written) != 0 {
+		t.Fatalf("quitar una transición guardó: %v", save.inputs)
+	}
+
+	body := rec.Body.String()
+	if got := strings.Count(body, `name="trans_desde"`); got != 3 {
+		t.Fatalf("la tabla tiene %d filas de transición, se esperan 3 (4 enviadas − 1 quitada); el cuerpo es\n%s", got, body)
+	}
+	for _, want := range []string{
+		`name="trans_desde" type="text" value="nuevo"`,
+		`name="trans_desde" type="text" value="cerrado"`,
+		`name="trans_rol" type="text" value="owner"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("la tabla reconstruida no contiene %q; el cuerpo es\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, `name="trans_desde" type="text" value="atendido"`) {
+		t.Fatalf("la fila quitada sigue en la tabla; el cuerpo es\n%s", body)
+	}
+	if strings.Contains(body, `name="trans_round_robin" type="checkbox" value="1" checked`) {
+		t.Fatalf("la marca round-robin de la fila quitada viajó a otra fila; el cuerpo es\n%s", body)
+	}
+}
+
+// TestWorkflowsEditorAcceptsTheTwoFieldRowShape pins the other half of the removal contract: the
+// action and the row may also arrive in the two fields the brief names (`accion` and `fila`), which
+// is how a hand-written body (or a form that renders one row marker per table) sends it.
+func TestWorkflowsEditorAcceptsTheTwoFieldRowShape(t *testing.T) {
+	workflow, _, _, save := scriptedWorkflow()
+	panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+	form := workflowSaveForm()
+	form.Set(formWorkflowAction, actionRemoveWorkflowState)
+	form.Set(formWorkflowRow, "1")
+
+	rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST accion=%s + fila=1 = %d, se espera 200", actionRemoveWorkflowState, rec.Code)
+	}
+	if len(save.inputs) != 0 {
+		t.Fatalf("quitar una fila guardó: %v", save.inputs)
+	}
+	body := rec.Body.String()
+	if got := strings.Count(body, `name="estado_nombre"`); got != 2 {
+		t.Fatalf("la tabla tiene %d filas de estado, se esperan 2 (3 enviadas − 1 quitada); el cuerpo es\n%s", got, body)
+	}
+	if strings.Contains(body, `name="estado_nombre" type="text" value="atendido"`) {
+		t.Fatalf("la fila quitada sigue en la tabla; el cuerpo es\n%s", body)
+	}
+}
+
+// TestWorkflowsEditorRefusesARowItCannotIdentify pins the guard of the remove affordance: a `fila`
+// that is not a row of that table — hand-written, or from a page whose rows no longer match —
+// answers the misaligned-table sentence, changes nothing and never indexes past the end.
+func TestWorkflowsEditorRefusesARowItCannotIdentify(t *testing.T) {
+	for _, row := range []string{"", "9", "-1", "abc"} {
+		t.Run("fila="+row, func(t *testing.T) {
+			workflow, _, _, save := scriptedWorkflow()
+			panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+			form := workflowSaveForm()
+			form.Set(formWorkflowAction, actionRemoveWorkflowState+":"+row)
+
+			rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST con fila=%q = %d, se espera 200 con la sentencia", row, rec.Code)
+			}
+			if len(save.inputs) != 0 {
+				t.Fatalf("una fila inexistente llegó al guardado: %v", save.inputs)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, html.EscapeString(msgWorkflowStateFieldsMisaligned)) {
+				t.Fatalf("la página no dice %q; el cuerpo es\n%s", msgWorkflowStateFieldsMisaligned, body)
+			}
+			// La tabla vuelve entera: no se quitó nada.
+			if got := strings.Count(body, `name="estado_nombre"`); got != 3 {
+				t.Fatalf("la tabla tiene %d filas de estado, se esperan 3 intactas", got)
+			}
+		})
+	}
+}
+
+// TestWorkflowsEditorRefusesACraftedMisalignedBody pins the shape a hand-composed body must not be
+// able to shape: a table whose columns do not line up answers the sentence and is NOT mutated (the
+// row controls do nothing on a body they cannot read), and a checkbox naming a row that does not
+// exist renders the sentence with no table at all — the transport never guesses which cell or row
+// was meant.
+func TestWorkflowsEditorRefusesACraftedMisalignedBody(t *testing.T) {
+	t.Run("una columna que no llega", func(t *testing.T) {
+		workflow, _, _, save := scriptedWorkflow()
+		panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+		form := workflowSaveForm()
+		form.Set(formWorkflowAction, actionAddWorkflowState)
+		form.Del(formStateDeadline)
+
+		rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST con la columna faltante = %d, se espera 200 con la sentencia", rec.Code)
+		}
+		if len(save.inputs) != 0 {
+			t.Fatalf("un cuerpo desalineado llegó al guardado: %v", save.inputs)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, html.EscapeString(msgWorkflowStateFieldsMisaligned)) {
+			t.Fatalf("la página no dice %q; el cuerpo es\n%s", msgWorkflowStateFieldsMisaligned, body)
+		}
+		// Las filas que sí se pudieron leer vuelven, y NO se agregó ninguna.
+		if got := strings.Count(body, `name="estado_nombre"`); got != 3 {
+			t.Fatalf("la tabla tiene %d filas de estado, se esperan 3 (ninguna agregada); el cuerpo es\n%s", got, body)
+		}
+	})
+
+	t.Run("un checkbox que nombra una fila inexistente", func(t *testing.T) {
+		workflow, _, _, _ := scriptedWorkflow()
+		panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+		form := workflowSaveForm()
+		form.Set(formWorkflowAction, actionAddWorkflowTransition)
+		form[formTransitionRoundRobin] = []string{"7"}
+
+		rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST con un checkbox de una fila inexistente = %d, se espera 200 con la sentencia", rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, html.EscapeString(msgWorkflowTransitionFieldsMisaligned)) {
+			t.Fatalf("la página no dice %q; el cuerpo es\n%s", msgWorkflowTransitionFieldsMisaligned, body)
+		}
+		// Sin tabla que reconstruir: la sentencia es la respuesta entera.
+		for _, forbidden := range []string{`name="estado_nombre"`, `name="trans_desde"`} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("se renderizó una tabla que no se pudo leer (%q); el cuerpo es\n%s", forbidden, body)
+			}
+		}
+	})
+}
+
+// TestWorkflowsEditorRefusesAnOversizedRebuild pins the bound of the re-render path: a body with
+// more rows than the domain allows plus the one blank row the affordance renders is answered with
+// the cap sentence and NO table, because a page that echoes back whatever a body carried is a
+// table nobody sized. At the cap the sentence still comes and the rows stay — they fit.
+func TestWorkflowsEditorRefusesAnOversizedRebuild(t *testing.T) {
+	overSized := func(count int) url.Values {
+		form := workflowSaveForm()
+		form.Set(formWorkflowAction, actionAddWorkflowState)
+		form[formStateName] = make([]string, count)
+		form[formStateDeadline] = make([]string, count)
+		for index := range form[formStateName] {
+			form[formStateName][index] = fmt.Sprintf("estado-%d", index)
+		}
+		return form
+	}
+
+	t.Run("más filas de las que el panel acepta", func(t *testing.T) {
+		workflow, _, _, save := scriptedWorkflow()
+		panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+		rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), overSized(maxWorkflowFormStates+1))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST con la tabla pasada de tope = %d, se espera 200 con la sentencia", rec.Code)
+		}
+		if len(save.inputs) != 0 {
+			t.Fatalf("un cuerpo pasado de tope llegó al guardado: %v", save.inputs)
+		}
+		body := rec.Body.String()
+		want := fmt.Sprintf(msgWorkflowStatesOverLimit, domain.MaxWorkflowStates)
+		if !strings.Contains(body, html.EscapeString(want)) {
+			t.Fatalf("la página no dice %q; el cuerpo es\n%s", want, body)
+		}
+		if got := strings.Count(body, `name="estado_nombre"`); got != 0 {
+			t.Fatalf("la página ecoó %d filas de un cuerpo pasado de tope, se esperan 0", got)
+		}
+	})
+
+	t.Run("en el tope, agregar avisa y conserva las filas", func(t *testing.T) {
+		workflow, _, _, save := scriptedWorkflow()
+		panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+		rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), overSized(maxWorkflowFormStates))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST en el tope = %d, se espera 200 con la sentencia", rec.Code)
+		}
+		if len(save.inputs) != 0 {
+			t.Fatalf("agregar en el tope llegó al guardado: %v", save.inputs)
+		}
+		body := rec.Body.String()
+		want := fmt.Sprintf(msgWorkflowStatesOverLimit, domain.MaxWorkflowStates)
+		if !strings.Contains(body, html.EscapeString(want)) {
+			t.Fatalf("la página no dice %q; el cuerpo es\n%s", want, body)
+		}
+		if got := strings.Count(body, `name="estado_nombre"`); got != maxWorkflowFormStates {
+			t.Fatalf("la tabla tiene %d filas, se esperan %d (no se agregó ninguna)", got, maxWorkflowFormStates)
+		}
+	})
+}
+
+// TestWorkflowsEditorRefusesAnUnknownAction pins the dispatcher's refusal: a POST that names no
+// action — or one this route does not have — is the panel's Spanish 405, never a save that happens
+// because the field was missing.
+func TestWorkflowsEditorRefusesAnUnknownAction(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(url.Values)
+	}{
+		{name: "sin accion", mutate: func(form url.Values) { form.Del(formWorkflowAction) }},
+		{name: "una acción que no existe", mutate: func(form url.Values) { form.Set(formWorkflowAction, "borrar_todo") }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			workflow, types, config, save := scriptedWorkflow()
+			panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+			form := workflowSaveForm()
+			tc.mutate(form)
+
+			rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("POST %s = %d, se espera 405", tc.name, rec.Code)
+			}
+			if got := rec.Header().Get("Allow"); got != "POST" {
+				t.Fatalf("Allow = %q, se espera %q", got, "POST")
+			}
+			if !strings.Contains(rec.Body.String(), msgMethodNotAllowed) {
+				t.Fatalf("el 405 no es el documento en español: %s", rec.Body.String())
+			}
+			if len(save.inputs) != 0 || types.calls != 0 || len(config.types) != 0 {
+				t.Fatalf("un POST sin acción alcanzó casos de uso: save=%v tipos=%d config=%v",
+					save.inputs, types.calls, config.types)
+			}
+		})
+	}
+}
+
+// TestWorkflowsEditorRendersTheAdminTheReadOnlyTablesAfterAPost pins that rendering is not
+// authorizing: the admin is admitted to the document, so every row control answers them with the
+// read-only tables of the rows they submitted — never the Owner's form, whose save the use case
+// would refuse, and never a write.
+func TestWorkflowsEditorRendersTheAdminTheReadOnlyTablesAfterAPost(t *testing.T) {
+	for _, action := range []string{
+		actionAddWorkflowState,
+		actionAddWorkflowTransition,
+		actionRemoveWorkflowState + ":1",
+		actionRemoveWorkflowTransition + ":1",
+	} {
+		t.Run(action, func(t *testing.T) {
+			workflow, _, config, save := scriptedWorkflow()
+			panel := buildWorkflowPanel(t, workflow, auth.RoleAdmin)
+
+			form := workflowSaveForm()
+			form.Set(formWorkflowAction, action)
+
+			rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST accion=%s como admin = %d, se espera 200", action, rec.Code)
+			}
+			if len(save.inputs) != 0 || len(save.written) != 0 {
+				t.Fatalf("un admin escribió por la ruta de las filas: %v", save.inputs)
+			}
+			if len(config.types) != 0 {
+				t.Fatalf("la página leyó la configuración del almacén: %v", config.types)
+			}
+
+			body := rec.Body.String()
+			for _, forbidden := range []string{`method="post"`, `name="csrf"`, `name="accion"`} {
+				if strings.Contains(body, forbidden) {
+					t.Fatalf("el admin recibió el formulario del Owner (%q); el cuerpo es\n%s", forbidden, body)
+				}
+			}
+			wants := []string{"Solo el Owner edita", "nuevo", "staff"}
+			if action != actionRemoveWorkflowTransition+":1" {
+				// La transición round-robin sigue en la página: se quitó una fila de estados, o
+				// se agregó una fila — nunca esa transición.
+				wants = append(wants, "round-robin")
+			}
+			for _, want := range wants {
+				if !strings.Contains(body, want) {
+					t.Fatalf("la página del admin no muestra %q; el cuerpo es\n%s", want, body)
+				}
+			}
+		})
+	}
+}
+
+// TestWorkflowsEditorWithoutASessionAnswersTheLogin pins that the row controls sit behind the same
+// prologue as the save: a submission from a browser whose session died answers the login and never
+// reaches a read or a write — the re-render echoes submitted content, so it is a panel document or
+// it is nothing.
+func TestWorkflowsEditorWithoutASessionAnswersTheLogin(t *testing.T) {
+	workflow, types, config, save := scriptedWorkflow()
+	panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+	form := workflowSaveForm()
+	form.Set(formWorkflowAction, actionAddWorkflowState)
+
+	rec := post(panel, pathWorkflows, "127.0.0.1:3002", map[string]string{csrfCookieName: testCSRFToken}, form)
+
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+		t.Fatalf("POST accion=%s sin sesión = %d → %q, se espera 303 /login",
+			actionAddWorkflowState, rec.Code, rec.Header().Get("Location"))
+	}
+	if len(save.inputs) != 0 || types.calls != 0 || len(config.types) != 0 {
+		t.Fatalf("un POST sin sesión alcanzó casos de uso: save=%v tipos=%d config=%v",
+			save.inputs, types.calls, config.types)
 	}
 }
 

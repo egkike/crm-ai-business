@@ -150,16 +150,22 @@
         </tbody>
       </table>
       {{else}}
-      <!-- El formulario del Owner (S3a): un solo POST con la configuración ENTERA, porque RF6 la
-           edita y la rechaza como un todo. Cada columna repetida viaja paralela, una entrada por
-           fila, y los dos checkbox llevan el ÍNDICE de su fila como valor: un checkbox sin marcar
-           no se envía, así que el índice es la única forma de que quede alineado con las celdas
-           de texto de su propia fila.
-           Sin JS y sin estilo en línea (C7: script-src 'self'): agregar y quitar filas es la
-           unidad siguiente (S3b), y esta tabla se limita a lo que el navegador ya sabe hacer. -->
+      <!-- El formulario del Owner (S3a + S3b): un solo POST con la configuración ENTERA, porque
+           RF6 la edita y la rechaza como un todo. Cada columna repetida viaja paralela, una
+           entrada por fila, y los dos checkbox llevan el ÍNDICE de su fila como valor: un checkbox
+           sin marcar no se envía, así que el índice es la única forma de que quede alineado con
+           las celdas de texto de su propia fila.
+           Sin JS y sin estilo en línea (C7: script-src 'self'): cada botón es un submit común con
+           su `accion`, y las filas de la tabla son exactamente las que el servidor puso en el
+           modelo — ni una más, ni una fija acá. -->
       <form method="post" action="/workflows" class="board-form">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <input type="hidden" name="tipo" value="{{.Workflow.Config.TypeName}}">
+
+        <!-- El botón por omisión del formulario: escondido y PRIMERO en el orden del documento,
+             así escribir en un campo y apretar Enter GUARDA en vez de disparar el primer
+             `quitar` de una tabla. Es `hidden`, no un estilo en línea. -->
+        <button type="submit" name="accion" value="guardar" hidden>Guardar la configuración</button>
 
         <div class="field">
           <label for="workflow-initial">Estado inicial</label>
@@ -178,6 +184,7 @@
               <th scope="col">Deadline (horas)</th>
               <th scope="col">Avisa al entrar</th>
               <th scope="col">Avisa al salir</th>
+              <th scope="col">Quitar</th>
             </tr>
           </thead>
           <tbody>
@@ -187,19 +194,15 @@
               <td><input name="estado_deadline" type="text" inputmode="numeric" value="{{$state.DeadlineHours}}" aria-label="Deadline en horas"></td>
               <td><input name="estado_on_enter" type="checkbox" value="{{$index}}"{{if $state.OnEnter}} checked{{end}} aria-label="Avisa al entrar"></td>
               <td><input name="estado_on_exit" type="checkbox" value="{{$index}}"{{if $state.OnExit}} checked{{end}} aria-label="Avisa al salir"></td>
+              <!-- Un submit con un solo par nombre/valor: el índice viaja DENTRO del valor
+                   («quitar_estado:1»), porque el `fila` separado lo enviarían TODAS las filas y
+                   no diría cuál se clickeó. El servidor acepta las dos formas. -->
+              <td><button type="submit" name="accion" value="quitar_estado:{{$index}}">quitar</button></td>
             </tr>
             {{end}}
-            <!-- Una fila vacía, para agregar un estado. Una fila sin un solo campo cargado no es
-                 un estado y el formulario la descarta: es el único hueco que esta unidad deja
-                 para escribir uno nuevo. -->
-            <tr>
-              <td><input name="estado_nombre" type="text" value="" aria-label="Nombre del estado nuevo"></td>
-              <td><input name="estado_deadline" type="text" inputmode="numeric" value="" aria-label="Deadline del estado nuevo"></td>
-              <td><input name="estado_on_enter" type="checkbox" value="{{len .Workflow.Config.States}}" aria-label="Avisa al entrar el estado nuevo"></td>
-              <td><input name="estado_on_exit" type="checkbox" value="{{len .Workflow.Config.States}}" aria-label="Avisa al salir el estado nuevo"></td>
-            </tr>
           </tbody>
         </table>
+        <button type="submit" name="accion" value="agregar_estado">+ agregar estado</button>
 
         <h3 class="board-section-title">Transiciones</h3>
         <table class="board-table">
@@ -209,6 +212,7 @@
               <th scope="col">Hasta</th>
               <th scope="col">Rol mínimo</th>
               <th scope="col">Round-robin</th>
+              <th scope="col">Quitar</th>
             </tr>
           </thead>
           <tbody>
@@ -218,18 +222,14 @@
               <td><input name="trans_hacia" type="text" value="{{$transition.To}}" aria-label="Estado de destino"></td>
               <td><input name="trans_rol" type="text" value="{{$transition.MinRole}}" aria-label="Rol mínimo"></td>
               <td><input name="trans_round_robin" type="checkbox" value="{{$index}}"{{if $transition.RoundRobin}} checked{{end}} aria-label="Auto-asignación round-robin"></td>
+              <td><button type="submit" name="accion" value="quitar_transicion:{{$index}}">quitar</button></td>
             </tr>
             {{end}}
-            <tr>
-              <td><input name="trans_desde" type="text" value="" aria-label="Origen de la transición nueva"></td>
-              <td><input name="trans_hacia" type="text" value="" aria-label="Destino de la transición nueva"></td>
-              <td><input name="trans_rol" type="text" value="" aria-label="Rol mínimo de la transición nueva"></td>
-              <td><input name="trans_round_robin" type="checkbox" value="{{len .Workflow.Config.Transitions}}" aria-label="Auto-asignación de la transición nueva"></td>
-            </tr>
           </tbody>
         </table>
+        <button type="submit" name="accion" value="agregar_transicion">+ agregar transición</button>
 
-        <button type="submit">Guardar la configuración</button>
+        <button type="submit" name="accion" value="guardar">Guardar la configuración</button>
       </form>
       {{end}}
     </section>
