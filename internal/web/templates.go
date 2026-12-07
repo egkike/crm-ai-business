@@ -19,11 +19,12 @@ import (
 var templateFiles embed.FS
 
 // The documents of the panel: the login, the board of tickets (B1: `/` IS the board, from F4
-// T4 on) and the workflow editor's read side (T5). The rest of the panel's screens add their own
-// template to the same directory and one entry here.
+// T4 on), the single-ticket document (T5's S4) and the workflow editor's read side (T5). The rest
+// of the panel's screens add their own template to the same directory and one entry here.
 const (
 	templateLogin     = "login.html"
 	templateBoard     = "board.html"
+	templateTicket    = "ticket.html"
 	templateWorkflows = "workflows.html"
 	templateError     = "error.html"
 )

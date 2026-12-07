@@ -5,8 +5,9 @@
 //
 // Scope: the transport of C2 — the login page and its POST (C3's states, C4's order), logout,
 // the CSRF verification of C6, the Spanish refusals — plus the board of B1 (one document at
-// `/`, four POSTs per ticket), the workflow editor (`/workflows`: its document and its save) and the
-// settings screens the next slices add here.
+// `/`, four POSTs per ticket, and the single-ticket document at `/tickets/{id}` of S4), the
+// workflow editor (`/workflows`: its document and its save) and the settings screens the next
+// slices add here.
 //
 // The use cases those verbs need are wired at composition (C8 item 7): a missing dependency
 // must refuse to start with a Spanish message, never panic on the first form submission.
@@ -207,6 +208,11 @@ func (h *Handler) routes() *http.ServeMux {
 	mux.Handle(pathTicketTake, h.withSession(h.handleTakeTicket))
 	mux.Handle(pathTicketAssign, h.withSession(h.handleAssignTicket))
 
+	// The single-ticket document (S4 of T5): ONE GET whose transition form is a `select` of the
+	// transitions the server already offers for that ticket and caller. Its four actions keep
+	// posting to the routes above, so this page adds one reading and no new write.
+	mux.Handle(pathTicketDetail, h.withSession(h.handleTicketDetail))
+
 	// T5's editor: one route, two methods. It answers its document (GET) and the save of the
 	// configuration it shows (POST), and the method is decided INSIDE the handler, exactly as
 	// the login's is — a refusal must be Spanish, and it must name both methods the route
@@ -233,6 +239,40 @@ func (h *Handler) handleDocument(w http.ResponseWriter, r *http.Request, session
 	}
 
 	h.renderBoard(w, r, session)
+}
+
+// handleTicketDetail is the single-ticket document: `GET /tickets/{id}`.
+//
+// The method is checked HERE and not in the mux pattern, exactly as the board's is: a refusal has
+// to be a Spanish document with its `Allow` header, and the mux's own 405 is a bare English line.
+// A non-GET therefore answers like every other document of the panel — and the four actions keep
+// their own routes, untouched.
+//
+// The order is the board's: the session first (B1: "sin sesión → 303 /login"), the caller, whose
+// role is read from the rows on every request, and then the read.
+func (h *Handler) handleTicketDetail(w http.ResponseWriter, r *http.Request, session sessionState) {
+	if !h.requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if !session.Active {
+		redirectToLogin(w, r)
+		return
+	}
+
+	caller, ok, err := h.panelCaller(r.Context(), session)
+	if err != nil {
+		log.Printf("panel: no se pudo resolver el caller del ticket: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+	if !ok {
+		// The session resolved, but the account behind it may no longer act: the same answer an
+		// unauthenticated document gets, because there is nothing to tell apart for the person.
+		redirectToLogin(w, r)
+		return
+	}
+
+	h.renderTicket(w, r, caller, r.PathValue(pathTicketID))
 }
 
 // handleAssets serves the compiled design layer (C2). It requires NO session: the tokens
@@ -322,6 +362,11 @@ type pageData struct {
 	// configuration it read and the notice of the read that was refused. It is nil for every
 	// other document.
 	Workflow *workflowView
+
+	// Ticket is the state of the single-ticket document (S4 of T5): the facts of ONE ticket, the
+	// transitions the server offers for it, and the filters of the board view it was opened from.
+	// It is nil for every other document.
+	Ticket *ticketView
 
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ticket · Panel interno</title>
+  {{if .Stylesheet}}<link rel="stylesheet" href="{{.Stylesheet}}">{{end}}
+</head>
+<body>
+  <main class="board">
+    <header class="board-header">
+      <h1 class="board-title">Ticket</h1>
+      <p class="board-meta">
+        <a href="{{.Ticket.Filters.Location}}">Volver al board</a>
+      </p>
+    </header>
+
+    <!-- B2: un ticket que esta persona no puede ver responde la sentencia del caso de uso, y la
+         página no muestra ningún dato del ticket: no hay fila que mirar y nada que revele que
+         existe. La sentencia la escribió el caso de uso y acá no se reescribe (B5). -->
+    {{if .Ticket.Notice}}<div class="form-error" role="alert"><p>{{.Ticket.Notice}}</p></div>{{end}}
+
+    {{if .Ticket.Found}}
+    <section class="board-filters" aria-labelledby="ticket-title">
+      <h2 class="board-section-title" id="ticket-title">Datos del ticket</h2>
+      <table class="board-table">
+        <tbody>
+          <tr><th scope="row">Tipo</th><td>{{.Ticket.TypeName}}</td></tr>
+          <tr><th scope="row">Estado</th><td class="board-state">{{.Ticket.State}}</td></tr>
+          <tr><th scope="row">Área</th><td>{{if .Ticket.AreaName}}{{.Ticket.AreaName}}{{else}}sin área{{end}}</td></tr>
+          <tr><th scope="row">Asignado</th><td>{{if .Ticket.Unassigned}}sin asignar{{else if .Ticket.IsMine}}vos{{else}}{{.Ticket.AssigneeID}}{{end}}</td></tr>
+          <tr><th scope="row">Vence</th><td>{{if .Ticket.DeadlineAt}}<time datetime="{{.Ticket.DeadlineAt}}">{{.Ticket.DeadlineAt}}</time>{{else}}sin vencimiento{{end}}</td></tr>
+          {{if .Ticket.ClosedAt}}<tr><th scope="row">Cerrado</th><td><time datetime="{{.Ticket.ClosedAt}}">{{.Ticket.ClosedAt}}</time></td></tr>{{end}}
+        </tbody>
+      </table>
+    </section>
+
+    <section class="board-tickets" aria-labelledby="ticket-actions-title">
+      <h2 class="board-section-title" id="ticket-actions-title">Acciones</h2>
+
+      <!-- El cambio de estado se ELIGE, no se escribe: las opciones son exactamente las
+           transiciones que el servidor ya calculó para este ticket y este rol, en el orden en
+           que la configuración las declara. Esta página no re-filtra nada y no inventa un
+           destino. El POST sigue siendo el mismo de siempre, y B6 decide ahí si el cambio avisa
+           y pide la confirmación explícita. -->
+      {{if .Ticket.Transitions}}
+      <form method="post" action="/tickets/{{.Ticket.TicketID}}/transicion" class="board-action">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        {{range .Ticket.Filters.Hidden}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
+        {{end}}
+        <label for="ticket-state">Pasar a</label>
+        <select id="ticket-state" name="state">
+          {{range .Ticket.Transitions}}<option value="{{.State}}">{{.State}}</option>
+          {{end}}
+        </select>
+        <button type="submit">Cambiar</button>
+      </form>
+      {{else}}
+      <p class="card-meta">
+        Este ticket no tiene cambios de estado disponibles: o su estado actual es final, o tu rol
+        no alcanza para ninguna de las transiciones que su tipo declara.
+      </p>
+      {{end}}
+
+      <form method="post" action="/tickets/{{.Ticket.TicketID}}/comentario" class="board-action">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        {{range .Ticket.Filters.Hidden}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
+        {{end}}
+        <label for="ticket-note">Comentario</label>
+        <input id="ticket-note" name="text" type="text" autocomplete="off" required>
+        <button type="submit">Comentar</button>
+      </form>
+
+      {{if .Ticket.Unassigned}}
+      <!-- B2: "tomar" sólo tiene sentido sobre un ticket sin asignar, y el caso de uso lo vuelve
+           a exigir: este formulario es la interfaz, nunca el control. -->
+      <form method="post" action="/tickets/{{.Ticket.TicketID}}/tomar" class="board-action">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        {{range .Ticket.Filters.Hidden}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
+        {{end}}
+        <button type="submit">Tomar</button>
+      </form>
+      {{end}}
+
+      {{if .Ticket.CanAssign}}
+      <!-- B2/L4: asignar es gestión de personas (owner y admin). El caso de uso re-asserta el
+           rol; acá sólo se deja de ofrecer. -->
+      <form method="post" action="/tickets/{{.Ticket.TicketID}}/asignar" class="board-action">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        {{range .Ticket.Filters.Hidden}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
+        {{end}}
+        <label for="ticket-account">Asignar a</label>
+        <input id="ticket-account" name="account" type="text" autocomplete="off"
+               spellcheck="false" required>
+        <button type="submit">Asignar</button>
+      </form>
+      {{end}}
+    </section>
+    {{end}}
+  </main>
+</body>
+</html>

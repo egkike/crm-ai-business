@@ -318,7 +318,9 @@ func TestBoardRendersTheCountTheRowsAndTheFourActions(t *testing.T) {
 	body := rec.Body.String()
 	for _, want := range []string{
 		"2 tickets", // el conteo del predicado entero (B4)
-		"/tickets/11111111-1111-4111-8111-111111111111/transicion",
+		// El cambio de estado se elige en el detalle del ticket: la fila enlaza ahí con los
+		// filtros de esta vista, y el POST de la transición sigue siendo el mismo.
+		"/tickets/11111111-1111-4111-8111-111111111111",
 		"/tickets/11111111-1111-4111-8111-111111111111/comentario",
 		"/tickets/11111111-1111-4111-8111-111111111111/tomar",
 		"Ventas",          // el nombre del área, no su UUID
@@ -337,8 +339,10 @@ func TestBoardRendersTheCountTheRowsAndTheFourActions(t *testing.T) {
 	}
 
 	// Every form repeats the double-submit token: a button without it would answer 403.
-	if count := strings.Count(body, `name="csrf" value="`+testCSRFToken+`"`); count < 3 {
-		t.Fatalf("el board repite el token CSRF %d veces, se esperaba una por formulario de acción", count)
+	// La fila sin asignar del staff ofrece dos formularios de acción —comentario y tomar—:
+	// el cambio de estado se elige en el documento del ticket.
+	if count := strings.Count(body, `name="csrf" value="`+testCSRFToken+`"`); count < 2 {
+		t.Fatalf("el board repite el token CSRF %d veces, se esperaba una por formulario de acción (2)", count)
 	}
 }
 
@@ -508,8 +512,8 @@ func TestBoardPaginatesWithoutLosingOrRepeatingRows(t *testing.T) {
 		}
 	}
 
-	if count := strings.Count(first.Body.String(), `<form method="post" action="/tickets/`); count != 25*3 {
-		t.Fatalf("la primera página renderizó %d formularios; 25 filas con 3 acciones (staff sin asignar) son %d", count, 25*3)
+	if count := strings.Count(first.Body.String(), `<form method="post" action="/tickets/`); count != 25*2 {
+		t.Fatalf("la primera página renderizó %d formularios; 25 filas con 2 acciones (staff sin asignar) son %d", count, 25*2)
 	}
 	if !strings.Contains(first.Body.String(), "Página siguiente") || !strings.Contains(first.Body.String(), `page=2`) {
 		t.Fatal("la primera página no ofrece la siguiente")
@@ -526,8 +530,10 @@ func TestBoardPaginatesWithoutLosingOrRepeatingRows(t *testing.T) {
 		t.Fatal("la segunda página ofrece una siguiente que no existe")
 	}
 	// No row repeats across the two pages, and the second one carries the remaining five.
-	if count := strings.Count(second.Body.String(), `<form method="post" action="/tickets/`); count != 5*3 {
-		t.Fatalf("la segunda página renderizó %d formularios, se esperaban 5 filas", count)
+	// Dos formularios de acción por fila —comentario y tomar—: la transición se elige en el
+	// documento del ticket, no se tipea en una fila.
+	if count := strings.Count(second.Body.String(), `<form method="post" action="/tickets/`); count != 5*2 {
+		t.Fatalf("la segunda página renderizó %d formularios, se esperaban 5 filas × 2 acciones", count)
 	}
 	if !strings.Contains(beyond.Body.String(), "No hay tickets en esta vista") {
 		t.Fatalf("una página más allá del final no renderiza el board vacío:\n%s", beyond.Body.String())

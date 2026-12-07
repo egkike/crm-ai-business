@@ -1163,3 +1163,33 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
 - **Pendiente de decisión del owner**: crear un tipo de ticket NUEVO desde el panel — RF6 lo pide,
   el issue #188 sólo cubre editar uno existente (hoy `tipo` viaja oculto).
 - **Siguiente**: S4 (detalle por ticket con `select` de transiciones).
+
+**L34 — T5 completa: el detalle por ticket reemplaza el estado escrito a mano** (2026-12-06)
+
+- **S4 entregado** — `GET /tickets/{id}`: un documento por ticket que lee el detalle con el MISMO caso de
+  uso que ya usaba el gate de B6 (`usecase.GetBoardTicket`), así que la visibilidad y la autorización
+  siguen en la capa de aplicación y no se agregó ni un puerto; los nombres de área salen de la lectura
+  que el board ya tiene. La transición es un `select` con EXACTAMENTE las transiciones que el servidor ya
+  filtró por rol, y conviven el comentario y tomar/asignar según estado y rol. El board deja de pedir el
+  estado a mano: cada fila enlaza al detalle con los filtros de la vista. Cierra la fila
+  `R3-board-transition-as-a-text-field` con un detalle por página en vez de uno por fila.
+- **Cuatro aserciones de `internal/web/board_test.go` realineadas con autorización del padre**: la ruta
+  esperada por fila y los tres conteos de formularios/CSRF pinneaban justamente el formulario de
+  transición que el slice elimina. El mensaje del último test ahora dice «5 filas × 2 acciones» en vez de
+  un número suelto, y ninguna otra aserción se tocó.
+- **El filtro B3 conserva `name="state"`**: la afirmación correcta es «ningún `name="state"` dentro del
+  formulario de acción de una fila». `state` es la clave del query del board (chips, paginación y el
+  enlace del detalle la llevan), así que renombrarla habría cambiado el contrato. El test nuevo pinnea las
+  dos mitades.
+- **Defecto preexistente encontrado y corregido de paso**: `templates/board.html` usaba
+  `.Confirm.Filters.Location` y no existía un `Location` exportado, así que desde T4 la página de
+  confirmación de B6 logueaba un error de ejecución del template y perdía su enlace «Volver al board».
+  Se agregó `Location()`. Sobrevivió porque ningún test asertaba ese enlace.
+- **Riesgos aceptados en S4**: el asignado se sigue mostrando como UUID en la página nueva (la fila
+  `R3-board-assignee-shows-uuid` gana una segunda superficie, dueño T6); los POST del detalle vuelven al
+  board y no al ticket (comportamiento de las rutas existentes, que el slice no toca); el detalle no
+  consume el flash.
+- **Tamaño de S4**: ~790 líneas (172 `board.go`, 49 `handler.go`, 540 de archivos nuevos).
+- **T5 completa, con un receipt por slice**: S1 `review-3da88629e5cb2f13`, S2
+  `review-69804dd8c025db50`, S3a `review-c89517f6ea1d16b0`, S3b `review-dba424551b9930f6`. El de S4 se
+  registra en el cuerpo del PR porque se emite después de este commit.

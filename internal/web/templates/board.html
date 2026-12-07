@@ -112,18 +112,15 @@
             <td>{{if .DeadlineAt}}<time datetime="{{.DeadlineAt}}">{{.DeadlineAt}}</time>{{else}}sin vencimiento{{end}}</td>
             <td><time datetime="{{.UpdatedAt}}">{{.UpdatedAt}}</time></td>
             <td class="board-actions">
-              <!-- B1: las cuatro acciones son POST con el token de C6 y los filtros de la vista
-                   en los campos f_*, para volver a esta misma página. `state` es el estado
-                   destino de la transición, por eso los filtros no pueden llamarse igual. -->
-              <form method="post" action="/tickets/{{.TicketID}}/transicion" class="board-action">
-                <input type="hidden" name="csrf" value="{{$.CSRF}}">
-                {{range $.Board.Filters.Hidden}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
-                {{end}}
-                <label for="state-{{.TicketID}}">Pasar a</label>
-                <input id="state-{{.TicketID}}" name="state" type="text" autocomplete="off"
-                       spellcheck="false" required>
-                <button type="submit">Cambiar</button>
-              </form>
+              <!-- El cambio de estado se ELIGE en el documento del ticket, no se escribe acá:
+                   ofrecer las transiciones reales por fila costaría un detalle por cada una de
+                   las 25 filas de la página (backlog R3-board-transition-as-a-text-field), y por
+                   eso este enlace abre esa página para UN ticket, conservando los filtros de
+                   esta vista para que las acciones vuelvan acá. El POST de la transición sigue
+                   siendo el mismo /transicion, y B6 sigue decidiendo ahí. -->
+              <a class="board-action" href="{{$.Board.Filters.DetailURL .TicketID}}">Cambiar de estado</a>
+              <!-- B1: las acciones son POST con el token de C6 y los filtros de la vista en los
+                   campos f_*, para volver a esta misma página. -->
               <form method="post" action="/tickets/{{.TicketID}}/comentario" class="board-action">
                 <input type="hidden" name="csrf" value="{{$.CSRF}}">
                 {{range $.Board.Filters.Hidden}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
