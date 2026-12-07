@@ -15,8 +15,9 @@ import (
 )
 
 // This file is the board of tickets (odd/tasks/internal-panel.md, B1-B8): the one document at
-// `/` with its filters, its count and its pagination, and the four POSTs that act on a ticket
-// (transicionar, comentar, tomar, asignar).
+// `/` with its filters, its count and its pagination, the four POSTs that act on a ticket
+// (transicionar, comentar, tomar, asignar), and the single-ticket document at `/tickets/{id}`
+// (S4 of T5) where the transition is CHOSEN from the transitions the server already offers.
 //
 // The boundaries that shape it, because each one is easy to move by accident:
 //
@@ -39,13 +40,19 @@ import (
 //     choose).
 
 // The routes of B1. The wildcard names the ticket segment instead of a hand-written URL parse:
-// a path that is not one of the four is not a route at all and falls to the document handler's
+// a path that is not one of these is not a route at all and falls to the document handler's
 // Spanish 404.
 const (
 	pathTicketTransition = "/tickets/{id}/transicion"
 	pathTicketComment    = "/tickets/{id}/comentario"
 	pathTicketTake       = "/tickets/{id}/tomar"
 	pathTicketAssign     = "/tickets/{id}/asignar"
+
+	// pathTicketDetail is the single-ticket document (S4 of T5, closing backlog
+	// R3-board-transition-as-a-text-field): the page whose transition form is a `select` of the
+	// transitions the server already offers for THIS ticket and this caller, because here the
+	// detail is read for one row instead of one per row of the board.
+	pathTicketDetail = "/tickets/{id}"
 
 	// pathTicketID is the wildcard's name, read with r.PathValue.
 	pathTicketID = "id"
@@ -103,6 +110,10 @@ const (
 	// among the transitions of the ticket's current state (a stale board, or a hand-written
 	// form). Executing it would be an unconfirmed action: the detail is what makes B6's gate
 	// trustworthy, so a target outside it is refused before the use case is called at all.
+	// msgTransitionEmpty answers a submission that names no target. The detail read IS the gate,
+	// so this sentence exists before it is consulted (rider R1-transition-empty-state-skips-
+	// detail-gate): leaving the field blank is not a transition.
+	msgTransitionEmpty       = "elegí el estado al que querés mover el ticket."
 	msgTransitionUnavailable = "ese cambio de estado ya no está disponible para el ticket: volvé a leer el board e intentá de nuevo."
 )
 
@@ -296,6 +307,21 @@ func (f boardFilters) location() string {
 	return "/"
 }
 
+// Location is the same value as location(), under the exported name the templates resolve: B6's
+// confirmation page and the ticket document both link back to the view with it, and a template
+// cannot reach an unexported method. One owner, one URL.
+func (f boardFilters) Location() string { return f.location() }
+
+// DetailURL is the document of ONE ticket, opened with THIS view: the detail's forms repeat these
+// filters, so the four actions land the person back on the page they were reading (B1).
+func (f boardFilters) DetailURL(ticketID string) string {
+	path := "/tickets/" + url.PathEscape(ticketID)
+	if encoded := f.values().Encode(); encoded != "" {
+		return path + "?" + encoded
+	}
+	return path
+}
+
 // Hidden is the filter as the action forms must repeat it: the `f_*` fields.
 func (f boardFilters) Hidden() []boardField {
 	fields := make([]boardField, 0, 5)
@@ -431,6 +457,63 @@ type boardConfirm struct {
 	Filters  boardFilters
 }
 
+// ticketView is what the single-ticket document renders (S4 of T5): the facts of ONE ticket, the
+// transitions the SERVER offers for it, and the forms that act on it. It is built by the handler
+// and read by the template, and it carries no container and no service.
+type ticketView struct {
+	// Found reports that the use case resolved the ticket for this caller. When it is false the
+	// page carries the use case's own sentence and NOTHING else: B2 makes an invisible ticket
+	// answer as a missing one, so there are no facts to show and no row to leak.
+	Found bool
+
+	// Notice is the use case's sentence when it refused the read. Empty on a found ticket.
+	Notice string
+
+	// TicketID is the internal UUID the four action forms post to.
+	TicketID string
+
+	// TypeName is the name of the ticket type (RF6), as the ticket stores it.
+	TypeName string
+
+	// State is the ticket's current state, the name its type declares.
+	State string
+
+	// AreaName is the name of the area the ticket sits in, resolved through the area read; empty
+	// when the type declares no fixed area.
+	AreaName string
+
+	// AssigneeID, IsMine and Unassigned are the assignee as the board already shows it: the
+	// unassigned pool, "vos", or the account.
+	AssigneeID string
+	IsMine     bool
+	Unassigned bool
+
+	// DeadlineAt is the current state's deadline, or empty when it declares none. ClosedAt is when
+	// the ticket reached a terminal state, and it is shown only when it is present.
+	DeadlineAt string
+	ClosedAt   string
+
+	// Transitions are EXACTLY the ones the detail answered: the use case already filtered them by
+	// the caller's role, so this page neither re-filters them nor adds a target of its own. The
+	// select offers them and B6's confirmation still decides on the POST that follows.
+	Transitions []ticketTransition
+
+	// Filters is the board view this ticket was opened from, repeated by every form as its `f_*`
+	// fields (B1).
+	Filters boardFilters
+
+	// CanAssign reports that the caller manages the business, so the page offers "asignar" (B2:
+	// owner and admin only). It is a RENDER decision, never a control: the use case re-asserts
+	// the role.
+	CanAssign bool
+}
+
+// ticketTransition is one option of the detail's select: the destination state's NAME, which is
+// the value the transition form submits back and the only thing the select needs.
+type ticketTransition struct {
+	State string
+}
+
 // --- the document (B1) -----------------------------------------------------
 
 // renderBoard answers GET `/`: the filtered page, its count, its pagination and its actions.
@@ -448,19 +531,30 @@ func (h *Handler) renderBoard(w http.ResponseWriter, r *http.Request, session se
 		return
 	}
 
-	// Taken BEFORE rendering: the deletion header must travel with the very body that shows the
-	// sentence (B5), and a Set-Cookie written after WriteHeader is ignored.
-	flash := h.takeFlashSentence(w, r)
-
 	page, err := h.readBoard(r.Context(), caller, boardFiltersFromQuery(r.URL.Query()))
 	if err != nil {
 		// A broken store is not an empty board: a page that claims "0 tickets" over a failed
-		// read is a lie the operator would act on.
+		// read is a lie the operator would act on. It is ALSO not the load that shows a flash,
+		// which is why the token is taken below and not before: a take ahead of a read that
+		// fails eats the sentence nobody saw (rider R3-001).
 		log.Printf("panel: no se pudo leer el board: %v", err)
 		h.renderError(w, http.StatusInternalServerError, msgInternal)
 		return
 	}
 
+	// Taken BEFORE rendering, and after the read succeeded: the deletion header must travel with
+	// the very body that shows the sentence (B5), and a Set-Cookie written after WriteHeader is
+	// ignored.
+	flash := h.takeFlashSentence(w, r)
+
+	h.renderBoardPage(w, r, page, flash, "")
+}
+
+// renderBoardPage renders one already-read board with its notices: the flash a previous action
+// parked, or the sentence of the action that could not park one. They are never both set — a
+// flash belongs to the previous request and an alert to this one — and neither carries text the
+// transport invented for itself.
+func (h *Handler) renderBoardPage(w http.ResponseWriter, r *http.Request, page *boardView, flash, alert string) {
 	csrfValue, err := h.ensureCSRF(w, r)
 	if err != nil {
 		// The token is the field every action form repeats: without it the board is not
@@ -474,8 +568,24 @@ func (h *Handler) renderBoard(w http.ResponseWriter, r *http.Request, session se
 		Stylesheet: h.stylesheetURL(),
 		CSRF:       csrfValue,
 		Flash:      flash,
+		Alert:      alert,
 		Board:      page,
 	})
+}
+
+// renderBoardWithSentence renders the board that CARRIES the sentence of the action that just
+// ran (rider R1-flash-claim-loss-on-mint-failure). The action already executed, so a redirect
+// to a board with nothing on it would tell the person their operation produced nothing.
+func (h *Handler) renderBoardWithSentence(w http.ResponseWriter, r *http.Request, caller auth.Caller, filters boardFilters, sentence string) {
+	page, err := h.readBoard(r.Context(), caller, filters)
+	if err != nil {
+		// There is nothing left to be honest with: the store cannot announce the action it did
+		// run. The log names both failures, because one of them is invisible in the response.
+		log.Printf("panel: no se pudo leer el board para mostrar el aviso %q de la acción: %v", sentence, err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+	h.renderBoardPage(w, r, page, "", sentence)
 }
 
 // readBoard reads one page of the board and assembles the view.
@@ -604,6 +714,93 @@ func (h *Handler) panelCaller(ctx context.Context, session sessionState) (auth.C
 	return auth.Caller{ID: accountID, Role: role}, true, nil
 }
 
+// --- the single-ticket document (S4 of T5) -------------------------------
+
+// renderTicket answers GET /tickets/{id}: ONE ticket, read through the existing detail use case
+// and rendered with the forms that act on it.
+//
+// The authorization and the visibility are the USE CASE's (B2): the detail resolves the ticket
+// with the LISTING's rule, so a ticket the caller cannot see answers the use case's not-found
+// sentence. That sentence is rendered with the status of a page that was found — never a 500, and
+// never a code that would tell an invisible ticket apart from one that does not exist.
+func (h *Handler) renderTicket(w http.ResponseWriter, r *http.Request, caller auth.Caller, ticketID string) {
+	filters := boardFiltersFromQuery(r.URL.Query())
+
+	detail, err := h.deps.Board.Detail.Execute(r.Context(), caller, ticketID)
+	if err != nil {
+		var semantic *domain.SemanticError
+		if !errors.As(err, &semantic) {
+			// A broken store is not a missing ticket: it is the one 500, exactly as the board's
+			// read answers it (S-C2's rule).
+			log.Printf("panel: no se pudo leer el ticket %q: %v", ticketID, err)
+			h.renderError(w, http.StatusInternalServerError, msgInternal)
+			return
+		}
+		h.renderTicketPage(w, r, &ticketView{Filters: filters, Notice: semantic.Message()})
+		return
+	}
+
+	areas, err := h.deps.Board.Areas.ListAreas(r.Context())
+	if err != nil {
+		// The area column is a NAME: a page that rendered a UUID (or "sin área") because the read
+		// failed would be showing a different ticket.
+		log.Printf("panel: no se pudieron leer las áreas del ticket %q: %v", ticketID, err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+
+	h.renderTicketPage(w, r, newTicketView(detail, areas, caller, filters))
+}
+
+// newTicketView assembles the document from the one-ticket read. It decides nothing: the
+// transitions are the ones the use case filtered, and the two render flags mirror the board's
+// row (B2).
+func newTicketView(detail dto.BoardTicketDetail, areas []domain.Area, caller auth.Caller, filters boardFilters) *ticketView {
+	areaNames := make(map[string]string, len(areas))
+	for _, area := range areas {
+		areaNames[area.ID] = area.Name
+	}
+
+	ticket := detail.Ticket.Ticket
+	transitions := make([]ticketTransition, 0, len(detail.Transitions))
+	for _, transition := range detail.Transitions {
+		transitions = append(transitions, ticketTransition{State: transition.State})
+	}
+
+	return &ticketView{
+		Found:       true,
+		TicketID:    ticket.ID,
+		TypeName:    ticket.TicketType,
+		State:       string(ticket.State),
+		AreaName:    areaNames[ticket.AreaID],
+		AssigneeID:  ticket.AssignedTo,
+		IsMine:      ticket.AssignedTo == caller.ID,
+		Unassigned:  ticket.AssignedTo == "",
+		DeadlineAt:  ticket.DeadlineAt,
+		ClosedAt:    ticket.ClosedAt,
+		Transitions: transitions,
+		Filters:     filters,
+		CanAssign:   caller.Role.CanManageWorkflows(),
+	}
+}
+
+// renderTicketPage renders one already-assembled ticket. It carries the CSRF token every one of
+// its forms repeats (C6) and the filters of the board view it was opened from (B1).
+func (h *Handler) renderTicketPage(w http.ResponseWriter, r *http.Request, view *ticketView) {
+	csrfValue, err := h.ensureCSRF(w, r)
+	if err != nil {
+		log.Printf("panel: no se pudo emitir el token CSRF del ticket: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+
+	h.render(w, http.StatusOK, templateTicket, pageData{
+		Stylesheet: h.stylesheetURL(),
+		CSRF:       csrfValue,
+		Ticket:     view,
+	})
+}
+
 // --- the four actions (B1 + B2 + B6) --------------------------------------
 
 // beginBoardAction is the prologue the four POSTs share: the method, the session and the
@@ -665,32 +862,38 @@ func (h *Handler) handleTransitionTicket(w http.ResponseWriter, r *http.Request,
 	filters := boardFiltersFromForm(r)
 	target := strings.TrimSpace(r.PostForm.Get(formFieldState))
 
-	if target != "" {
-		detail, err := h.deps.Board.Detail.Execute(r.Context(), caller, ticketID)
-		if err != nil {
-			h.boardActionError(w, r, filters, err)
-			return
-		}
+	// The detail is what makes the gate trustworthy, so a submission that names no target is
+	// refused BEFORE it: skipping the read on an empty field made a blank form the way around
+	// B6 (rider R1-transition-empty-state-skips-detail-gate, R3-002).
+	if target == "" {
+		h.boardRedirect(w, r, caller, filters, msgTransitionEmpty)
+		return
+	}
 
-		notifies, offered := transitionOffers(detail.Transitions, target)
-		if !offered {
-			h.boardRedirect(w, r, filters, msgTransitionUnavailable)
-			return
-		}
-		if notifies && r.PostForm.Get(formFieldConfirm) != confirmYes {
-			h.renderTransitionConfirmation(w, r, detail, target, filters)
-			return
-		}
+	detail, err := h.deps.Board.Detail.Execute(r.Context(), caller, ticketID)
+	if err != nil {
+		h.boardActionError(w, r, caller, filters, err)
+		return
+	}
+
+	notifies, offered := transitionOffers(detail.Transitions, target)
+	if !offered {
+		h.boardRedirect(w, r, caller, filters, msgTransitionUnavailable)
+		return
+	}
+	if notifies && r.PostForm.Get(formFieldConfirm) != confirmYes {
+		h.renderTransitionConfirmation(w, r, detail, target, filters)
+		return
 	}
 
 	if _, err := h.deps.Board.Transition.Execute(r.Context(), caller, dto.TransitionCommand{
 		TicketID: ticketID,
 		State:    dto.TicketState(target),
 	}); err != nil {
-		h.boardActionError(w, r, filters, err)
+		h.boardActionError(w, r, caller, filters, err)
 		return
 	}
-	h.boardRedirect(w, r, filters, msgOperationDone)
+	h.boardRedirect(w, r, caller, filters, msgOperationDone)
 }
 
 // transitionOffers answers whether the detail offers target, and whether that transition
@@ -738,10 +941,10 @@ func (h *Handler) handleCommentTicket(w http.ResponseWriter, r *http.Request, se
 		TicketID: r.PathValue(pathTicketID),
 		Text:     r.PostForm.Get(formFieldNote),
 	}); err != nil {
-		h.boardActionError(w, r, filters, err)
+		h.boardActionError(w, r, caller, filters, err)
 		return
 	}
-	h.boardRedirect(w, r, filters, msgOperationDone)
+	h.boardRedirect(w, r, caller, filters, msgOperationDone)
 }
 
 // handleTakeTicket is POST /tickets/{id}/tomar: the caller takes the ticket for itself. The
@@ -757,10 +960,10 @@ func (h *Handler) handleTakeTicket(w http.ResponseWriter, r *http.Request, sessi
 	if _, err := h.deps.Board.Take.Execute(r.Context(), caller, dto.TakeCommand{
 		TicketID: r.PathValue(pathTicketID),
 	}); err != nil {
-		h.boardActionError(w, r, filters, err)
+		h.boardActionError(w, r, caller, filters, err)
 		return
 	}
-	h.boardRedirect(w, r, filters, msgOperationDone)
+	h.boardRedirect(w, r, caller, filters, msgOperationDone)
 }
 
 // handleAssignTicket is POST /tickets/{id}/asignar: an owner/admin hands the ticket to an
@@ -777,10 +980,10 @@ func (h *Handler) handleAssignTicket(w http.ResponseWriter, r *http.Request, ses
 		TicketID:  r.PathValue(pathTicketID),
 		AccountID: strings.TrimSpace(r.PostForm.Get(formFieldAccount)),
 	}); err != nil {
-		h.boardActionError(w, r, filters, err)
+		h.boardActionError(w, r, caller, filters, err)
 		return
 	}
-	h.boardRedirect(w, r, filters, msgOperationDone)
+	h.boardRedirect(w, r, caller, filters, msgOperationDone)
 }
 
 // boardActionError maps a failed action to its answer (B1).
@@ -791,10 +994,10 @@ func (h *Handler) handleAssignTicket(w http.ResponseWriter, r *http.Request, ses
 // sentence has one owner). Anything else is the store failing, which is the panel's generic 500
 // and is NEVER a disguised 303 (S-C2's rule): a redirect would tell the person their action was
 // refused when it may have executed.
-func (h *Handler) boardActionError(w http.ResponseWriter, r *http.Request, filters boardFilters, err error) {
+func (h *Handler) boardActionError(w http.ResponseWriter, r *http.Request, caller auth.Caller, filters boardFilters, err error) {
 	var semantic *domain.SemanticError
 	if errors.As(err, &semantic) {
-		h.boardRedirect(w, r, filters, semantic.Message())
+		h.boardRedirect(w, r, caller, filters, semantic.Message())
 		return
 	}
 	log.Printf("panel: la acción del board falló: %v", err)
@@ -804,7 +1007,14 @@ func (h *Handler) boardActionError(w http.ResponseWriter, r *http.Request, filte
 // boardRedirect is B1's Post/Redirect/Get for the actions: the flash (a token, never the text)
 // is set first, because a Set-Cookie after the redirect's WriteHeader is ignored, and the
 // location preserves the view the form came from.
-func (h *Handler) boardRedirect(w http.ResponseWriter, r *http.Request, filters boardFilters, sentence string) {
-	h.setFlashText(w, r, sentence)
-	seeOther(w, r, filters.location())
+//
+// A store that cannot mint does NOT lose the sentence (rider R1-flash-claim-loss-on-mint-
+// failure): the action already ran, so the same sentence is rendered on the board this request
+// answers, which is the only way the person hears about it.
+func (h *Handler) boardRedirect(w http.ResponseWriter, r *http.Request, caller auth.Caller, filters boardFilters, sentence string) {
+	if h.setFlashText(w, r, sentence) {
+		seeOther(w, r, filters.location())
+		return
+	}
+	h.renderBoardWithSentence(w, r, caller, filters, sentence)
 }

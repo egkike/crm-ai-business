@@ -1047,3 +1047,169 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
     (gofmt, vet, `golangci-lint`, `web build` con lockfile congelado, build, `test -race` en los once
     paquetes, ceiling probe y el guard de identificadores con su self-test). Issue #184 cerrada. Los cuatro
     advisories del review de cierre quedan como filas de backlog con dueño T5 (#186).
+
+**L32 — T5 abierta: el editor de workflows (issue #188), con S1 cerrando los tres riders de T4** (2026-12-06)
+
+- **Decisiones del owner que fijan la pantalla**: tablas estructuradas de estados y transiciones con un
+  script mínimo para agregar/quitar filas (no un textarea JSON); la página de detalle por ticket con
+  `select` de transiciones **entra** en T5; **Owner escribe, Admin lee en sólo-lectura**. El gate de
+  escritura de la página es el rol Owner, NO `CanManageWorkflows()` (owner|admin), porque
+  `SaveWorkflowConfig` es Owner-only (`internal/application/usecase/workflow_admin.go:99`): la
+  divergencia queda escrita en el código y pinneada por test, en vez de relajar el caso de uso.
+- **S1 entregado** — los tres riders con dueño T5 (`odd/tasks/backlog.md`, review-dde2ed2bc15869ee):
+  - `R1-transition-empty-state-skips-detail-gate` + `R3-002`: el `state` vacío o sólo espacios se
+    rechaza con `msgTransitionEmpty` **antes** de pedir el detalle, así que el gate de B6 ya no se
+    saltea dejando el campo en blanco.
+  - `R3-001`: el flash se toma **después** de que `readBoard` sale bien; un 500 ya no pierde la frase.
+  - `R1-flash-claim-loss-on-mint-failure`: `setFlashText` informa si pudo aparcar el aviso y
+    `boardRedirect` renderiza el board con la sentencia en `.Alert` cuando no pudo. `board.html` gana
+    ese slot, que nunca convive con `.Flash` (uno viene de la cookie anterior, el otro de esta
+    respuesta).
+- **Seam introducido**: `flashAnnouncer` (`internal/web/flash.go`) es el tipo del campo `Handler.flash`,
+  para que el fallo de minteo sea probable en un test — `crypto/rand` no se puede hacer fallar, mismo
+  criterio que `Dependencies.MintCSRF`.
+- **RED observado sobre el código viejo**: `un estado vacío llegó al caso de uso: [{... State:}]`, `el 500
+  consumió el aviso (crm_panel_flash=; Max-Age=0)`, y los dos `= 303, se espera 200 con la frase`.
+- **S2 entregado** — la ruta `GET /workflows` y su documento (`internal/web/workflows.go`,
+  `internal/web/templates/workflows.html`): selector de tipo sobre `ListTicketTypes`, tablas de sólo
+  lectura de estados y transiciones desde `GetWorkflowConfig`, aviso con la sentencia del caso de uso
+  en un 200 y 500 sólo para el almacén roto. El gate de LECTURA es `CanManageWorkflows` (owner|admin);
+  staff, cliente y rol desconocido responden 303 como una cuenta que ya no puede actuar, con cero
+  lecturas. `WorkflowDependencies` es fail-closed en `NewHandler`, igual que `Board`. Ocho tests
+  nuevos en `internal/web/workflows_test.go`; los cinco fixtures de `Dependencies` ganaron una línea
+  cada uno (`Workflow: panelWorkflowFakes(),`) y ninguna aserción existente cambió.
+- **S1 cerrado con receipt**: `review-3da88629e5cb2f13`, tier medium, lentes `review-risk` +
+  `review-reliability`, aprobado y acknowledgeado (authority burned); dos runs de reviewer, ~$0.02, sin
+  refusals de admisión ni correcciones. Commit `2b7519f`.
+- **Hallazgos de S2 que este slice no arregla** (no toca CSS ni el contrato del DTO):
+  - Las clases `.board*` (`.board`, `.board-table`, `.board-header`, `.board-section-title`,
+    `.card-meta`, `.field`) se usan en las plantillas y se afirman en tests, pero
+    `web/src/styles/panel.css` no define ninguna y `internal/webassets/webdist/` sólo tiene `.gitkeep`:
+    **hoy el panel no tiene hoja de estilo embebida**. Es deuda previa de T4, no la introduce el
+    editor. Queda escrita: la decisión pendiente es si una unidad de CSS del panel la cierra o si es
+    deuda declarada de la fase.
+  - `dto.WorkflowConfigResult` **no es espejo** de `WorkflowConfigInput`: trae `Config.DefaultAreaID`
+    (uuid) y el nombre del área como campo hermano, mientras el input habla de `DefaultAreaName`, así
+    que el pre-llenado del formulario de S3 tiene que hacer ese zip a mano.
+- **Siguiente**: S3 (POST de guardado con la validación íntegra de RF6 antes de escribir), S4 (detalle
+  por ticket con `select` de transiciones).
+- **Tamaño del slice**: S2 son ~945 líneas autoradas (289 `workflows.go` + 481 `workflows_test.go` +
+  142 de plantilla, más el wiring), por encima de la guía de ~400. Se entrega como uno solo porque el
+  documento es un único recorrido de request (gate → selector → tablas) y partirlo dejaría un commit
+  intermedio con una página que no renderiza nada; el precedente es el mismo que el de T4 (S3 910,
+  S4 1482, S6b 2834, motivo en L31). El presupuesto de lentes del reviewer (3120 líneas) queda lejos.
+- **Verificador independiente de S2 (`Risk: item 2`): PASS**, sin findings bloqueantes. Dos
+  observaciones no bloqueantes, anotadas para la próxima unidad que toque los tests del panel: la
+  rama «cuenta que ya no resuelve» (`Exists=false`/`Enabled=false`) en `/workflows` está probada por
+  código pero no tiene test propio en esa ruta (la misma línea `!ok` la cubre el caso de rol
+  desconocido, y `board_test.go:607` la cubre en el board), y
+  `TestEveryResponseCarriesTheSecurityHeaders` no enumera `/workflows` (las cabeceras se aplican en
+  `ServeHTTP`, antes del mux).
+- **S3a entregado — el guardado** (mismo commit que cierra los tres advisories de S2 y las dos
+  observaciones del verificador): `POST /workflows` en la MISMA ruta, con dispatch por método dentro
+  del handler (PUT/DELETE siguen 405 con `Allow: POST, GET`), prólogo `beginBoardAction` (sesión →
+  CSRF antes de tocar el caso de uso) y `usecase.SaveWorkflowConfig` como única autoridad: el rechazo
+  del admin vuelve como la sentencia del caso de uso, no como una regla re-implementada en el
+  transporte.
+  - Un solo formulario para el Owner (el admin sigue con las tablas de sólo lectura): `tipo` oculto,
+    `area` por NOMBRE, `inicial`, filas `estado_*` y `trans_*` alineadas por índice y una fila en
+    blanco al final que se descarta. Los checkboxes llevan el índice de su fila como valor: es la
+    única codificación que los mantiene alineados con las columnas de texto.
+  - El transporte rechaza SÓLO la forma: desalineación, deadline no entero o negativo, y conteos
+    sobre los topes del dominio. Nombres, unicidad, inicial, self-loop, vocabulario de rol, transición
+    a un estado no declarado y atomicidad son `Validate()` dentro del caso de uso.
+  - El flash del guardado se toma DESPUÉS de que las lecturas salen bien, y si el minteo falla la
+    sentencia se renderiza en el documento de esta respuesta (el mismo arreglo de S1, reusado).
+- **Limitación declarada de S3a**: un guardado rechazado no devuelve las filas al formulario; la
+  persona reabre lo guardado. Se resuelve en S3b junto con agregar/quitar filas, porque sin esa
+  affordance una tabla re-poblada y no editable es peor que la guardada.
+- **Tamaño de S3a**: ~1180 líneas autoradas. El camino de guardado, su matriz de rechazos de forma y
+  los 13 tests son un mismo comportamiento: separar la matriz del código dejaría código sin probar en
+  el commit anterior. Se registra el límite en vez de reescribir la historia.
+- **Siguiente**: S3b (JS mínimo mismo origen + agregar/quitar filas + crear un tipo nuevo), S4
+  (detalle por ticket con `select` de transiciones).
+
+**L33 — El owner cambia la decisión: las filas se editan SIN JS, y el guardado rechazado ya no pierde lo tipeado** (2026-12-06)
+
+- **Pedido del owner, verbatim**: *"los estados de un tipo de ticket no deberían estar en alguna
+  tabla de la db? o esto no se tuvo en cuenta en el diseño de la db?"* — respondido con el DDL:
+  `ticket_states` (`internal/db/schema.go:820`), `ticket_transitions` (`:846`) y `ticket_types`
+  (`:624`). Las filas del editor SON esas filas, y `UpsertConfig` las reescribe en una transacción.
+- **Decisión del owner, verbatim**: *"B (recomendada): sin JS por ahora"*. Supersede el «script
+  mínimo» que L32 registraba para agregar/quitar filas. Motivo medido: el CSP del panel es
+  `script-src 'self'` sin inline (`internal/web/middleware.go:25`), así que el JS exigía un archivo
+  propio servido same-origin Y renumerar los índices de los checkboxes en el cliente — lógica que
+  ningún test de Go cubre y que, si se equivoca, guarda un aviso en el estado equivocado sin mostrar
+  error. Contra eso, un round-trip en un panel de loopback no se percibe.
+- **S3b entregado** — el editor se edita sin una línea de JS: `POST /workflows` despacha por un campo
+  oculto `accion` (`guardar`, `agregar_estado`, `agregar_transicion`, `quitar_estado:<fila>`,
+  `quitar_transicion:<fila>`); los tres caminos de re-render reconstruyen la página desde lo ENVIADO
+  con un lector permisivo (deadline inválido, nombre en blanco y la fila vacía se conservan), agregan
+  o quitan una fila y no guardan nada. Un guardado rechazado —forma o `*domain.SemanticError`,
+  incluida la negativa Owner-only del admin— responde 200 con las filas y la sentencia en `.Alert`:
+  **la limitación declarada de S3a quedó cerrada**. El 303 con aviso queda sólo para el guardado
+  exitoso.
+- **Dos correcciones del worker sobre el brief, aceptadas**: (1) un `<button>` lleva un solo par
+  nombre/valor, así que la fila viaja en el propio valor (`quitar_estado:3`); el servidor acepta
+  además la forma de dos campos (`accion` + `fila`), pinned por test; (2) el formulario lleva un botón
+  submit `hidden` primero en el árbol, porque sin él un Enter en un campo disparaba el primer
+  `quitar` y borraba una fila en silencio.
+- **Cerrados en ese commit**: `R3-cover-save-mint-fallback` (test del fallback de mint en
+  `/workflows`) y la observación del verificador sobre el par CSRF desparejado en esa ruta.
+  `R1-transport-relies-on-unseen-usecase-authorization` queda **aceptado** con el precedente de
+  `handleAssignTicket`, y el comentario junto a la llamada lo explica.
+- **Tamaño de S3b**: ~1071 líneas (439 `workflows.go`, ~700 de tests, 46 de plantilla). Misma regla:
+  se registra en vez de reescribir la historia.
+- **Pendiente de decisión del owner**: crear un tipo de ticket NUEVO desde el panel — RF6 lo pide,
+  el issue #188 sólo cubre editar uno existente (hoy `tipo` viaja oculto).
+- **Siguiente**: S4 (detalle por ticket con `select` de transiciones).
+
+**L34 — T5 completa: el detalle por ticket reemplaza el estado escrito a mano** (2026-12-06)
+
+- **S4 entregado** — `GET /tickets/{id}`: un documento por ticket que lee el detalle con el MISMO caso de
+  uso que ya usaba el gate de B6 (`usecase.GetBoardTicket`), así que la visibilidad y la autorización
+  siguen en la capa de aplicación y no se agregó ni un puerto; los nombres de área salen de la lectura
+  que el board ya tiene. La transición es un `select` con EXACTAMENTE las transiciones que el servidor ya
+  filtró por rol, y conviven el comentario y tomar/asignar según estado y rol. El board deja de pedir el
+  estado a mano: cada fila enlaza al detalle con los filtros de la vista. Cierra la fila
+  `R3-board-transition-as-a-text-field` con un detalle por página en vez de uno por fila.
+- **Cuatro aserciones de `internal/web/board_test.go` realineadas con autorización del padre**: la ruta
+  esperada por fila y los tres conteos de formularios/CSRF pinneaban justamente el formulario de
+  transición que el slice elimina. El mensaje del último test ahora dice «5 filas × 2 acciones» en vez de
+  un número suelto, y ninguna otra aserción se tocó.
+- **El filtro B3 conserva `name="state"`**: la afirmación correcta es «ningún `name="state"` dentro del
+  formulario de acción de una fila». `state` es la clave del query del board (chips, paginación y el
+  enlace del detalle la llevan), así que renombrarla habría cambiado el contrato. El test nuevo pinnea las
+  dos mitades.
+- **Defecto preexistente encontrado y corregido de paso**: `templates/board.html` usaba
+  `.Confirm.Filters.Location` y no existía un `Location` exportado, así que desde T4 la página de
+  confirmación de B6 logueaba un error de ejecución del template y perdía su enlace «Volver al board».
+  Se agregó `Location()`. Sobrevivió porque ningún test asertaba ese enlace.
+- **Riesgos aceptados en S4**: el asignado se sigue mostrando como UUID en la página nueva (la fila
+  `R3-board-assignee-shows-uuid` gana una segunda superficie, dueño T6); los POST del detalle vuelven al
+  board y no al ticket (comportamiento de las rutas existentes, que el slice no toca); el detalle no
+  consume el flash.
+- **Tamaño de S4**: ~790 líneas (172 `board.go`, 49 `handler.go`, 540 de archivos nuevos).
+- **T5 completa, con un receipt por slice**: S1 `review-3da88629e5cb2f13`, S2
+  `review-69804dd8c025db50`, S3a `review-c89517f6ea1d16b0`, S3b `review-dba424551b9930f6`. El de S4 se
+  registra en el cuerpo del PR porque se emite después de este commit.
+
+**L35 — Cierre documental de T5: receipts, advisories y forma de entrega** (2026-12-06)
+
+- **El receipt de S4**: `review-4506cc823a8449d0`, tier medium, lentes `risk` + `reliability`, aprobado y
+  acknowledgeado (authority burned). El reviewer de `reliability` fue rechazado una vez en admisión
+  (`findings` como array donde el schema espera objeto, runbook regla 5): el slot no se consumió, se pidió
+  STATUS fresco y se corrió SÓLO el slot reofrecido; el segundo run se admitió. Los bytes rechazados
+  quedaron en `.git/gentle-ai/rejected-results/review-4506cc823a8449d0/` y no se reenviaron.
+- **Receipts de la fase completa, un slice cada uno**: S1 `review-3da88629e5cb2f13`, S2
+  `review-69804dd8c025db50`, S3a `review-c89517f6ea1d16b0`, S3b `review-dba424551b9930f6`, S4
+  `review-4506cc823a8449d0`. Los cinco aprobados, los cinco burned. Corrige lo que L34 anticipó: el
+  receipt de S4 quedó acá, no en el cuerpo del PR.
+- **Advisories de S4 y observaciones del verificador**: cuatro filas nuevas en `odd/tasks/backlog.md`
+  (asignar sin pin de CSRF, las cuatro acciones contra la ruta comodín, la ventana 500/200 del detalle y
+  el pin del enlace del board que vive en `ticket_test.go`) y dos aceptadas (la regla de log del panel y
+  el parseo de filtros antes del caller).
+- **Forma de entrega (decisión del owner)**: un solo PR con los cinco slices, `Closes #188`, como T4.
+  Los PRs encadenados exigirían un issue aprobado por PR y quedan descartados para una sola feature.
+- **Lo que T5 NO hace, por decisión registrada**: crear un tipo de ticket nuevo desde el panel (fila
+  `RF6-ticket-type-creation-missing`, dueño T6) y el JS de cliente para agregar/quitar filas (L33).

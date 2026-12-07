@@ -107,6 +107,7 @@ func buildPanel(t *testing.T, sessions *stubSessions, assets Assets) *Handler {
 		Login:    stubLogin{},
 		Lockout:  stubLockout{},
 		Assets:   assets,
+		Workflow: panelWorkflowFakes(),
 		// The board is part of every panel from F4 T4 on (B1: `/` IS the board). The zero-value
 		// wiring lives beside its own suite in board_test.go, so a transport test that does not
 		// script it gets an empty board and actions that answer their zero value.
@@ -166,6 +167,9 @@ func TestEveryResponseCarriesTheSecurityHeaders(t *testing.T) {
 	}{
 		{name: "acceso", path: "/login", cache: "no-store"},
 		{name: "documento sin sesión", path: "/", cache: "no-store"},
+		// El editor de workflows es un documento como cualquier otro: sus cabeceras se aplican en
+		// ServeHTTP, antes del mux, y también en el 303 que un visitante sin sesión recibe.
+		{name: "workflows", path: "/workflows", cache: "no-store"},
 		{name: "inexistente", path: "/no-existe", cache: "no-store"},
 		{name: "logout", path: "/logout", cache: "no-store"},
 		{name: "recurso", path: "/assets/_astro/app.css", cache: "public, max-age=31536000, immutable"},
@@ -655,6 +659,7 @@ func TestNewHandlerRefusesIncompleteWiring(t *testing.T) {
 		Login:    stubLogin{},
 		Lockout:  stubLockout{},
 		Board:    panelBoardFakes(),
+		Workflow: panelWorkflowFakes(),
 	}
 
 	cases := []struct {

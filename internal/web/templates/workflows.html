@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workflows{{if .Workflow.Config}} · {{.Workflow.Config.TypeName}}{{end}} · Panel interno</title>
+  {{if .Stylesheet}}<link rel="stylesheet" href="{{.Stylesheet}}">{{end}}
+</head>
+<body>
+  <main class="board">
+    <header class="board-header">
+      <h1 class="board-title">Workflows</h1>
+      <p class="board-meta">La configuración de cada tipo de ticket: estados, transiciones y reglas.</p>
+    </header>
+
+    <!-- B5: el aviso de una sola vez. El texto lo escribió el servidor — la sentencia de un caso
+         de uso, o el aviso de sesión vencida — y esta misma respuesta borra la cookie, así la
+         próxima carga ya no lo ve. Nunca se ecoa un valor del request. -->
+    {{if .Flash}}<div class="form-error" role="alert"><p>{{.Flash}}</p></div>{{end}}
+
+    <!-- El aviso del guardado que ESTA respuesta acaba de ejecutar (o de rechazar) pero no pudo
+         aparcar: el almacén no pudo emitir el token, así que no hay cookie que la próxima carga
+         muestre, y este documento es la única respuesta que se la puede decir (rider
+         R1-flash-claim-loss-on-mint-failure). Nunca convive con .Flash. -->
+    {{if .Alert}}<div class="form-error" role="alert"><p>{{.Alert}}</p></div>{{end}}
+
+    <!-- El aviso de la lectura que el caso de uso rechazó: un tipo en blanco, un tipo que nadie
+         configuró, un listado que no se pudo leer. La sentencia la escribió el caso de uso y esta
+         página no la reescribe (B5). -->
+    {{if .Workflow.Notice}}<div class="form-error" role="alert"><p>{{.Workflow.Notice}}</p></div>{{end}}
+
+    <!-- Solo el Owner edita la configuración (RF6). Un admin la lee, y la página se lo dice en
+         vez de ofrecerle un control que el caso de uso le va a rechazar. -->
+    {{if .Workflow.CannotEdit}}<p class="card-meta">Solo el Owner edita la configuración de los workflows: con tu rol podés leerla.</p>{{end}}
+
+    <section class="board-filters" aria-labelledby="type-title">
+      <h2 class="board-section-title" id="type-title">Tipos de ticket</h2>
+      <!-- El selector es GET: elegir un tipo no cambia nada, y un cambio de estado que un
+           enlace puede disparar es un defecto (C2). -->
+      <form method="get" action="/workflows" class="board-filter-form">
+        <div class="field">
+          <label for="workflow-type">Tipo</label>
+          <select id="workflow-type" name="tipo">
+            <option value="">Elegí un tipo</option>
+            {{range .Workflow.Types}}<option value="{{.Name}}"{{if .Selected}} selected{{end}}>{{.Name}} · {{.StateCount}}{{if eq .StateCount 1}} estado{{else}} estados{{end}}</option>
+            {{end}}
+          </select>
+        </div>
+        <button type="submit">Ver la configuración</button>
+      </form>
+      {{if .Workflow.AskType}}
+      <p class="card-meta">
+        Elegí el tipo cuya configuración querés ver: la página muestra su estado inicial, sus
+        estados con sus deadlines y sus transiciones con el rol mínimo de cada una.
+      </p>
+      {{end}}
+      {{if .Workflow.AskType}}{{if .Workflow.Types}}
+      <table class="board-table">
+        <thead>
+          <tr>
+            <th scope="col">Tipo</th>
+            <th scope="col">Área por defecto</th>
+            <th scope="col">Estado inicial</th>
+            <th scope="col">Estados</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Workflow.Types}}
+          <tr>
+            <td>{{.Name}}</td>
+            <td>{{if .DefaultAreaName}}{{.DefaultAreaName}}{{else}}sin área fija{{end}}</td>
+            <td>{{.InitialState}}</td>
+            <td>{{.StateCount}}{{if eq .StateCount 1}} estado{{else}} estados{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{end}}{{end}}
+    </section>
+
+    {{if .Workflow.Config}}
+    <section class="board-tickets" aria-labelledby="config-title">
+      <h2 class="board-section-title" id="config-title">Tipo «{{.Workflow.Config.TypeName}}»</h2>
+
+      {{if .Workflow.CannotEdit}}
+      <!-- El admin no edita (RF6): lee las mismas tablas, sin un solo control que el caso de uso
+           le vaya a rechazar. -->
+      <table class="board-table">
+        <thead>
+          <tr>
+            <th scope="col">Estado inicial</th>
+            <th scope="col">Área por defecto</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>{{.Workflow.Config.InitialState}}</td>
+            <td>{{if .Workflow.Config.DefaultAreaName}}{{.Workflow.Config.DefaultAreaName}}{{else}}sin área fija{{end}}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3 class="board-section-title">Estados</h3>
+      <table class="board-table">
+        <thead>
+          <tr>
+            <th scope="col">Estado</th>
+            <th scope="col">Deadline</th>
+            <th scope="col">Avisos</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Workflow.Config.States}}
+          <tr>
+            <td>{{.Name}}</td>
+            <td>{{.Deadline}}</td>
+            <td>{{if .OnEnter}}avisa al entrar{{else}}no avisa al entrar{{end}} · {{if .OnExit}}avisa al salir{{else}}no avisa al salir{{end}}</td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="3">Este tipo no declara estados.</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+
+      <h3 class="board-section-title">Transiciones</h3>
+      <table class="board-table">
+        <thead>
+          <tr>
+            <th scope="col">Desde</th>
+            <th scope="col">Hasta</th>
+            <th scope="col">Rol mínimo</th>
+            <th scope="col">Auto-asignación</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Workflow.Config.Transitions}}
+          <tr>
+            <td>{{.From}}</td>
+            <td>{{.To}}</td>
+            <td>{{.MinRole}}</td>
+            <td>{{if .RoundRobin}}round-robin{{else}}manual{{end}}</td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="4">Este tipo no declara transiciones.</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{else}}
+      <!-- El formulario del Owner (S3a + S3b): un solo POST con la configuración ENTERA, porque
+           RF6 la edita y la rechaza como un todo. Cada columna repetida viaja paralela, una
+           entrada por fila, y los dos checkbox llevan el ÍNDICE de su fila como valor: un checkbox
+           sin marcar no se envía, así que el índice es la única forma de que quede alineado con
+           las celdas de texto de su propia fila.
+           Sin JS y sin estilo en línea (C7: script-src 'self'): cada botón es un submit común con
+           su `accion`, y las filas de la tabla son exactamente las que el servidor puso en el
+           modelo — ni una más, ni una fija acá. -->
+      <form method="post" action="/workflows" class="board-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="tipo" value="{{.Workflow.Config.TypeName}}">
+
+        <!-- El botón por omisión del formulario: escondido y PRIMERO en el orden del documento,
+             así escribir en un campo y apretar Enter GUARDA en vez de disparar el primer
+             `quitar` de una tabla. Es `hidden`, no un estilo en línea. -->
+        <button type="submit" name="accion" value="guardar" hidden>Guardar la configuración</button>
+
+        <div class="field">
+          <label for="workflow-initial">Estado inicial</label>
+          <input id="workflow-initial" name="inicial" type="text" value="{{.Workflow.Config.InitialState}}">
+        </div>
+        <div class="field">
+          <label for="workflow-area">Área por defecto (nombre, o vacío para no fijar área)</label>
+          <input id="workflow-area" name="area" type="text" value="{{.Workflow.Config.DefaultAreaName}}">
+        </div>
+
+        <h3 class="board-section-title">Estados</h3>
+        <table class="board-table">
+          <thead>
+            <tr>
+              <th scope="col">Estado</th>
+              <th scope="col">Deadline (horas)</th>
+              <th scope="col">Avisa al entrar</th>
+              <th scope="col">Avisa al salir</th>
+              <th scope="col">Quitar</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range $index, $state := .Workflow.Config.States}}
+            <tr>
+              <td><input name="estado_nombre" type="text" value="{{$state.Name}}" aria-label="Nombre del estado"></td>
+              <td><input name="estado_deadline" type="text" inputmode="numeric" value="{{$state.DeadlineHours}}" aria-label="Deadline en horas"></td>
+              <td><input name="estado_on_enter" type="checkbox" value="{{$index}}"{{if $state.OnEnter}} checked{{end}} aria-label="Avisa al entrar"></td>
+              <td><input name="estado_on_exit" type="checkbox" value="{{$index}}"{{if $state.OnExit}} checked{{end}} aria-label="Avisa al salir"></td>
+              <!-- Un submit con un solo par nombre/valor: el índice viaja DENTRO del valor
+                   («quitar_estado:1»), porque el `fila` separado lo enviarían TODAS las filas y
+                   no diría cuál se clickeó. El servidor acepta las dos formas. -->
+              <td><button type="submit" name="accion" value="quitar_estado:{{$index}}">quitar</button></td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+        <button type="submit" name="accion" value="agregar_estado">+ agregar estado</button>
+
+        <h3 class="board-section-title">Transiciones</h3>
+        <table class="board-table">
+          <thead>
+            <tr>
+              <th scope="col">Desde</th>
+              <th scope="col">Hasta</th>
+              <th scope="col">Rol mínimo</th>
+              <th scope="col">Round-robin</th>
+              <th scope="col">Quitar</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range $index, $transition := .Workflow.Config.Transitions}}
+            <tr>
+              <td><input name="trans_desde" type="text" value="{{$transition.From}}" aria-label="Estado de origen"></td>
+              <td><input name="trans_hacia" type="text" value="{{$transition.To}}" aria-label="Estado de destino"></td>
+              <td><input name="trans_rol" type="text" value="{{$transition.MinRole}}" aria-label="Rol mínimo"></td>
+              <td><input name="trans_round_robin" type="checkbox" value="{{$index}}"{{if $transition.RoundRobin}} checked{{end}} aria-label="Auto-asignación round-robin"></td>
+              <td><button type="submit" name="accion" value="quitar_transicion:{{$index}}">quitar</button></td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+        <button type="submit" name="accion" value="agregar_transicion">+ agregar transición</button>
+
+        <button type="submit" name="accion" value="guardar">Guardar la configuración</button>
+      </form>
+      {{end}}
+    </section>
+    {{end}}
+  </main>
+</body>
+</html>

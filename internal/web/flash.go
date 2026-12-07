@@ -106,6 +106,15 @@ func expiredFlash() flashMessage { return flashMessage{kind: flashKindExpired} }
 //
 // It lives in the Handler (never in a package variable): two handlers in one process — the
 // panel and a test — must not be able to redeem each other's tokens.
+// flashAnnouncer is B5's store as the handler needs it: one sentence parked under an opaque
+// token, and the token redeemed back into that sentence. It is an interface so the two
+// failures the store can have — a mint that cannot draw bytes, and an unknown or expired token
+// — are provable in tests instead of argued.
+type flashAnnouncer interface {
+	issue(sentence string) (string, error)
+	redeem(token string) (string, bool)
+}
+
 type flashStore struct {
 	mu    sync.Mutex
 	texts map[string]flashText
@@ -204,23 +213,25 @@ func setFlash(w http.ResponseWriter, r *http.Request, m flashMessage) {
 // cannot make the board claim an operation that did not happen, and the sentence keeps a single
 // owner — the use case that decided it, or this transport's own confirmation.
 //
-// A store that cannot mint is not fatal: the action already happened, and losing its
-// confirmation is a worse outcome than failing the redirect that shows it.
-func (h *Handler) setFlashText(w http.ResponseWriter, r *http.Request, sentence string) {
+// A store that cannot mint is not fatal, and it is not silent either: it answers false and the
+// caller renders the board that carries the sentence instead of redirecting to one that would
+// show nothing (rider R1-flash-claim-loss-on-mint-failure).
+func (h *Handler) setFlashText(w http.ResponseWriter, r *http.Request, sentence string) bool {
 	if sentence == "" {
 		log.Printf("panel: se intentó publicar un aviso vacío: no se escribe la cookie")
-		return
+		return false
 	}
 	if h.flash == nil {
 		log.Printf("panel: el panel no tiene almacén de avisos: no se escribe la cookie")
-		return
+		return false
 	}
 	token, err := h.flash.issue(sentence)
 	if err != nil {
 		log.Printf("panel: no se pudo emitir el aviso de la acción: %v", err)
-		return
+		return false
 	}
 	http.SetCookie(w, newFlashCookie(r, token))
+	return true
 }
 
 // takeFlashCookie reads the flash this request brought and DELETES it in the same response
