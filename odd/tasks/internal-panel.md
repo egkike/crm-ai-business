@@ -116,8 +116,8 @@ nunca son claves foráneas.)*
 | T2 | S1, S7 | `internal/web` + embed: proyecto `web/` (Astro + Tailwind + TS strict), `internal/webassets` con `go:embed`, servidor en `127.0.0.1:3002` desde el composition root, middleware de sesión/CSRF/headers, login GET/POST, logout, cookie Host-aware, y el step de CI web → embed → Go (R5, `PRD:900`). **Contrato fijado en `## Contrato — C1–C12`** (render, estados con sus mensajes exactos, orden del handler, cookie, CSRF, sliceo) | inline | `S-C1` `780d5b4` (#175), `S-C2` `495f641` (#177), `S-D` ver L26 — **cerrada** |
 | T3 | S6 | `crm-ai-business setup --create-owner`: cuenta Owner resoluble por teléfono, invariante single-owner, coherencia del subcomando `setup` existente (`setup --timezone`, `cmd/server/setup.go:16-45`) y la **revisión PRD 1.15** (reescribe la frase de «único paso de terminal» de RF18 y corrige el typo «resuelvable», L8) | inline | **cerrada** — S1 `2face09`, S2 `1eb569a`, S3 `6ccd606`, S4 `817a909`, cierre L29 (#183) |
 | T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | **cerrada** — S1 `c4c420e`, S2 `1350f25`, S3 `c3c04ce`, S4 `a09aee8`, S5 `9badeca`, S6a `4b89d98`, S6b `397ea37`, cierre L31 (#184), squash `8d739cc` (#185) |
-| T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | — |
-| T6 | S4 | settings del negocio: perfil y canales, catálogo, staff (roles, `is_bookable`, horarios), áreas y umbral de fidelización; incluye la retry-safety de `CreateArea` (backlog `R4-002`, `odd/tasks/backlog.md:47`) | inline | — |
+| T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | **cerrada** — squash `84a1da7` (#189); slices y receipts en L35 |
+| T6 | S4 | settings del negocio: perfil y canales, catálogo, staff (roles, `is_bookable`, horarios), áreas y umbral de fidelización; incluye la retry-safety de `CreateArea` (backlog `R4-002`, `odd/tasks/backlog.md:47`) | inline | **cerrada** — squash `9ee49d5` (#191); nueve receipts y hallazgos en L36–L45 |
 | T7 | S8 | `merge_clients` desde el panel (Owner/Admin) con re-point transaccional de FKs, más el aviso de transferencia de identificadores que pide el advisory aceptado `R1-enabled-shadow` (`odd/tasks/backlog.md:39`) | inline | — |
 | T8 | S5 | reportes base de F4: dashboard operativo y tendencia semanal según L6; el export CSV/JSON queda en F5 como declara la prioridad del RF | inline | — |
 | T9 | S7 | docs (`docs/demo.md` §F4, `docs/pairing.md` con el `setup --create-owner` real) + DoD de F4 verificado end-to-end + cierre de la fase | inline | — |
@@ -1435,3 +1435,67 @@ cuatro cosas medidas: los dos eventos perdidos, los `startup_failure` con **cero
 apareció veinte minutos tarde y los dos runs que nunca fueron recogidos por un runner. Lección de método:
 consultar el estado *antes* de teorizar —a las 19:24 la página decía «All Systems Operational» porque el
 incidente todavía no estaba publicado, y eso no era prueba de que todo funcionara.
+
+**L46 — T7 abierta: `merge_clients`, con las decisiones de producto que el PRD no cerraba** (2026-12-07)
+
+`merge_clients` no existía en Go. Lo único que había eran dos comentarios en
+`internal/db/schema.go:640,1260` («a client is merged (merge_clients), never deleted»): la doctrina del
+merge soft estaba fijada, pero sin símbolo, puerto, adaptador ni pantalla. Y no existe ninguna pantalla de
+clientes en el panel (`internal/web/handler.go:221-265`), así que T7 trae la primera.
+
+El issue #194 abre con las cuatro decisiones que el PRD dejaba abiertas o **contradictorias**, tomadas por
+el owner antes de escribir la primera línea de código:
+
+1. **Rol**: Owner **y Admin** (`auth.CanManageWorkflows`, `internal/auth/role.go:45`). El AC
+   `docs/PRD.md:408` dice «cuando el Owner ejecuta», mientras RF3 `:281` y `:396` dicen Owner/Admin y la
+   persona Admin `:330` nombra «fusionar clientes»: el AC se lee como redacción parcial, no como recorte.
+2. **Auditoría**: tabla nueva `client_merges` **y** un `ticket_event` por ticket re-pointado. Hasta hoy
+   no había ninguna fila de auditoría para un merge, porque `ticket_events` es por ticket (`:702`).
+3. **Identificadores**: se transfieren **sólo si están libres**. El absorbido conserva los que colisionan
+   y el panel lo advierte — es el advisory `R1-enabled-shadow` (`odd/tasks/backlog.md:85`) cobrando forma.
+4. **Alertas `posible-duplicado`** del absorbido: las cierra el merge, en la misma transacción.
+
+Derivado de la evidencia, **no decidido**: el merge es soft porque el esquema prohíbe borrar la fila. Por eso
+`clients.merged_into` entra al esquema y la resolución de identidad tiene que honrarlo; si no lo honra, el
+absorbido sigue resolviendo y el merge no sirve para nada. Esa resolución la usan `register_client`, tickets
+y reservas: ítem 3 del rubric, con verificador independiente **y** prueba diferencial, no una u otra.
+
+Slices: S1 esquema + adaptador transaccional · S2 resolución de identidad · S3 caso de uso · S4 panel.
+
+**L47 — T7 S1: la marca del merge y el registro inmutable (migración 11)** (2026-12-07)
+
+S1 entrega el esquema y nada más, deliberadamente: una migración con un `ALTER` de una columna y una
+tabla nueva es la unidad que menos se puede partir, y el resto de la feature depende de que exista. Dos
+piezas:
+
+- `clients.merged_into` (FK self, `ON DELETE RESTRICT`, NULL = no fusionado). Es la marca del merge
+  soft: el absorbido conserva todas sus filas y sus identificadores, y deja de resolver por esta
+  columna. Va por `ALTER` y no en `ddlClients` porque esa declaración es la migración 1 y una base ya
+  aplicada nunca la vuelve a leer — el mismo motivo por el que la dirección del cliente entró en la
+  migración 8.
+- `client_merges`: fila inmutable con sobreviviente, absorbido, actor, motivo obligatorio, los tres
+  contadores de filas movidas y dos banderas de transferencia de identificadores. `absorbed_id` es
+  UNIQUE porque un duplicado se absorbe una vez, y el motivo y los contadores son NOT NULL para que un
+  lector nunca tenga que adivinar si el cero significa «ninguno» o «no registrado».
+
+Dos decisiones de forma que valen registro. La primera: la clave es `INTEGER AUTOINCREMENT`, no un UUID
+interno, porque esta fila es un log append-only con la misma forma que `ticket_events` y nada la
+referencia. La segunda: la transferencia de identificadores se guarda como **bandera booleana**, nunca
+como el valor transferido — anotar el teléfono que se movió escribiría un teléfono sin enmascarar en una
+tabla de auditoría, que es exactamente lo que `AGENTS.md` prohíbe; la fila absorbida sigue mostrando lo
+que conservó, así que la bandera describe el merge igual de bien.
+
+Evidencia de RED y de los guardas. El test apareció fallando por la razón correcta —`no such column:
+merged_into`— y pasó a verde con siete subcasos: la fila previa a la migración sobrevive con la columna
+en NULL, la marca apunta al sobreviviente, una marca que nombra un cliente inexistente se rechaza por
+FK, sobreviviente igual a absorbido se rechaza por CHECK, un absorbido repetido se rechaza por UNIQUE,
+el motivo vacío o en blanco se rechaza, los contadores negativos se rechazan y el sobreviviente no se
+puede borrar mientras tenga absorbidos. Dos errores propios quedaron en el camino y los cazaron los
+guardas, no la revisión: el primero es que mi primer `edit` se comió la entrada de la migración 10 y el
+validador de secuencia la rechazó (`la versión 11 está fuera de secuencia`), que es precisamente para lo
+que existe; el segundo es un `UPDATE` del test con los argumentos invertidos, que marcaba al sobreviviente
+como absorbido y fallaba al leer la columna — es decir, el test estaba probando lo que yo escribí y no lo
+que quería decir.
+
+Gate del slice: `gofmt`, `go vet` y `golangci-lint` (0 issues) limpios, `go build` OK y `go test -race
+./...` verde en los once paquetes.
