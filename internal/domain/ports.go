@@ -747,3 +747,154 @@ type BusinessTimezoneStore interface {
 	// transaction, and a refused save is not a partially written one.
 	SaveTimezone(ctx context.Context, iana string, businessName string) error
 }
+
+// --- F4 T6: the business profile (RF16) ------------------------------------
+//
+// The ports below are the profile the owner edits from the panel: the single row of
+// business_profile as RF16's settings screen reads it and writes it, section by section.
+//
+// The row is ONE row of the product (id pinned to 1 by the schema's CHECK) and it is owned
+// by several surfaces at once: the bootstrap subcommand owns the timezone
+// (BusinessTimezoneStore, RF10), the booking use cases own the per-class durations
+// (BookingProfileStore, RF10), and this port owns the identity, the contact channels, the
+// address and the loyalty threshold. Each of them writes its OWN columns and none of them
+// rewrites the row, which is why none of them can lose another one's edit.
+
+// BusinessProfile is the business's profile as the settings surface reads it.
+//
+// It carries the columns RF16's screen shows and nothing else. The exclusions are decisions,
+// not omissions:
+//
+//   - timezone is read and written by BusinessTimezoneStore (`setup --timezone` owns it, and
+//     RF10's appointments are expressed in it). Two writers of one column would be two owners
+//     of the zone, and a second one would eventually disagree with the first.
+//   - service_min/onsite_min/delivery_min (and the compatibility alias) belong to
+//     BookingProfileStore: they are RF10's booking defaults, not contact data.
+//   - lead_followup_days is NOT here because nothing reads it yet (RF12's inactivity reminder
+//     is the alert that exists; the lead follow-up alert is F5). A settings field that
+//     configures a rule nothing applies is a knob that lies, so the column stays unread until
+//     the unit that consumes it lands.
+//
+// SocialLinks is the schema's JSON object map (network → URL, "instagram" → "https://…")
+// materialized: the entity never carries a JSON document, and the adapter is what marshals
+// and parses it.
+type BusinessProfile struct {
+	// Name is the business name. It is the schema's only NOT NULL text column of the row, which
+	// is why the identity section is the one that can create the row.
+	Name string
+
+	// Description is the short description Hermes quotes when a client asks what the business
+	// does. The empty string is the schema's default and means "not written yet".
+	Description string
+
+	// Phone is the number clients call (PRD §3.7: "`phone` (llamadas, distinto del
+	// `messenger_id`)"), and Email the address they write to. Both are optional and both are
+	// NULL when the business did not publish one.
+	Phone string
+	Email string
+
+	// WebsiteURL and OnlineStoreURL are the business's web and its online store (the fallback
+	// RF4's sales flow points a client at). Empty means "not published".
+	WebsiteURL     string
+	OnlineStoreURL string
+
+	// SocialLinks is the network → URL map. An empty map is the schema's default '{}'.
+	SocialLinks map[string]string
+
+	// Address is where the business is, and MapsURL the link Hermes hands to a client who is
+	// driving there. Lat and Lng are the optional coordinates of that address.
+	//
+	// Lat and Lng are a PAIR: the schema constrains each range, and the pair rule ("both or
+	// neither, and only with an address") is the use case's, applied before the write.
+	Address string
+	Lat     *float64
+	Lng     *float64
+	MapsURL string
+
+	// InactivityDays is RF12's threshold: a client with no activity for more days than this
+	// earns one inactivity reminder. Nil is the column's NULL — "no reminder configured" — and
+	// the schema keeps it distinct from any positive number.
+	InactivityDays *int
+}
+
+// BusinessIdentity is the identity-and-channels section of the profile (RF16: "perfil del
+// negocio y canales"). It is the section that CREATES the row, because Name is the only
+// NOT NULL text column business_profile declares.
+//
+// messenger_platform / messenger_id are NOT part of it, and the reason is the schema's own
+// (ddlBusinessProfile): the channel pairing configuration lives in Hermes' runtime
+// configuration, the columns were deferred by that comment, and the panel cannot edit a column
+// that does not exist. The business's channel is configured where the channel runs.
+type BusinessIdentity struct {
+	Name           string
+	Description    string
+	Phone          string
+	Email          string
+	WebsiteURL     string
+	OnlineStoreURL string
+	SocialLinks    map[string]string
+}
+
+// BusinessAddress is the address section of the profile: where the business is and the optional
+// coordinates of that place. Both coordinates are set or neither is (see BusinessProfile).
+type BusinessAddress struct {
+	Address string
+	Lat     *float64
+	Lng     *float64
+	MapsURL string
+}
+
+// BusinessLoyalty is the loyalty section of the profile, which today is RF12's inactivity
+// threshold and nothing else (see BusinessProfile for why lead_followup_days is absent).
+type BusinessLoyalty struct {
+	InactivityDays *int
+}
+
+// BusinessProfileStore is the driven port of the business profile (PRD §3.7
+// `business_profile`, RF16).
+//
+// # One read, three section writes
+//
+// The write is PER SECTION and each one is a partial UPDATE of the single row: the identity
+// write names the seven identity columns, the address write names address/lat/lng/maps_url, and
+// the loyalty write names inactivity_days. Nothing here is a read-modify-write of the whole row.
+//
+// That is the safe choice, and it is safe for a reason a read-modify-write is not: the panel
+// edits one section per submission, so a whole-row write would carry a snapshot of the OTHER
+// sections read before the person started typing — a second tab, another operator or a later
+// `setup --timezone` would have its column silently rolled back. A partial UPDATE touches only
+// the columns its section owns, so no section can overwrite another section's edit, and SQLite
+// still validates every CHECK of the resulting row (the lat/lng ranges, json_valid on
+// social_links, inactivity_days > 0) on the write.
+//
+// A rejected section writes NOTHING: the use case validates the whole section before calling,
+// and each method here is a single statement (the identity one is a single INSERT … ON CONFLICT
+// … DO UPDATE), so there is no partial section to undo.
+type BusinessProfileStore interface {
+	// LoadBusinessProfile returns the stored profile, or found=false when the row does not
+	// exist yet — the state of an installation whose owner has not configured the profile. A
+	// missing row is not a failure: the panel renders its empty sections and the identity
+	// section is what creates it.
+	//
+	// A stored social_links document that is not an object map is an error (the schema's
+	// json_valid CHECK makes it unreachable, so it means the file was edited outside the
+	// product): guessing at a malformed document is worse than refusing to render it.
+	LoadBusinessProfile(ctx context.Context) (profile BusinessProfile, found bool, err error)
+
+	// SaveBusinessIdentity writes the identity-and-channels section, creating the single
+	// profile row when it does not exist yet (Name is what the row needs, and the section
+	// requires it). It replaces exactly those seven columns: every other column of the row keeps
+	// its stored value.
+	SaveBusinessIdentity(ctx context.Context, identity BusinessIdentity) error
+
+	// UpdateBusinessAddress writes the address section and reports found=false when the profile
+	// row does not exist yet, in which case nothing was written (creating the row is the
+	// identity section's job, and a row with no business name is not a profile).
+	UpdateBusinessAddress(ctx context.Context, address BusinessAddress) (found bool, err error)
+
+	// UpdateBusinessLoyalty writes the loyalty section and reports found=false when the profile
+	// row does not exist yet, in which case nothing was written. A nil InactivityDays stores
+	// NULL, which CLEARS the threshold — the schema's "no reminder configured" — and is distinct
+	// from any positive number.
+	UpdateBusinessLoyalty(ctx context.Context, loyalty BusinessLoyalty) (found bool, err error)
+}
