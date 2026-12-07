@@ -1696,3 +1696,29 @@ Lo que la fase dejó medido, para quien venga:
 
 Pendiente de decisión de producto, en el backlog y ninguna bloquea: si la fusión debe transferir la
 dirección del cliente cuando el sobreviviente no tiene una.
+
+**L54 — Re-auditoría del backlog al cierre de T7** (2026-12-07)
+
+Pedido del owner antes de la pausa. La auditoría se hizo **contando filas**, no leyendo encabezados, y el
+método del archivo se respetó: cada fila se clasificó por su contenido y su evidencia, no por lo que dice su
+propia disposición.
+
+Lo que se midió: `Abiertos 43 = 43 filas`, `Aceptados 39 = 39`, `Cerrados 167 = 156 Fixed + 11 Obsolete`,
+ninguna fila de Abiertos ni Aceptados sin dueño, y sin duplicados reales.
+
+Dos cosas que la auditoría encontró y que vale registrar.
+
+La primera: **`R1-enabled-shadow` estaba en Aceptados y T7 entregó exactamente lo que la fila pedía**. Pasa a
+`Fixed` con la evidencia en dos capas —el adaptador transfiere un identificador sólo si el sobreviviente no
+tiene uno propio y devuelve la bandera; el panel avisa sólo cuando la bandera es falsa *y* puede probar que el
+identificador estaba en la fila absorbida— más los dos tests que lo pinan. No se citó un commit: se citó el
+código y el test, que es la regla del archivo.
+
+La segunda es un falso positivo de mi propia herramienta: un conteo por primer token marca `R3-001` como
+duplicado cinco veces, y no lo es — el archivo ya lo tenía escrito: *«el id suelto no identifica nada:
+`R3-001` aparece en doce lineages distintas, sólo `id + lineage` es único»*. Un buen recordatorio de que el
+método del doc se ganó el lugar.
+
+También se corrigió el encabezado de sección que el primer intento de movimiento dejó desalineado: la fila
+volvió a Aceptados porque el ancla que usé (`R3-001 (review-e59b2a3d8572dff8)`) vive en esa misma sección, y
+el conteo lo delató — `Aceptados: declaradas 39, filas 40`. El número fue el que avisó, no la lectura.

@@ -11,6 +11,10 @@
 >   observación de bajo valor). Se conservan para no volver a discutirlos.
 > - **Cerrados** — ya está hecho (`Fixed`, con la evidencia) o dejó de aplicar (`Obsolete`).
 
+> **Re-auditoría 2026-12-07 (cierre de T7)**: los tres conteos se verificaron contra sus filas contándolas, no
+> leyendo el encabezado; ninguna fila de Abiertos/Aceptados quedó sin dueño; `R1-enabled-shadow` pasó a Cerrados porque
+> T7 entregó el aviso que pedía. Las filas nuevas del cierre de T7 citan su lineage o su slice.
+>
 > Un «fixed» se cita con archivo:línea o con el test que lo prueba — nunca con un commit sin
 > verificar como ancestro de `main`: cuatro filas afirmaban un fix sobre `bcbff24`, que no está en
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
@@ -64,7 +68,7 @@
 | R3-5 (review-68f3ef68636ecdaa) | La tabla de hashes ilegibles duplica dos casos de `TestVerifyRejectsForeignParameters`; con dos suites separadas los bordes (vacío, campos de más, base64 roto, largos, cola truncada) pueden derivar | **Próxima unidad que toque `password_test.go`** — consolidar en una sola tabla sin perder ningún borde |
 | R4-001 (review-a66bc54473160a48) | Con la escalera como única regla, un atacante que falla una vez por ventana mantiene al identificador en denegación indefinida (RF13 prohíbe el lock-out permanente); las salidas son un login exitoso o el comando del operador, y hoy no hay handler que llame al gate | **T2** — al conectar el handler: emitir la alerta de `SustainedThrottle` y documentar la receta del operador en el README de instalación. Decisión del owner registrada en L15 |
 
-## Aceptados (40)
+## Aceptados (39)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
@@ -92,7 +96,6 @@
 | R2-msg-collision (review-68febdeb10f15fde) | adapter forgetting Enabled surfaces as ErrAccountDisabled, indistinguishable from a real disabled account | **No action** — T4 adapter sets Enabled from is_active strictly (test pins it); residual risk documented |
 | R3-002 (review-68febdeb10f15fde) | corrupt-row guard order couples to the observable outcome | **No action** — same nuance as R1-ordering |
 | R1-ascii-fold (review-31ae9e99067acc33) | lower() folds ASCII only — non-ASCII local parts compare byte-exact | **No action** — documented deterministic behavior (schema + adapter) |
-| R1-enabled-shadow (review-31ae9e99067acc33) | disabled account sharing an identifier shadows a coexisting client row forever | **No action** — spec-compliant (§3.8 accounts-first); F4 panel note: warn when transferring identifiers |
 | R1-enum-oracle (review-923a035dd8dd3224) | distinct registration rejections let a gateway-controlling prober map internal identifiers | **Resolved by owner** — keep distinct messages (honest UX, predecessor contract); threat model documented: X-Caller-Id is injected by the trusted loopback gateway, senders cannot present arbitrary identifiers |
 | R3-002 (review-923a035dd8dd3224) | limiter budget burned by attempts that fail after admission | **No action** — fail-closed by design; retry-UX note for the F2 scheduler backlog |
 | R1-transport-identity-header-trust (review-f90b8b8884381ad5) | identity taken solely from X-Caller-Id with no verification | **No action** — documented design: mitigated by the loopback invariant pinned at the composition root |
@@ -109,12 +112,13 @@
 | R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
 | loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | **Aceptado (verificado 2026-11-29)** — el servicio no tiene logger estructurado (no hay slog/zap; `log.Printf` es la convención); la condición del advisory («si el servicio usa uno») es falsa. Se revisita cuando exista una fachada de logging |
 
-## Cerrados (166)
+## Cerrados (167)
 
-### Fixed (155)
+### Fixed (156)
 
 | ID | Evidencia |
 |---|---|
+| R1-enabled-shadow (review-31ae9e99067acc33) | disabled account sharing an identifier shadows a coexisting client row forever | **Fixed (T7, 2026-12-07)** — el aviso que la fila pedía existe en dos capas: el adaptador transfiere un identificador **sólo si el sobreviviente no tiene uno propio** y devuelve la bandera de lo que no se movió (`keptIdentifier`, `internal/repository/clients_merge.go`), y el panel avisa «quedó en la fila fusionada y ya no resuelve» única y exclusivamente cuando la bandera es falsa **y** la pantalla puede probar que ese identificador estaba en la fila absorbida. La resolución además filtra las filas fusionadas (`merged_into IS NULL`), así que el identificador varado falla cerrado en vez de capturar mensajes. Pineado por `TestMergeClientsKeepsShadowedIdentifierWhenSurvivorIsTaken` y por la matriz del aviso en `internal/web/clients_merge_test.go` |
 | R1-nan-coordinates-silent-loss (verificador de S5) | **Fixed — T6, cierre**: el panel aceptaba `NaN`/`Inf` como coordenada. `strconv.ParseFloat` los parsea y después NINGUNA comparación de rango los atrapa (`NaN < -90` y `NaN > 90` son ambas falsas), así que el caso de uso los dejaba pasar, SQLite los guardaba como `NULL` y el Owner leía «operación completada» con las dos coordenadas borradas. Ahora el rechazo vive en `profileDecimalField` (`math.IsNaN`/`IsInf`), con dos casos que exigen la sentencia y cero escrituras, y se comprobó que FALLAN sin la guarda |
 | RF6-ticket-type-creation-missing (decisión del owner, 2026-12-06) | **Fixed — T6, slice S6**: el editor define tipos nuevos. Un campo de nombre en la primera pintura (sólo Owner) abre el MISMO editor vacío —`?alta=1&tipo=<nombre>`— con una fila en blanco por tabla y un marcador oculto, y el alta va por `usecase.SaveWorkflowConfig` sin una segunda escritura ni un cambio en el caso de uso. Como ese guardado es create-or-replace, el panel **rechaza** un nombre ya configurado en los dos puntos —al abrir y antes de escribir— y un envío rechazado vuelve como alta, así que un reintento no se convierte en reemplazo. Pinned por `internal/web/workflows_create_test.go` (7 tests, 12 subtests) |
 | R3-001 (review-87503a97646de5ae) | **Fixed — T6, slice S4**: la aserción que decía pinear «el registro no lleva la contraseña» se comparaba consigo misma y no podía fallar. Ahora recorre todos los campos del registro con un CONTROL que sí lleva el plaintext, así que el predicado puede fallar. RED demostrado reintroduciendo el eco en `Create` |
