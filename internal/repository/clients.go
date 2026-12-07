@@ -19,10 +19,16 @@ import (
 // The existence and insert statements. Each one is a constant, parameterized
 // with '?', and matched exclusively on natural identifiers.
 //
-// The client queries are the very constants internal/repository/callerlookup.go
-// already uses for §3.8 resolution: the registration pre-check and the resolver
-// must not be able to disagree about who a caller-id is, and sharing the
-// predicate is how that stays true when either side changes.
+// The client queries used to BE the resolver's constants (callerlookup.go), so the
+// registration pre-check and §3.8 resolution could not disagree about who a
+// caller-id is. Since F4 T7 the two questions differ on purpose, and each keeps one
+// owner: resolution asks "who is writing?" and must never answer with a client that
+// was absorbed into another (callerlookup.go filters merged rows), while this
+// pre-check asks "is this identifier stored on a client row already?" — a question
+// the merge does not change, because the absorbed row still holds every identifier it
+// could not hand over. Answering "free" for a value that is stored would let a
+// registration reach the INSERT and come back as a raw UNIQUE violation instead of
+// the Spanish sentence RF3 promises.
 const (
 	queryAccountExistsByPhone = `SELECT EXISTS (SELECT 1 FROM accounts WHERE phone = ?)`
 	queryAccountExistsByEmail = `SELECT EXISTS (SELECT 1 FROM accounts WHERE lower(email) = lower(?))`
@@ -32,6 +38,12 @@ const (
 	// queryClientExists is the ticket creation's client check (RF5): an internal
 	// caller opening a ticket on behalf of a client must name a row that exists.
 	queryClientExists = `SELECT EXISTS (SELECT 1 FROM clients WHERE id = ?)`
+
+	// The registration pre-check's own predicates. They are byte-identical to the
+	// resolver's minus the merged filter: an absorbed row still stores its identifiers,
+	// and RF3's answer to "that identifier belongs to a client" is the same either way.
+	queryClientIdentifierStoredByPhone = `SELECT id, display_name FROM clients WHERE phone = ? LIMIT 2`
+	queryClientIdentifierStoredByEmail = `SELECT id, display_name FROM clients WHERE lower(email) = lower(?) LIMIT 2`
 
 	// saveClientAddress stores the place a client shared (RF10, T7), replacing
 	// whatever the row carried. The columns are the three migration 8 added and the
@@ -457,14 +469,15 @@ func accountExistsQuery(channel dto.Channel) (string, error) {
 	}
 }
 
-// clientByIdentifierQuery returns the lookup statement of a channel, sharing the
-// predicates of the §3.8 resolver (queryClientByPhone / queryClientByEmail).
+// clientByIdentifierQuery returns the existence probe of a channel: is this natural
+// identifier stored on a client row, merged or not. See the file comment above for why
+// this is no longer the resolver's predicate.
 func clientByIdentifierQuery(channel dto.Channel) (string, error) {
 	switch channel {
 	case dto.ChannelPhone:
-		return queryClientByPhone, nil
+		return queryClientIdentifierStoredByPhone, nil
 	case dto.ChannelEmail:
-		return queryClientByEmail, nil
+		return queryClientIdentifierStoredByEmail, nil
 	default:
 		return "", fmt.Errorf("repositorio de clientes: canal desconocido %q", string(channel))
 	}

@@ -30,8 +30,14 @@ import (
 const (
 	queryAccountByPhone = `SELECT id, display_name, role, is_active FROM accounts WHERE phone = ? LIMIT 2`
 	queryAccountByEmail = `SELECT id, display_name, role, is_active FROM accounts WHERE lower(email) = lower(?) LIMIT 2`
-	queryClientByPhone  = `SELECT id, display_name FROM clients WHERE phone = ? LIMIT 2`
-	queryClientByEmail  = `SELECT id, display_name FROM clients WHERE lower(email) = lower(?) LIMIT 2`
+	// The client predicates carry one condition the account ones do not:
+	// `merged_into IS NULL`. A merged client (F4 T7) keeps its history and every
+	// identifier it could not hand over, so without this filter a row that no longer
+	// answers would still capture the messages written to it — the shadow the advisory
+	// R1-enabled-shadow describes. Resolution asks "who is writing?", and the answer can
+	// never be a row that was absorbed into another.
+	queryClientByPhone = `SELECT id, display_name FROM clients WHERE phone = ? AND merged_into IS NULL LIMIT 2`
+	queryClientByEmail = `SELECT id, display_name FROM clients WHERE lower(email) = lower(?) AND merged_into IS NULL LIMIT 2`
 
 	// accountExistsByID is the existence probe of the area assignment (RF7: the
 	// Owner "les asigna staff"). It reads one row of the primary key and decides

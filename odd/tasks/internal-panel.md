@@ -1568,3 +1568,28 @@ Cuatro no bloqueantes, y qué se hizo con cada uno:
 
 Los cambios de esta disposición son **comentarios y documentación**: el diff no toca una línea ejecutable,
 así que el veredicto del verificador sigue aplicando al código que revisó. Backlog: abiertos 37 → 39.
+
+**L50 — T7 S3: un cliente fusionado deja de resolver, sin tocar el alta** (2026-12-07)
+
+S3 son dos condiciones en dos sentencias SQL, y el trabajo fino estuvo en **no** hacerlas compartidas. Las
+sentencias de cliente eran las mismas que usa el pre-chequeo del alta (por diseño: «el pre-chequeo y el
+resolutor no pueden discrepar sobre quién es un caller-id»), así que agregar el filtro en el lugar común
+habría cambiado también el alta.
+
+Las dos preguntas dejaron de ser la misma. La resolución pregunta «¿quién escribe?» y la respuesta no puede
+ser una fila absorbida: `queryClientByPhone`/`queryClientByEmail` llevan ahora `merged_into IS NULL`. El
+pre-chequeo pregunta «¿este identificador ya está guardado en una fila de cliente?» — pregunta que la
+fusión no cambia, porque la fila absorbida conserva todo identificador que no pudo transferir. Si dijera
+«libre» para un valor que sí está guardado, el alta llegaría al INSERT y volvería como violación de UNIQUE
+cruda en vez de la frase en español que RF3 promete. Por eso el pre-chequeo tiene sus propias constantes
+(`queryClientIdentifierStoredBy*`), con el SQL **byte-idéntico** al que tenía.
+
+El test apareció fallando por la razón correcta —el email que quedó en el absorbido resolvía, `err=<nil>`—
+y queda pinado el escenario real de la fusión: el teléfono transferido resuelve al sobreviviente, su propio
+email sigue resolviendo, y el identificador varado en el absorbido ya no resuelve a nadie. Ese último es la
+sombra de `R1-enabled-shadow` en su forma de resolución: se falla cerrado, no se adivina.
+
+Prueba diferencial del ítem 3, corrida antes de cerrar: `internal/repository`, `internal/application/usecase`,
+`internal/mcp` e `internal/auth` contra el árbol base (`cc5c47d`, worktree descartable) y contra el cambio.
+Los dos verdes, sin una sola diferencia además del comportamiento pedido; y el SQL del pre-chequeo es el
+mismo texto, así que su comportamiento no puede haber cambiado por construcción.
