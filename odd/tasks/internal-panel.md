@@ -1617,3 +1617,45 @@ el tope del motivo, y quitar el `TrimSpace`. Las seis fallan donde deben. Y un g
 
 Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK y `go test -race
 ./...` verde en los once paquetes.
+
+**L52 — T7 S5: la pantalla de la fusión, y las dos desviaciones que se declaran** (2026-12-07)
+
+La primera pantalla de clientes del producto. `GET /settings/clientes` renderiza el formulario —canal e
+identificador por cada lado, más el motivo— y **no resuelve nada**; `POST /settings/clientes/fusionar` es un
+despachador con la compuerta de dos pasos de la casa: `fusionar` pregunta y no ejecuta, `fusionar-confirmado`
+ejecuta.
+
+El punto fino está en qué viaja entre los dos pasos. **La confirmación no lleva ids: lleva los dos
+identificadores y el motivo, y la segunda compuerta los vuelve a resolver.** Un formulario que nombrara ids
+dejaría que un POST escrito a mano fusione dos clientes arbitrarios sin habérselos mostrado nunca a una
+persona; acá lo único que llega al caso de uso son los ids que la lectura de este momento produjo. El orden
+—sesión → CSRF → caller → resolver → caso de uso— es el contrato, y un almacén roto es el único 500: nunca
+un redirect que afirme que la fusión ocurrió.
+
+El aviso de identificador varado aparece **sólo** cuando la bandera de transferencia es falsa *y* la
+pantalla puede probar que ese identificador estaba en la fila absorbida — es el que la resolvió. Una
+bandera falsa sola significa «no se movió», que es igual de cierto cuando el absorbido no tenía teléfono
+que cuando el sobreviviente ya tenía el suyo; sólo el panel puede distinguirlo, y por eso la regla vive acá
+y no en el caso de uso.
+
+Dos desviaciones, declaradas en vez de escondidas:
+
+1. **`Dependencies.Clients` es la única dependencia opcional del panel.** Ocho literales `Dependencies{}` de
+   tests de slices anteriores quedan fuera de la superficie de este slice: volverla obligatoria los rompía
+   a todos en composición. Ausente = pantalla no montada (404 en español); presente = completa, con dos
+   casos que lo pinan. Fila en el backlog para cerrarla.
+2. **La compuerta de confirmación resuelve antes del rechazo de rol**, así que una cuenta staff que arme
+   el POST puede averiguar si un identificador resuelve. Es divulgación dentro del panel autenticado, no
+   escritura; quitarla exigiría duplicar la regla de rol en el transporte. Fila propia, con su razón.
+
+Este slice **sí tuvo RED**: el worker escribió los tests antes y la primera corrida falló por ocho razones
+de comportamiento (la confirmación que no nombraba las dos filas, las frases de identificador y de rol que
+no aparecían, el 303 que no llegaba, el 500 del almacén roto). Después sumó cinco subcasos de triangulación
+—entre ellos la matriz completa del aviso de identificador varado y el caso que debe callarse— y el guard
+de `misspell` volvió a morder («comando» → *commando*), igual que en L51.
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK, `pnpm --dir web
+build` OK, scan de identificadores prohibidos limpio y `go test -race ./...` verde en los once paquetes.
+Forma de entrega: el slice pesa ~1.400 líneas porque una pantalla no se entrega en trozos más chicos (form,
+compuerta, plantilla, rutas y cableado son una sola unidad observable); el issue viaja igual como **un PR
+por fase**, que es la decisión que el owner ya tomó en T6.

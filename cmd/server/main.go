@@ -556,6 +556,15 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+	// La fusión de clientes duplicados (F4 T7, RF3): el caso de uso re-afirma la regla de rol (Owner/Admin) y
+	// valida el pedido antes de que el adaptador abra su transacción. El adaptador es `clients`, el mismo que
+	// ya resuelve un cliente por su identificador natural — una fila por su teléfono verbatim o su email
+	// plegado, con el mismo predicado del resolutor—: la pantalla lee por ahí y el merge escribe por la misma
+	// pieza, así que las dos mitades no pueden discrepar sobre quién es un cliente.
+	mergeClients, err := usecase.NewMergeClientsAdmin(clients)
+	if err != nil {
+		return app{}, err
+	}
 	// The compiled design layer, embedded in the binary. A tree without a build is a valid
 	// development state (documents render without a stylesheet); an AMBIGUOUS asset set —
 	// more than one CSS bundle, which is a half-published dist — refuses the start here.
@@ -627,6 +636,13 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			ProfileIdentity: businessProfile,
 			ProfileAddress:  businessProfile,
 			ProfileLoyalty:  businessProfile,
+		},
+		// La pantalla de clientes (F4 T7): dos puertos y una sola pieza detrás de los dos. `clients`
+		// resuelve cada lado del formulario por su identificador natural y ejecuta la fusión transaccional
+		// como domain.ClientMergeStore; `mergeClients` es el caso de uso con la regla de rol adentro.
+		Clients: &web.ClientsDependencies{
+			Lookup: clients,
+			Merge:  mergeClients,
 		},
 	})
 	if err != nil {

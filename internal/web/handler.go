@@ -9,7 +9,9 @@
 // workflow editor (`/workflows`: its document and its save), the catalog screen of the business
 // settings (`/settings/catalogo`: its list and search, and the form that creates and edits one
 // item), the areas screen (`/settings/areas`), the team screen (`/settings/staff`: the listing and
-// the two writes that create and edit an account) and the settings screens the next slices add here.
+// the two writes that create and edit an account), the schedules and profile screens of the same
+// surface (`/settings/horarios`, `/settings/perfil`) and the clients screen (`/settings/clientes`:
+// the merge of two duplicate rows), which are the settings screens the slices add here.
 //
 // The use cases those verbs need are wired at composition (C8 item 7): a missing dependency
 // must refuse to start with a Spanish message, never panic on the first form submission.
@@ -135,6 +137,19 @@ type Dependencies struct {
 	// their own ports to the same struct instead of one field per screen here.
 	Settings *SettingsDependencies
 
+	// Clients is the clients screen (T7 of odd/tasks/internal-panel.md): the merge of two duplicate
+	// rows. One value for the same reason Board and Settings are — the pieces that make the document
+	// arrive together and are validated together — and ClientsDependencies (clients_merge.go)
+	// documents each of them.
+	//
+	// It is the ONE field of this struct a panel may be composed without, and the reason is recorded
+	// where it will be read: the transport suite's shared fixtures predate this screen and are not this
+	// slice's to change, so requiring it here would fail every one of them at composition instead of
+	// testing what it was written to test. Absent wiring means the screen is NOT MOUNTED (the route
+	// answers the panel's Spanish 404), and a value that IS present must be complete — a half-wired
+	// screen is refused at startup like every other partial wiring.
+	Clients *ClientsDependencies
+
 	// MintCSRF mints the token that ROTATES the double-submit after an authenticated login
 	// (C6). It is an injectable seam, not a configuration knob: crypto/rand cannot be asked to
 	// fail, and the failure of exactly this mint is the one that must be provable — the
@@ -191,6 +206,14 @@ func NewHandler(deps Dependencies) (*Handler, error) {
 	}
 	if err := deps.Settings.validate(); err != nil {
 		return nil, err
+	}
+	// A clients screen that is wired at all must be wired completely: the absence of the value is the
+	// documented "this panel has no clients screen" (see Dependencies.Clients), and one missing port
+	// inside it is the fail-closed error every other surface answers with.
+	if deps.Clients != nil {
+		if err := deps.Clients.validate(); err != nil {
+			return nil, err
+		}
 	}
 
 	templates, err := parseTemplates()
@@ -263,6 +286,15 @@ func (h *Handler) routes() *http.ServeMux {
 	// dispatcher of its three writes (the whole week, one exception, the removal of one exception). The
 	// method is decided inside the handler, as on every other settings route.
 	mux.Handle(pathSettingsSchedules, h.withSession(h.handleSettingsSchedules))
+
+	// T7's clients screen: the document that names the two rows, and the write route that resolves them
+	// and fuses them behind the house's double gate. They are TWO routes because the read is a form and
+	// the write is a destructive action — the board's shape — and the screen is mounted only for a panel
+	// wired with it (Dependencies.Clients).
+	if h.deps.Clients != nil {
+		mux.Handle(pathSettingsClients, h.withSession(h.handleSettingsClients))
+		mux.Handle(pathSettingsClientsMerge, h.withSession(h.handleSettingsClientsMerge))
+	}
 
 	mux.Handle("/", h.withSession(h.handleDocument))
 	return mux
@@ -435,6 +467,10 @@ type pageData struct {
 	// channels, address, loyalty — with the text each form holds, or the one a refused submission typed.
 	// It is nil for every other document.
 	Profile *profileView
+
+	// Clients is the state of the clients screen (T7): the two sides of the merge form, and the
+	// confirmation of a merge the first POST did not execute. It is nil for every other document.
+	Clients *clientsView
 
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix
