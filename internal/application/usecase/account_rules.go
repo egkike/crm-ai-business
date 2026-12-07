@@ -75,8 +75,14 @@ func validateAccountEmail(email, subject string, code ErrorCode) error {
 	return nil
 }
 
-// validateAccountPassword refuses the three credentials the hasher cannot store or the policy does
-// not accept: empty, over auth.MaxPasswordLen, and under minAccountPasswordLen.
+// validateAccountPassword refuses the four credentials the hasher cannot store or the policy does
+// not accept: empty, only whitespace, over auth.MaxPasswordLen, and under minAccountPasswordLen.
+//
+// The whitespace-only case is its own rule and not a length rule: minAccountPasswordLen counts
+// CHARACTERS, and twelve spaces satisfy it while being no secret at all — a credential nobody can
+// remember and anybody can guess from the shape of the account. It is checked before the length
+// cases so one sentence answers a blank credential of any size, and it does not touch the other
+// three: the messages and their order are the ones the Owner bootstrap and its tests already pin.
 //
 // reason is the caller's own justification for the floor ("es la única credencial de la
 // instalación" for the Owner), and empty when the caller has none: a sentence that justifies the
@@ -86,6 +92,9 @@ func validateAccountPassword(password, subject, reason string, code ErrorCode) e
 	case password == "":
 		return newSemanticError(code,
 			fmt.Sprintf("la contraseña %s no puede estar vacía.", subject))
+	case strings.TrimSpace(password) == "":
+		return newSemanticError(code,
+			fmt.Sprintf("la contraseña %s no puede ser solo espacios.", subject))
 	case len(password) > auth.MaxPasswordLen:
 		return newSemanticError(code,
 			fmt.Sprintf("la contraseña %s no puede superar %d caracteres.", subject, auth.MaxPasswordLen))

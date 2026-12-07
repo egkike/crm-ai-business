@@ -16,10 +16,11 @@
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (27)
+## Abiertos (28)
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
+| R3-staffschedule-buffer-lossy (T6 S4) | `usecase.StaffSchedule.BufferMin` es un `int` y colapsa el `NULL` de la columna en `0`, así que la lectura del calendario NO puede distinguir «sin buffer» de «buffer 0» — la distinción que L38 había fijado. El panel tuvo que leer el buffer de la lectura de cuentas de S3a para mostrarlo bien | **La unidad que toque `usecase.StaffSchedule`**. Fix anotado: `*int` en el carrier del caso de uso (o un `HasBuffer` explícito), y pinear los dos estados en las dos capas |
 | password-reset-flow-missing (T6 S3b) | El panel crea cuentas de staff y edita su rol/flags, pero **no hay reset de contraseña**: si alguien la olvida, hoy no hay camino desde el panel y el comando de bootstrap sólo crea el Owner | **Decisión de producto pendiente**, no de implementación: quién puede pedirlo, cómo llega el secreto nuevo y qué pasa con las sesiones abiertas de la cuenta. Fix anotado: cuando el owner lo defina, un caso de uso propio con el mismo hash y la revocación de sesiones como efecto |
 | display-name-cap-not-in-schema (T6 S3b) | El caso de uso impone un tope de 120 runas para `accounts.display_name`, pero **el esquema no declara ningún CHECK** para esa columna: la regla vive sólo en aplicación y una escritura directa a la base la esquiva | **La unidad que toque la migración siguiente**. Fix anotado: agregar el CHECK (o declarar el tope como delgado y quitarlo del caso de uso), y pinear las dos capas |
 | buffer-min-checked-against-a-stricter-bound (T6 S3b) | El panel valida `buffer_min` con `domain.ValidateBufferMin(buffer, 0)`, que sin clase configurada exige `<= 719`, mientras la columna acepta hasta 1440: el panel rechaza valores que la base admitiría, porque no conoce la duración real de las clases de cita | **La unidad que conecte duraciones de clase con staff**. Fix anotado: validar contra la duración de la clase real, o relajar al tope de la columna y documentar por qué |
@@ -94,12 +95,15 @@
 | R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
 | loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | **Aceptado (verificado 2026-11-29)** — el servicio no tiene logger estructurado (no hay slog/zap; `log.Printf` es la convención); la condición del advisory («si el servicio usa uno») es falsa. Se revisita cuando exista una fachada de logging |
 
-## Cerrados (161)
+## Cerrados (164)
 
-### Fixed (150)
+### Fixed (153)
 
 | ID | Evidencia |
 |---|---|
+| R3-001 (review-87503a97646de5ae) | **Fixed — T6, slice S4**: la aserción que decía pinear «el registro no lleva la contraseña» se comparaba consigo misma y no podía fallar. Ahora recorre todos los campos del registro con un CONTROL que sí lleva el plaintext, así que el predicado puede fallar. RED demostrado reintroduciendo el eco en `Create` |
+| R3-004 (review-87503a97646de5ae) | **Fixed — T6, slice S4**: `classifyMissedUpdate` ya no embebe el id que viene del formulario en un error que el panel loguea; los dos centinelas no llevan mensaje y la rama anómala no cita el id. Pineado con un id hostil (saltos de línea y verbos de formato) fabricando la anomalía con un trigger `RAISE(IGNORE)` |
+| R1-password-whitespace-policy (review-87503a97646de5ae) | **Fixed — T6, slice S4**: una contraseña de sólo espacios ya no pasa el piso de longitud; el caso nuevo va antes de los de longitud y las otras tres sentencias quedaron byte-idénticas (los tests del bootstrap del Owner siguen verdes sin tocarse) |
 | R2-001 (review-7b3bf86d7f351168) | **Fixed — T6, slice S2**: un POST con `accion` faltante o desconocida ya no responde 405 (el método sí estaba permitido): renderiza el documento con `msgUnknownAction` en un 200 y no ejecuta nada, en el catálogo y en el editor de workflows. Pineado por `TestCatalogRefusesAnUnknownAction`, `TestAreasRefusesAnUnknownAction` y `TestWorkflowsEditorRefusesAnUnknownAction` |
 | R3-001 (review-dba424551b9930f6) | **Fixed — T6, slice S2** (misma clase que `R2-001`): el editor de workflows dejó de sobrecargar el 405 para un cuerpo sin acción; `showWorkflowSentence` responde el documento con la sentencia sin leer el listado de tipos, así que la aserción de cero lecturas sigue siendo cierta |
 | R4-002 (review-facf75c0a9cacc06) | **Fixed — antes de T6**: `AreaAdmin.Create` es idempotente por nombre con chequeo de carrera post-insert (`internal/application/usecase/areas_admin.go:82`, comentario que cita este rider), pineado por `TestCreateAreaIsRetrySafe` (`internal/application/usecase/admin_test.go:776`). Se cerró al abrir T6: el task row lo citaba como trabajo pendiente y ya no lo era |

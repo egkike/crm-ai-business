@@ -124,6 +124,13 @@ func (r *AccountsRepo) UpdateInternalAccount(ctx context.Context, update domain.
 // classifyMissedUpdate says WHY the update wrote no row: an id nobody carries, or the last-owner
 // guard. Both are refusals with a different next step, so both must reach the caller as their own
 // sentinel instead of a generic "nothing happened".
+//
+// The third answer — a row that exists, is not the owner and still was not written — is an anomaly of
+// the adapter, and its message carries NO value of the request: the id comes from the transport, the
+// caller of this adapter logs what it gets, and a log line built from a request value is a line a
+// hostile id can break with a newline or forge with a verb (advisory R3-004 of the S3b review). The
+// sentinel branches carry no message at all, so "the id never reaches an error text" is a property of
+// this whole classification rather than of one branch.
 func (r *AccountsRepo) classifyMissedUpdate(ctx context.Context, accountID string) error {
 	var role string
 	err := r.db.QueryRowContext(ctx, readAccountRole, accountID).Scan(&role)
@@ -138,6 +145,7 @@ func (r *AccountsRepo) classifyMissedUpdate(ctx context.Context, accountID strin
 		return domain.ErrLastOwnerProtected
 	}
 	// A row that exists, is not the owner, and was not written cannot happen through the guard of
-	// the statement above; report it instead of dressing the anomaly as a business refusal.
-	return fmt.Errorf("repositorio de cuentas: la cuenta %s no se actualizó y no es la cuenta owner (estado inesperado)", accountID)
+	// the statement above; report it instead of dressing the anomaly as a business refusal. The id
+	// is deliberately absent: see the note above, where the message is kept free of request values.
+	return errors.New("repositorio de cuentas: la cuenta no se actualizó y no es la cuenta owner (estado inesperado)")
 }

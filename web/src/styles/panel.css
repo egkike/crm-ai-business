@@ -496,6 +496,90 @@ a {
     color: var(--ink);
     font: inherit;
   }
+
+  /* Horarios de los settings (T6 S4). Clases propias de esta pantalla, igual que las del catálogo,
+     las áreas y el equipo: ninguna página ya entregada se reestiliza. El selector de persona es una
+     fila de enlaces —elegir es un GET, así que la pantalla no necesita script— y el día que se
+     repite en la tabla se lee con el peso fuerte y sin color nuevo. */
+  .schedules-staff {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin: var(--space-4) 0 var(--space-3);
+  }
+
+  .schedules-staff-link {
+    padding: var(--space-1) var(--space-3);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    color: var(--ink);
+    text-decoration: none;
+  }
+
+  .schedules-staff-link-current {
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: var(--weight-strong);
+  }
+
+  .schedules-selected,
+  .schedules-buffer {
+    font-weight: var(--weight-strong);
+  }
+
+  .schedules-week {
+    margin-top: var(--space-6);
+  }
+
+  .schedules-week-form input {
+    width: 100%;
+    padding: var(--space-2) var(--space-3);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* La etiqueta de cada celda se lee en la fila y no se repite en la cabecera: cada tramo tiene su
+     propio "abre" y "cierra", y un lector de pantalla recorre el par sin adivinar la columna. */
+  .schedules-cell-label {
+    display: block;
+    margin-bottom: var(--space-1);
+    color: var(--muted);
+    font-size: var(--text-meta);
+  }
+
+  .schedules-day {
+    text-align: left;
+    font-weight: var(--weight-strong);
+    white-space: nowrap;
+  }
+
+  .schedules-exceptions {
+    margin-top: var(--space-6);
+    padding-top: var(--space-5);
+    border-top: var(--border-surface);
+  }
+
+  .schedules-remove-form {
+    display: inline-flex;
+  }
+
+  .schedules-remove-form button {
+    padding: var(--space-1) var(--space-3);
+    border: var(--border-control);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .schedules-exception-form {
+    margin-top: var(--space-5);
+  }
 }
 
 @media (max-width: 880px) {

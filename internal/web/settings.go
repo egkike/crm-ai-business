@@ -3,9 +3,11 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -204,6 +206,16 @@ type SettingsDependencies struct {
 	// permission rule, and the panel never decides either.
 	InternalAccountCreate InternalAccountCreator
 	InternalAccountUpdate InternalAccountUpdater
+
+	// ScheduleRead, ScheduleSet, ScheduleExceptionAdd and ScheduleExceptionRemove are RF10's availability
+	// administration (S4): the week a bookable account works, the save that replaces it as one aggregate,
+	// and the exceptions in both directions. All four are answered by the SAME usecase.ScheduleAdmin the
+	// MCP tools of RF10 already use — one use case owns the surface and its permission rule, and the panel
+	// never decides either.
+	ScheduleRead            StaffScheduleReader
+	ScheduleSet             StaffScheduleSetter
+	ScheduleExceptionAdd    StaffScheduleExceptionAdder
+	ScheduleExceptionRemove StaffScheduleExceptionRemover
 }
 
 // validate refuses partial settings wiring, one missing port per message: a screen missing one
@@ -230,6 +242,14 @@ func (d *SettingsDependencies) validate() error {
 		return errors.New("panel web: se requiere la creación de cuentas internas")
 	case d.InternalAccountUpdate == nil:
 		return errors.New("panel web: se requiere la edición de cuentas internas")
+	case d.ScheduleRead == nil:
+		return errors.New("panel web: se requiere la lectura de los horarios del staff")
+	case d.ScheduleSet == nil:
+		return errors.New("panel web: se requiere el guardado del horario semanal")
+	case d.ScheduleExceptionAdd == nil:
+		return errors.New("panel web: se requiere el alta de excepciones de horario")
+	case d.ScheduleExceptionRemove == nil:
+		return errors.New("panel web: se requiere la baja de excepciones de horario")
 	}
 	return nil
 }
@@ -1704,4 +1724,891 @@ func staffBufferValue(minutes *int) string {
 		return ""
 	}
 	return strconv.Itoa(*minutes)
+}
+
+// --- T6 S4: the schedules screen (GET and POST /settings/horarios) ---------
+
+// The schedules screen is the fourth slice of the business settings, and it is the ONLY screen of the
+// panel that WRITES a staff member's availability (RF10: "staff con `is_bookable` tiene horarios
+// semanales, excepciones y `buffer_min` opcional").
+//
+// Three decisions shape it, and each one is easy to move by accident:
+//
+//   - WHO is configured comes from the team read of S3a, never from a typed id. The page lists the
+//     bookable accounts of the team and carries the chosen one in a hidden field and in a link; an id
+//     that is not among them is not answered with a calendar — the page falls back to the first
+//     bookable account and says so, because a hand-written id must not point the screen at a stranger.
+//
+//   - NOTHING here decides what a week or an exception may contain. The whole-week rule (no two windows
+//     of a day overlapping or touching), the buffer guard, the exception vocabulary and its dates are
+//     usecase.ScheduleAdmin's, re-asserted inside it; this file reads a form into the use case's own
+//     carriers and renders the answer. It refuses only what it cannot READ: a clock that is not HH:MM,
+//     and a field that names a day or a slot the page does not have.
+//
+//   - The role gate of the document is the settings surface's (Owner and Admin, the same two roles the
+//     use case admits). It adds no rule of its own: a mutation a role cannot run is refused by the use
+//     case with its own sentence, which the page renders verbatim.
+//
+// What it deliberately does NOT edit: the buffer. RF10's `buffer_min` is a column of the account and
+// S3b's team screen already has the field, with the use case's own rule behind it; a second write path
+// here would be a second owner of one number — and SetSchedule's nil already means "leave it as it is",
+// so a buffer cell on this form would silently mean the opposite of what a person reads. The calendar
+// shows the buffer, and says where it is configured.
+
+// pathSettingsSchedules is the screen's single route: GET answers the calendar of one account, POST is
+// the dispatcher of its three actions. The method is decided inside the handler, exactly as the
+// catalog's, the areas' and the team's are, because a refusal must be a Spanish document with its
+// `Allow`.
+const pathSettingsSchedules = "/settings/horarios"
+
+// The hidden field that makes the route a dispatcher — the panel's one name for it — and the three
+// actions of this screen.
+const (
+	formScheduleAction = "accion"
+
+	// actionSaveWeek replaces the WHOLE week in one submission, which is the shape the use case takes:
+	// a half-saved week is availability the business never declared.
+	actionSaveWeek = "semana"
+
+	// actionAddScheduleException adds one exception, with its direction declared by the select.
+	actionAddScheduleException = "excepcion"
+
+	// actionRemoveScheduleException removes one exception the list rendered. It is not destructive in
+	// the sense B6 protects (the weekly schedule is untouched), and the row it names is right above the
+	// button, so it needs no second gate.
+	actionRemoveScheduleException = "quitar-excepcion"
+)
+
+// The fields of the three submissions: the account every action names, the exception being removed, and
+// the four facts of an exception (its direction, its two dates and its optional window).
+//
+// They are the panel's own names rather than a DTO's wire vocabulary because no DTO carries this form:
+// usecase.AddExceptionRequest is the carrier, and it is not a wire shape. `excepcion_id` is the hidden
+// field the list fills in — the one thing a person cannot type.
+const (
+	formScheduleStaff         = "staff"
+	formScheduleExceptionID   = "excepcion_id"
+	formScheduleExceptionKind = "tipo"
+	formScheduleExceptionFrom = "fecha_desde"
+	formScheduleExceptionTo   = "fecha_hasta"
+	formScheduleExceptionOpen = "desde"
+	formScheduleExceptionShut = "hasta"
+)
+
+// The two prefixes of the week's cells: a window of a day is the pair `abre_<día>_<tramo>` and
+// `cierra_<día>_<tramo>`, with the day in the DOMAIN's numbering (0 = domingo … 6 = sábado) and the
+// slot a number the document chose.
+//
+// The day travels as a number instead of a name on purpose: the numbering is what domain.ScheduleEntry
+// carries and what the schema checks, so there is one scale and not a translation table that could
+// disagree with it. A day outside that vocabulary is a submission this transport cannot read and is
+// refused with its own sentence — never dropped, because a dropped window would be saved as a week the
+// person never declared.
+const (
+	scheduleOpenPrefix  = "abre_"
+	scheduleClosePrefix = "cierra_"
+)
+
+// minScheduleSlotsPerDay is how many windows a day's row offers before the document has to grow: the
+// usual day has one (a morning or an afternoon block), and a row that offered only what is stored would
+// leave the person nowhere to add the second.
+const minScheduleSlotsPerDay = 3
+
+// The copy of the THREE families of answer this transport owns, and of the one selection notice: the
+// form it could not read, and the account a request named that the team read did not offer.
+//
+// Every schedule rule — a window that ends before it starts, two windows that touch, a date that does
+// not exist, an `extra` that covers a whole day, the role itself — is the use case's sentence, and
+// restating one here would be the second owner the panel forbids.
+const (
+	// msgScheduleSlotInvalid: the submission names a day or a slot the document does not have.
+	msgScheduleSlotInvalid = "el formulario de horarios nombra un día o un tramo que esta página no tiene: volvé a enviarlo con sus propios campos."
+
+	// msgScheduleClockInvalid: a cell that is not a clock. The value never becomes a minute, so no use
+	// case rule was skipped; the RANGE of the clock is still the domain's, which is why 07:00–06:00
+	// travels and is refused by its own sentence.
+	msgScheduleClockInvalid = "las horas del horario se escriben como HH:MM, por ejemplo 09:30: revisá las que tipeaste."
+
+	// msgScheduleWindowIncomplete: one end of a window without the other. Guessing — closing at the end
+	// of the day, or dropping the half — would store a week nobody declared.
+	msgScheduleWindowIncomplete = "un tramo del horario tiene una sola punta: si abrís una ventana, cerrala; si ese tramo no se usa, dejá las dos horas vacías."
+
+	// msgSchedulesStaffNotBookable is the honest answer of a request that named an account the team read
+	// does not offer as bookable: the page shows a calendar, and it must not show one for an account a
+	// hand-written id invented.
+	msgSchedulesStaffNotBookable = "esa cuenta no está entre el staff agendable del negocio: abajo ves a otra persona. elegí a quién querés configurarle los horarios."
+)
+
+// The four ports of the schedules screen: the week's read, the week's write and the two exception
+// writes. All four are answered by the SAME usecase.ScheduleAdmin the MCP tools of RF10 already use —
+// a second instance would be a second wiring of one set of ports and of one permission rule.
+type (
+	// StaffScheduleReader is RF10's calendar read: the week and the exceptions of one bookable account.
+	// *usecase.ScheduleAdmin satisfies it.
+	StaffScheduleReader interface {
+		ListSchedule(ctx context.Context, caller auth.Caller, staffID string) (usecase.StaffSchedule, error)
+	}
+
+	// StaffScheduleSetter is RF10's whole-week save: the payload is validated as a week before anything
+	// is written, and the answer is the calendar read back. *usecase.ScheduleAdmin satisfies it.
+	StaffScheduleSetter interface {
+		SetSchedule(ctx context.Context, caller auth.Caller, request usecase.SetScheduleRequest) (usecase.StaffSchedule, error)
+	}
+
+	// StaffScheduleExceptionAdder adds one exception in either direction. The vocabulary, the dates and
+	// the window are the use case's rules. *usecase.ScheduleAdmin satisfies it.
+	StaffScheduleExceptionAdder interface {
+		AddException(ctx context.Context, caller auth.Caller, request usecase.AddExceptionRequest) (domain.HoursException, error)
+	}
+
+	// StaffScheduleExceptionRemover removes one exception of one account. The account travels with the
+	// id because the port's own rule is that an id from another staff member's calendar must not be
+	// removable by naming it. *usecase.ScheduleAdmin satisfies it.
+	StaffScheduleExceptionRemover interface {
+		RemoveException(ctx context.Context, caller auth.Caller, staffID, exceptionID string) error
+	}
+)
+
+// schedulesView is everything the schedules document renders. It is built by the handler and read by
+// the template, and it carries no container and no use case.
+type schedulesView struct {
+	// Staff are the bookable accounts the page offers, each one with the link that reads its calendar.
+	Staff []scheduleStaffOption
+
+	// Selected is the account whose calendar is rendered and SelectedName the name a person reads for
+	// it — never the UUID, which is only the hidden field of every form.
+	Selected     string
+	SelectedName string
+
+	// Buffer is the stored buffer as the page reads it, taken from the team read because that is where
+	// the column's NULL ("no buffer configured") is still distinguishable from an explicit 0. The value
+	// is edited on the team screen, and this page says so.
+	Buffer string
+
+	// Days are the seven days of the week with the windows each one has. Every day is present, because
+	// a week the business never configured is a week with no windows and not a missing day.
+	Days []scheduleDay
+
+	// Exceptions are the exceptions in both directions, in the read's own order.
+	Exceptions []scheduleExceptionRow
+
+	// Exception is the form's state: the defaults on a first paint, or exactly what the person
+	// submitted when the use case refused it.
+	Exception scheduleExceptionForm
+
+	// HasStaff reports that the page found a bookable account to work on. False means the document has
+	// no form at all — there is no calendar to edit — and it says why.
+	HasStaff bool
+
+	// Notice is the sentence of a read the use case refused, or of a request that named an account the
+	// team read does not offer. Empty when there is nothing to say.
+	Notice string
+}
+
+// scheduleStaffOption is one account the page offers to configure.
+type scheduleStaffOption struct {
+	// ID is the internal UUID. It travels in the link and in the hidden fields, and it is never
+	// rendered as text.
+	ID string
+
+	// Name is the human-facing name, with the address as the fallback identity of a row that carries
+	// none — the team screen's own rule.
+	Name string
+
+	// URL reads this account's calendar without a script: a GET of the same page naming the account.
+	URL string
+}
+
+// scheduleDay is one day of the week and the windows it offers.
+type scheduleDay struct {
+	// Weekday is the domain's numbering (0 = domingo … 6 = sábado).
+	Weekday int
+
+	// Name is the Spanish label of that day, the one the person reads.
+	Name string
+
+	// Slots are the window cells, in slot order. Every slot is rendered, including the empty ones: they
+	// are where a new window is typed.
+	Slots []scheduleSlot
+}
+
+// scheduleSlot is one pair of cells: when a window opens and when it closes.
+type scheduleSlot struct {
+	// OpenField and CloseField are the names this pair posts, and OpenID and CloseID the ids its labels
+	// point at. They are composed here so the template never builds a field name.
+	OpenField  string
+	CloseField string
+	OpenID     string
+	CloseID    string
+
+	// OpenValue and CloseValue are the values the cells carry: the stored window as HH:MM, or the
+	// submission's own text when a save was refused.
+	OpenValue  string
+	CloseValue string
+}
+
+// scheduleExceptionRow is one exception of the list.
+type scheduleExceptionRow struct {
+	// ID is the hidden field the removal posts.
+	ID string
+
+	// Kind is the direction in the page's words, Dates the calendar range and Window the hours — or the
+	// whole day, which only a block may be.
+	Kind   string
+	Dates  string
+	Window string
+}
+
+// scheduleExceptionForm is the exception form's state. Every field is the page's TEXT, so a typo is
+// echoed back exactly as it was typed instead of being dropped by a parse.
+type scheduleExceptionForm struct {
+	Kind  string
+	From  string
+	To    string
+	Start string
+	End   string
+}
+
+// scheduleDraft is what a submission carries back to the document when its action is refused: the
+// account it named, the week it typed (or nil when the request never submitted one) and the exception
+// form's values. It is the echo, not the store: what the page shows for the rows that were NOT
+// submitted is still the read's.
+type scheduleDraft struct {
+	Requested string
+	Week      []domain.ScheduleEntry
+	Exception scheduleExceptionForm
+}
+
+// handleSettingsSchedules answers the screen's ONE route, and the METHOD decides which half runs: POST
+// is the dispatcher, GET is the document.
+//
+// The method is checked inside the handler and never as two mux patterns, and the refusal names both
+// methods: a PUT or a DELETE is answered with `Allow: POST, GET`, not with the half of the route a
+// pattern happened to match.
+func (h *Handler) handleSettingsSchedules(w http.ResponseWriter, r *http.Request, session sessionState) {
+	if r.Method == http.MethodPost {
+		h.handleScheduleAction(w, r, session)
+		return
+	}
+	if r.Method != http.MethodGet {
+		h.methodNotAllowed(w, http.MethodPost, http.MethodGet)
+		return
+	}
+
+	// The document's order is the panel's:
+	//
+	//  1. the session: without one, the login;
+	//  2. the caller, whose ROLE is read from the rows on every request, and the Owner/Admin gate. A
+	//     staff member, a client or an account that may no longer act answers the login, because there
+	//     is nothing to tell apart for the person — and no use case is called, because a refused page
+	//     has nothing to read;
+	//  3. the calendar, which is showSchedules.
+	if !session.Active {
+		redirectToLogin(w, r)
+		return
+	}
+
+	caller, ok, err := h.panelCaller(r.Context(), session)
+	if err != nil {
+		log.Printf("panel: no se pudo resolver el caller de los horarios: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+	// CanManageWorkflows is owner and admin, and it answers false for an unrecognized role: the gate
+	// fails closed. What a mutation is allowed to contain, and who may run it, is the use case's — this
+	// gate only decides who may see the screen.
+	if !ok || !caller.Role.CanManageWorkflows() {
+		redirectToLogin(w, r)
+		return
+	}
+
+	h.showSchedules(w, r, caller, &scheduleDraft{
+		Requested: strings.TrimSpace(r.URL.Query().Get(formScheduleStaff)),
+		Exception: scheduleExceptionDefaults(),
+	}, "")
+}
+
+// handleScheduleAction answers POST /settings/horarios. It is a DISPATCHER: the form's hidden `accion`
+// field says which of the page's submissions it is.
+//
+// The prologue is the board's POST prologue, reused rather than copied (beginBoardAction): the session
+// first, because "sin sesión → 303 /login" holds for every POST of the panel; the double-submit token
+// second, BEFORE any use case, so a request without it cannot read, write or disclose anything; the
+// caller last, whose role the rows answer.
+//
+// A submission that names no action — or one this route does not have — is a malformed submission, not a
+// method problem: the verb is the one the route accepts, so it answers this same document with the
+// panel's sentence and executes nothing (the catalog's, the areas' and the team's rule, advisory R2-001
+// of review-7b3bf86d7f351168).
+func (h *Handler) handleScheduleAction(w http.ResponseWriter, r *http.Request, session sessionState) {
+	caller, ok := h.beginBoardAction(w, r, session)
+	if !ok {
+		return
+	}
+
+	draft := &scheduleDraft{
+		Requested: strings.TrimSpace(r.PostForm.Get(formScheduleStaff)),
+		Exception: scheduleExceptionFromForm(r.PostForm),
+	}
+	switch strings.TrimSpace(r.PostForm.Get(formScheduleAction)) {
+	case actionSaveWeek:
+		h.saveScheduleWeek(w, r, caller, draft)
+	case actionAddScheduleException:
+		h.addScheduleException(w, r, caller, draft)
+	case actionRemoveScheduleException:
+		h.removeScheduleException(w, r, caller, draft)
+	default:
+		h.showSchedules(w, r, caller, draft, msgUnknownAction)
+	}
+}
+
+// saveScheduleWeek maps the week's cells onto usecase.SetScheduleRequest and lets the use case decide:
+// the transport reads, the use case validates the week as a week and writes it in one transaction, and
+// the answer becomes a status.
+//
+// A week the form could not be read from is this transport's refusal and it keeps every cell the person
+// typed; a week the use case refuses keeps them too, because the echo travels in the draft. Nothing
+// reaches the store in either case: the use case validates the whole payload before it writes.
+func (h *Handler) saveScheduleWeek(w http.ResponseWriter, r *http.Request, caller auth.Caller, draft *scheduleDraft) {
+	entries, refusal := scheduleWeekFromForm(r.PostForm)
+	draft.Week = entries
+	if refusal != "" {
+		h.showSchedules(w, r, caller, draft, refusal)
+		return
+	}
+
+	if _, err := h.deps.Settings.ScheduleSet.SetSchedule(r.Context(), caller, usecase.SetScheduleRequest{
+		StaffID: draft.Requested,
+		Entries: entries,
+		// nil is the use case's "leave the buffer as it is": the buffer is configured on the team
+		// screen, and a calendar save must not reset a number this form does not own.
+		BufferMin: nil,
+	}); err != nil {
+		h.scheduleActionError(w, r, caller, draft, err)
+		return
+	}
+	h.schedulesSaved(w, r, caller, draft.Requested)
+}
+
+// addScheduleException maps the exception form onto usecase.AddExceptionRequest and lets the use case
+// decide. The dates cross VERBATIM — the use case trims and validates them — and the two clock cells
+// become the optional window, with both empty meaning the whole day (which only a block may be).
+func (h *Handler) addScheduleException(w http.ResponseWriter, r *http.Request, caller auth.Caller, draft *scheduleDraft) {
+	request, blocker := scheduleExceptionRequest(r.PostForm, draft.Requested)
+	if blocker != "" {
+		h.showSchedules(w, r, caller, draft, blocker)
+		return
+	}
+
+	if _, err := h.deps.Settings.ScheduleExceptionAdd.AddException(r.Context(), caller, request); err != nil {
+		h.scheduleActionError(w, r, caller, draft, err)
+		return
+	}
+	h.schedulesSaved(w, r, caller, draft.Requested)
+}
+
+// removeScheduleException removes one exception of the account the request names. The account travels
+// with the id, so a hand-written submission cannot remove somebody else's row by naming it: the port
+// answers the same semantic refusal as an id that does not exist.
+func (h *Handler) removeScheduleException(w http.ResponseWriter, r *http.Request, caller auth.Caller, draft *scheduleDraft) {
+	exceptionID := strings.TrimSpace(r.PostForm.Get(formScheduleExceptionID))
+	if err := h.deps.Settings.ScheduleExceptionRemove.RemoveException(
+		r.Context(), caller, draft.Requested, exceptionID); err != nil {
+		h.scheduleActionError(w, r, caller, draft, err)
+		return
+	}
+	h.schedulesSaved(w, r, caller, draft.Requested)
+}
+
+// showSchedules reads the team, resolves the account to work on, reads its calendar and renders the
+// document. Every path that answers the page comes through here — the GET, a refused action and a
+// malformed submission — so the rows a person sees are always the store's, never an echo of the
+// submission.
+//
+// alert is the sentence THIS request produced: the use case's rejection or the refusal of a form this
+// transport could not read. It is never set by the GET, whose sentence comes from the cookie.
+func (h *Handler) showSchedules(w http.ResponseWriter, r *http.Request, caller auth.Caller, draft *scheduleDraft, alert string) {
+	view := schedulesView{Exception: draft.Exception}
+
+	// The account is chosen from the team read and never from a typed id: this is the S3a read the staff
+	// screen already renders, filtered to the accounts that can carry a calendar.
+	team, err := h.deps.Settings.InternalAccounts.List(r.Context(), caller)
+	if err != nil {
+		var semantic *domain.SemanticError
+		if !errors.As(err, &semantic) {
+			// A broken store is the panel's one 500: an empty list dressed as "no hay staff agendable"
+			// would be a different and false answer (S-C2's rule).
+			log.Printf("panel: no se pudieron leer las cuentas para los horarios: %v", err)
+			h.renderError(w, http.StatusInternalServerError, msgInternal)
+			return
+		}
+		view.Notice = semantic.Message()
+		h.renderSchedulesPage(w, r, &view, alert)
+		return
+	}
+
+	bookable := scheduleBookableAccounts(team.Accounts)
+	view.Staff = scheduleStaffOptions(bookable)
+	selected, found := schedulePickAccount(bookable, draft.Requested)
+	view.Selected, view.HasStaff = selected.ID, found
+	view.SelectedName = scheduleAccountName(selected)
+	view.Buffer = scheduleBufferLabel(selected.BufferMinutes)
+	if draft.Requested != "" && draft.Requested != view.Selected && view.Notice == "" {
+		// The request named an account this page does not offer. The calendar below is another person's,
+		// and the document says so instead of silently answering a different question.
+		view.Notice = msgSchedulesStaffNotBookable
+	}
+
+	if view.HasStaff {
+		schedule, err := h.deps.Settings.ScheduleRead.ListSchedule(r.Context(), caller, view.Selected)
+		if err != nil {
+			var semantic *domain.SemanticError
+			if !errors.As(err, &semantic) {
+				log.Printf("panel: no se pudo leer el horario del staff: %v", err)
+				h.renderError(w, http.StatusInternalServerError, msgInternal)
+				return
+			}
+			if view.Notice == "" {
+				view.Notice = semantic.Message()
+			}
+		} else {
+			view.Exceptions = scheduleExceptionRows(schedule.Exceptions)
+			// A refused week save shows the week the person TYPED: the read's rows are the store's,
+			// and echoing them would hide the very values the sentence above is about. A nil
+			// draft.Week is every other request, the GET included.
+			week := schedule.Entries
+			if draft.Week != nil {
+				week = draft.Week
+			}
+			view.Days = scheduleDays(week)
+		}
+	}
+
+	h.renderSchedulesPage(w, r, &view, alert)
+}
+
+// renderSchedulesPage writes the document: the flash of a previous load and the sentence of this one,
+// both decided BEFORE the body — a Set-Cookie after WriteHeader is ignored, and the deletion of a flash
+// must travel with the very body that shows it (B5).
+func (h *Handler) renderSchedulesPage(w http.ResponseWriter, r *http.Request, view *schedulesView, alert string) {
+	flash := h.schedulesFlash(w, r, view, alert)
+
+	// The token is minted after the reads and before the body: every form of this document repeats it,
+	// and a Set-Cookie written after WriteHeader is ignored.
+	csrfValue, err := h.ensureCSRF(w, r)
+	if err != nil {
+		log.Printf("panel: no se pudo emitir el token CSRF de los horarios: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+
+	h.render(w, http.StatusOK, templateSettingsSchedules, pageData{
+		Stylesheet: h.stylesheetURL(),
+		CSRF:       csrfValue,
+		Flash:      flash,
+		Alert:      alert,
+		Schedules:  view,
+	})
+}
+
+// schedulesFlash answers the sentence a PREVIOUS load parked, and only when the page has nothing of its
+// own to say: an alert belongs to this request and a notice to a read this request ran, while the flash
+// belongs to the load before, so the two never share the document. A refused read does not consume it
+// either (the board's rider R3-001 rule).
+func (h *Handler) schedulesFlash(w http.ResponseWriter, r *http.Request, view *schedulesView, alert string) string {
+	if alert != "" || view.Notice != "" {
+		return ""
+	}
+	return h.takeFlashSentence(w, r)
+}
+
+// schedulesSaved is the shape of a write: the confirmation travels as an opaque token and the browser is
+// sent back to the SAME account's calendar (Post/Redirect/Get), so a reload never repeats it and the
+// person keeps their place instead of landing on whoever the read answers first.
+//
+// A store that cannot mint the token does NOT lose the confirmation (the rider the board, the editor, the
+// catalog, the areas and the team already follow): it is rendered on the document this request answers
+// instead.
+func (h *Handler) schedulesSaved(w http.ResponseWriter, r *http.Request, caller auth.Caller, staffID string) {
+	location := scheduleLocation(staffID)
+	if h.setFlashText(w, r, msgOperationDone) {
+		seeOther(w, r, location)
+		return
+	}
+	h.showSchedules(w, r, caller, &scheduleDraft{
+		Requested: staffID,
+		Exception: scheduleExceptionDefaults(),
+	}, msgOperationDone)
+}
+
+// scheduleActionError maps a failed action onto this page's answer. A *domain.SemanticError is the
+// business answer and becomes the page's alert with the sentence the use case wrote — never a copy of it
+// here — and the values the person submitted come back with it. Anything else is the store failing: the
+// panel's generic 500, never a redirect that would disguise it.
+func (h *Handler) scheduleActionError(w http.ResponseWriter, r *http.Request, caller auth.Caller, draft *scheduleDraft, err error) {
+	var semantic *domain.SemanticError
+	if errors.As(err, &semantic) {
+		// Nothing was written: the use case validates the whole payload before it persists.
+		h.showSchedules(w, r, caller, draft, semantic.Message())
+		return
+	}
+	log.Printf("panel: la escritura sobre los horarios falló: %v", err)
+	h.renderError(w, http.StatusInternalServerError, msgInternal)
+}
+
+// --- the week's cells ------------------------------------------------------
+
+// scheduleWeekFromForm reads the submitted cells into the week's entries, and answers the sentence of a
+// form this transport could not read.
+//
+// Three decisions worth keeping:
+//
+//   - the cells are visited in a SORTED order of field name, so a submission with two unreadable values
+//     always produces the same sentence instead of whichever the map happened to yield first;
+//   - an unreadable day or slot is a REFUSAL and not a skip: dropping it would save a week that silently
+//     lacks a window the person typed. The same is true of a half-written pair;
+//   - the entries it COULD read are returned WITH the refusal, and reading continues past a bad cell, so
+//     the document echoes the whole week the person typed: a typo in one window must not erase the other
+//     six days, and stopping at the first error would erase the ones after it.
+func scheduleWeekFromForm(form url.Values) ([]domain.ScheduleEntry, string) {
+	entries := make([]domain.ScheduleEntry, 0, len(form))
+	keys := make([]string, 0, len(form))
+	for key := range form {
+		if strings.HasPrefix(key, scheduleOpenPrefix) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+
+	refusal := ""
+	for _, key := range keys {
+		suffix := strings.TrimPrefix(key, scheduleOpenPrefix)
+		weekday, slot, ok := scheduleSlotOf(suffix)
+		if !ok || weekday < 0 || weekday > 6 || slot < 0 {
+			refusal = firstRefusal(refusal, msgScheduleSlotInvalid)
+			continue
+		}
+
+		openMin, openSet, problem := scheduleClockField(form.Get(key))
+		if problem != "" {
+			refusal = firstRefusal(refusal, problem)
+			continue
+		}
+		closeMin, closeSet, problem := scheduleClockField(form.Get(scheduleClosePrefix + suffix))
+		if problem != "" {
+			refusal = firstRefusal(refusal, problem)
+			continue
+		}
+		switch {
+		case !openSet && !closeSet:
+			// An empty pair is an unused slot: that is what a day with no second window looks like.
+			continue
+		case openSet != closeSet:
+			refusal = firstRefusal(refusal, msgScheduleWindowIncomplete)
+			continue
+		}
+		entries = append(entries, domain.ScheduleEntry{Weekday: weekday, StartMin: openMin, EndMin: closeMin})
+	}
+	return entries, refusal
+}
+
+// firstRefusal keeps the FIRST sentence of a submission with more than one unreadable cell, so the
+// document says one thing: the feed is a page, not a list of complaints.
+func firstRefusal(current, found string) string {
+	if current != "" {
+		return current
+	}
+	return found
+}
+
+// scheduleSlotOf reads the `<día>_<tramo>` suffix of a week cell. Both halves are numbers: the day in the
+// domain's numbering and the slot the document chose.
+func scheduleSlotOf(suffix string) (weekday, slot int, ok bool) {
+	parts := strings.Split(suffix, "_")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	day, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, 0, false
+	}
+	index, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0, 0, false
+	}
+	return day, index, true
+}
+
+// scheduleClockField reads one clock cell as minutes since midnight.
+//
+// Empty is "not stated" (the caller decides what the pair means); anything that is not a clock is the
+// transport's refusal, because the carrier has no way to express a typo. The VALUE crosses as minutes
+// without clamping: 07:00–06:00 and 25:00 are read and then refused by domain.ScheduleEntry.Validate,
+// whose sentences are the business's. Only the minute half is bounded here — 10:75 is not a clock, and
+// turning it into 11:15 would be normalizing a value the person did not write.
+func scheduleClockField(raw string) (int, bool, string) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return 0, false, ""
+	}
+	parts := strings.Split(value, ":")
+	if len(parts) != 2 {
+		return 0, false, msgScheduleClockInvalid
+	}
+	hours, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, false, msgScheduleClockInvalid
+	}
+	minutes, err := strconv.Atoi(parts[1])
+	if err != nil || minutes < 0 || minutes > 59 {
+		return 0, false, msgScheduleClockInvalid
+	}
+	return hours*60 + minutes, true, ""
+}
+
+// --- the exceptions --------------------------------------------------------
+
+// scheduleExceptionDefaults is the exception form on a fresh paint: a block, because it is the direction
+// a business declares most often, with every other cell empty.
+func scheduleExceptionDefaults() scheduleExceptionForm {
+	return scheduleExceptionForm{Kind: string(domain.ExceptionBlock)}
+}
+
+// scheduleExceptionFromForm reads the form's values verbatim. It applies no rule: this is the page's
+// echo, not the carrier.
+func scheduleExceptionFromForm(form url.Values) scheduleExceptionForm {
+	return scheduleExceptionForm{
+		Kind:  form.Get(formScheduleExceptionKind),
+		From:  form.Get(formScheduleExceptionFrom),
+		To:    form.Get(formScheduleExceptionTo),
+		Start: form.Get(formScheduleExceptionOpen),
+		End:   form.Get(formScheduleExceptionShut),
+	}
+}
+
+// scheduleExceptionRequest maps the exception form onto the use case's carrier. The dates and the
+// direction cross VERBATIM — the use case trims and validates them, and its sentence names the field it
+// refused — while the two optional clocks become the window, with both empty meaning the whole day.
+//
+// The second answer is this transport's own refusal, empty when the form could be read: it exists only
+// for a clock cell that is not a clock.
+func scheduleExceptionRequest(form url.Values, staffID string) (usecase.AddExceptionRequest, string) {
+	start, startSet, refusal := scheduleClockField(form.Get(formScheduleExceptionOpen))
+	if refusal != "" {
+		return usecase.AddExceptionRequest{}, refusal
+	}
+	end, endSet, refusal := scheduleClockField(form.Get(formScheduleExceptionShut))
+	if refusal != "" {
+		return usecase.AddExceptionRequest{}, refusal
+	}
+
+	request := usecase.AddExceptionRequest{
+		StaffID:   staffID,
+		Kind:      domain.ExceptionKind(form.Get(formScheduleExceptionKind)),
+		StartDate: form.Get(formScheduleExceptionFrom),
+		EndDate:   form.Get(formScheduleExceptionTo),
+	}
+	// One end without the other is not a window the domain can phrase better: it is a form the transport
+	// could not read. The same sentence the week uses says it, because it is the same mistake.
+	if startSet != endSet {
+		return usecase.AddExceptionRequest{}, msgScheduleWindowIncomplete
+	}
+	if startSet {
+		request.StartMin, request.EndMin = &start, &end
+	}
+	return request, ""
+}
+
+// --- rendering helpers -----------------------------------------------------
+
+// scheduleBookableAccounts filters the team read to the accounts that can carry a calendar: bookable and
+// active, which is the pair BookableStaffDirectory documents as the meaning of "bookable staff". The
+// filter is the SELECTION's, not a rule: the use case re-proves the same fact when it writes.
+func scheduleBookableAccounts(accounts []domain.InternalAccount) []domain.InternalAccount {
+	bookable := make([]domain.InternalAccount, 0, len(accounts))
+	for _, account := range accounts {
+		if account.IsBookable && account.IsActive {
+			bookable = append(bookable, account)
+		}
+	}
+	return bookable
+}
+
+// scheduleStaffOptions renders the chooser. Each option links to the same page naming the account, so
+// switching people needs no script and no second route.
+func scheduleStaffOptions(accounts []domain.InternalAccount) []scheduleStaffOption {
+	options := make([]scheduleStaffOption, 0, len(accounts))
+	for _, account := range accounts {
+		options = append(options, scheduleStaffOption{
+			ID:   account.ID,
+			Name: scheduleAccountName(account),
+			URL:  scheduleLocation(account.ID),
+		})
+	}
+	return options
+}
+
+// scheduleAccountName is the team screen's own rule for naming a row: the display name, and the address
+// as the fallback identity — never the UUID.
+func scheduleAccountName(account domain.InternalAccount) string {
+	if name := strings.TrimSpace(account.DisplayName); name != "" {
+		return name
+	}
+	return account.Email
+}
+
+// schedulePickAccount resolves the account the calendar belongs to: the one the request named when the
+// team read offers it, and otherwise the first bookable account. found=false means there is nobody to
+// configure, and the document then has no calendar at all.
+func schedulePickAccount(accounts []domain.InternalAccount, requested string) (domain.InternalAccount, bool) {
+	if len(accounts) == 0 {
+		return domain.InternalAccount{}, false
+	}
+	for _, account := range accounts {
+		if requested != "" && account.ID == requested {
+			return account, true
+		}
+	}
+	return accounts[0], true
+}
+
+// scheduleDays renders the seven days of the week with their windows.
+//
+// The number of cells per day grows with the stored week: a day with three windows keeps one more empty
+// cell below them, because a row that offered only what is stored would leave the person nowhere to add
+// the next one — and the save REPLACES the whole week, so a truncated row would silently delete it.
+func scheduleDays(entries []domain.ScheduleEntry) []scheduleDay {
+	perDay := minScheduleSlotsPerDay
+	for weekday := 0; weekday < 7; weekday++ {
+		if count := scheduleEntriesOfDay(entries, weekday) + 1; count > perDay {
+			perDay = count
+		}
+	}
+
+	days := make([]scheduleDay, 0, 7)
+	for weekday := 0; weekday < 7; weekday++ {
+		slots := make([]scheduleSlot, 0, perDay)
+		windows := scheduleEntriesOnDay(entries, weekday)
+		for index := 0; index < perDay; index++ {
+			suffix := strconv.Itoa(weekday) + "_" + strconv.Itoa(index+1)
+			slot := scheduleSlot{
+				OpenField:  scheduleOpenPrefix + suffix,
+				CloseField: scheduleClosePrefix + suffix,
+				OpenID:     "horario-" + strconv.Itoa(weekday) + "-" + strconv.Itoa(index+1) + "-abre",
+				CloseID:    "horario-" + strconv.Itoa(weekday) + "-" + strconv.Itoa(index+1) + "-cierra",
+			}
+			if index < len(windows) {
+				slot.OpenValue = scheduleClockLabel(windows[index].StartMin)
+				slot.CloseValue = scheduleClockLabel(windows[index].EndMin)
+			}
+			slots = append(slots, slot)
+		}
+		days = append(days, scheduleDay{Weekday: weekday, Name: scheduleWeekdayName(weekday), Slots: slots})
+	}
+	return days
+}
+
+// scheduleEntriesOfDay counts the windows of one day.
+func scheduleEntriesOfDay(entries []domain.ScheduleEntry, weekday int) int {
+	count := 0
+	for _, entry := range entries {
+		if entry.Weekday == weekday {
+			count++
+		}
+	}
+	return count
+}
+
+// scheduleEntriesOnDay returns the windows of one day in the order they were given: the use case reads
+// the week back sorted by (weekday, start), and the draft of a refused save keeps the submission's order,
+// which is the order the person typed their cells in.
+func scheduleEntriesOnDay(entries []domain.ScheduleEntry, weekday int) []domain.ScheduleEntry {
+	windows := make([]domain.ScheduleEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Weekday == weekday {
+			windows = append(windows, entry)
+		}
+	}
+	return windows
+}
+
+// scheduleExceptionRows maps the read's exceptions onto the list, in the read's own order.
+func scheduleExceptionRows(exceptions []domain.HoursException) []scheduleExceptionRow {
+	rows := make([]scheduleExceptionRow, 0, len(exceptions))
+	for _, exception := range exceptions {
+		rows = append(rows, scheduleExceptionRow{
+			ID:     exception.ID,
+			Kind:   exception.Kind.Label(),
+			Dates:  scheduleExceptionDates(exception),
+			Window: scheduleExceptionWindow(exception),
+		})
+	}
+	return rows
+}
+
+// scheduleExceptionDates reads the calendar range: one date when the exception covers one day, and the
+// two ends when it covers a holiday or a season.
+func scheduleExceptionDates(exception domain.HoursException) string {
+	if exception.StartDate == exception.EndDate {
+		return exception.StartDate
+	}
+	return "del " + exception.StartDate + " al " + exception.EndDate
+}
+
+// scheduleExceptionWindow reads the hours of an exception: the window it names, or the whole day when it
+// names none — which the schema allows for a block alone.
+func scheduleExceptionWindow(exception domain.HoursException) string {
+	if exception.StartMin == nil || exception.EndMin == nil {
+		return "todo el día"
+	}
+	return scheduleClockLabel(*exception.StartMin) + "–" + scheduleClockLabel(*exception.EndMin)
+}
+
+// scheduleWeekdayName names a weekday in the Owner's vocabulary. The numbering is the domain's
+// (0 = domingo … 6 = sábado), so this map is a LABEL and never a second scale.
+func scheduleWeekdayName(weekday int) string {
+	switch weekday {
+	case 0:
+		return "domingo"
+	case 1:
+		return "lunes"
+	case 2:
+		return "martes"
+	case 3:
+		return "miércoles"
+	case 4:
+		return "jueves"
+	case 5:
+		return "viernes"
+	case 6:
+		return "sábado"
+	}
+	return "día " + strconv.Itoa(weekday)
+}
+
+// scheduleClockLabel renders minutes since midnight as HH:MM. Minute 1440 is "24:00", the way the domain
+// documents the exclusive upper bound of a day.
+func scheduleClockLabel(minutes int) string {
+	return fmt.Sprintf("%02d:%02d", minutes/60, minutes%60)
+}
+
+// scheduleBufferLabel reads the stored buffer the way the team screen reads it: the NULL of the column
+// ("no buffer configured") says a different thing from an explicit 0, and the page keeps them apart.
+func scheduleBufferLabel(minutes *int) string {
+	if minutes == nil {
+		return "sin buffer configurado"
+	}
+	return strconv.Itoa(*minutes) + " min"
+}
+
+// scheduleLocation is the calendar of one account: the link of the chooser and the target of the
+// redirect after a write. The id is user data only in the sense that the request carried it, so it
+// travels escaped in the query.
+func scheduleLocation(staffID string) string {
+	if staffID == "" {
+		return pathSettingsSchedules
+	}
+	query := url.Values{}
+	query.Set(formScheduleStaff, staffID)
+	return pathSettingsSchedules + "?" + query.Encode()
 }

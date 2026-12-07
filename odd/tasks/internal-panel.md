@@ -1317,3 +1317,22 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
 - **Dos reglas nuevas que el modelo de datos no declara**, al backlog: el tope de 120 runas del
   `display_name` (sin CHECK en el esquema) y la validación de `buffer_min` contra un tope más estricto que
   el de la columna porque el panel no conoce la duración real de las clases de cita.
+
+**L40 — T6 S4: los horarios del staff, y tres advisories cerrados con RED** (2026-12-06)
+
+- **S4 entregado** (`/settings/horarios`): la semana de una persona agendable como una sola llamada a
+  `SetSchedule`, las excepciones en las dos direcciones y el buffer en lectura. El selector de persona sale
+  de la lectura de staff de S3a y **nunca de un id tipeado**: un id que la lectura no ofrece cae al primer
+  agendable y lo dice. El transporte rechaza sólo lo que no puede leer —reloj inválido, ventana a medias,
+  día o tramo fuera del vocabulario— y no normaliza nada de lo que el caso de uso valida.
+- **Los tres advisories de S3b se cerraron acá, y el worker los probó al revés**: reintrodujo cada defecto
+  para ver fallar el test nuevo antes de dar el arreglo por bueno. La aserción vacua pasó a tener un
+  **control** que lleva el plaintext; el id del formulario ya no llega al log; y una contraseña de sólo
+  espacios dejó de pasar el piso (las otras tres sentencias del bootstrap quedaron byte-idénticas).
+- **Hallazgo de contrato, al backlog**: `usecase.StaffSchedule.BufferMin` es un `int` y colapsa `NULL` en
+  `0`, así que el carrier del caso de uso **pierde** la distinción que L38 había fijado. El panel lo
+  esquivó leyendo el buffer de la lectura de cuentas; el arreglo de fondo es del carrier.
+- **Dos correcciones del worker sobre mis referencias**: los carriers de horarios son `usecase.*` y no
+  `dto.*` (por eso `schedules.go` no necesitó ni una línea), y los números de línea de RF10/RF16 estaban
+  corridos en uno. Ninguna cambia el alcance; quedan anotadas para que el próximo brief no las repita.
+- **Tamaño**: ~2150 líneas en un árbol de trabajo (S4 + los tres cierres).

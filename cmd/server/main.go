@@ -601,6 +601,13 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			InternalAccounts:      accountsAdmin,
 			InternalAccountCreate: accountsAdmin,
 			InternalAccountUpdate: accountsAdmin,
+			// La pantalla de horarios (S4) reusa el `scheduleAdmin` que los tools MCP de RF10 ya tienen: la
+			// semana se valida y se escribe como un solo agregado dentro del caso de uso, y el panel no decide
+			// ninguna regla de disponibilidad ni de rol.
+			ScheduleRead:            scheduleAdmin,
+			ScheduleSet:             scheduleAdmin,
+			ScheduleExceptionAdd:    scheduleAdmin,
+			ScheduleExceptionRemove: scheduleAdmin,
 		},
 	})
 	if err != nil {

@@ -130,9 +130,9 @@ type Dependencies struct {
 
 	// Settings is the business settings surface (T6 of odd/tasks/internal-panel.md). One value for
 	// the whole surface, validated together, and extended by each of its slices: S1 wires the
-	// catalog's three use cases and S2 the four of the areas (SettingsDependencies, settings.go), and
-	// the screens that follow add their own ports to the same struct instead of one field per screen
-	// here.
+	// catalog's three use cases, S2 the four of the areas, S3a/S3b the team's read and its two writes,
+	// and S4 the four of the schedules (SettingsDependencies, settings.go). The screens that follow add
+	// their own ports to the same struct instead of one field per screen here.
 	Settings *SettingsDependencies
 
 	// MintCSRF mints the token that ROTATES the double-submit after an authenticated login
@@ -253,6 +253,11 @@ func (h *Handler) routes() *http.ServeMux {
 	// and the dispatcher of its two writes (create an account with a password, edit one account's role,
 	// flags and buffer). The method is decided inside the handler, as on every other settings route.
 	mux.Handle(pathSettingsStaff, h.withSession(h.handleSettingsStaff))
+
+	// T6's schedules screen (S4): ONE route and two methods — the calendar of one bookable account, and the
+	// dispatcher of its three writes (the whole week, one exception, the removal of one exception). The
+	// method is decided inside the handler, as on every other settings route.
+	mux.Handle(pathSettingsSchedules, h.withSession(h.handleSettingsSchedules))
 
 	mux.Handle("/", h.withSession(h.handleDocument))
 	return mux
@@ -416,6 +421,10 @@ type pageData struct {
 	// with their role, their active and bookable flags and their buffer, plus the state of the account
 	// being created. It is nil for every other document.
 	Staff *staffView
+
+	// Schedules is the state of the schedules screen (T6 S4): the bookable accounts it offers, the calendar
+	// of the one it shows, and the state of the exception being added. It is nil for every other document.
+	Schedules *schedulesView
 
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix

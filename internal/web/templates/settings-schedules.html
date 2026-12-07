@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Horarios del staff · Panel interno</title>
+  {{if .Stylesheet}}<link rel="stylesheet" href="{{.Stylesheet}}">{{end}}
+</head>
+<body>
+  <main class="board">
+    <header class="board-header">
+      <h1 class="board-title">Horarios del staff</h1>
+      <p class="board-meta">La semana que cada persona agendable trabaja, más las excepciones en las dos direcciones: los días que no atiende y las ventanas que abre fuera de su semana.</p>
+    </header>
+
+    <!-- B5: el aviso de una sola vez. El texto lo escribió el servidor —la confirmación de una
+         operación, o el aviso de sesión vencida— y esta misma respuesta borra la cookie, así la
+         próxima carga ya no lo ve. Nunca se ecoa un valor del request. -->
+    {{if .Flash}}<div class="form-error" role="alert"><p>{{.Flash}}</p></div>{{end}}
+
+    <!-- El aviso que ESTA respuesta acaba de producir: la sentencia del caso de uso que rechazó la
+         escritura, el envío que no dice qué acción es, o el de una forma que este transporte no pudo
+         leer. Esta página no la reescribe nunca. -->
+    {{if .Alert}}<div class="form-error" role="alert"><p>{{.Alert}}</p></div>{{end}}
+
+    <!-- El aviso de una lectura rechazada, o el de un pedido que nombró una cuenta que la lectura del
+         equipo no ofrece. La sentencia es del servidor y acá no se reescribe. -->
+    {{if .Schedules.Notice}}<div class="form-error" role="alert"><p>{{.Schedules.Notice}}</p></div>{{end}}
+
+    {{if .Schedules.HasStaff}}
+    <!-- Quién se configura: las cuentas agendables que la lectura del equipo respondió, cada una con su
+         enlace. Elegir persona es un GET de esta misma página, así que la pantalla no necesita script. -->
+    <nav class="schedules-staff" aria-label="Staff agendable">
+      {{range .Schedules.Staff}}
+      <a class="schedules-staff-link{{if eq .ID $.Schedules.Selected}} schedules-staff-link-current{{end}}"
+         href="{{.URL}}"{{if eq .ID $.Schedules.Selected}} aria-current="page"{{end}}>{{.Name}}</a>
+      {{end}}
+    </nav>
+
+    <p class="card-meta">Horario de <span class="schedules-selected">{{.Schedules.SelectedName}}</span>. El buffer entre turnos es <span class="schedules-buffer">{{.Schedules.Buffer}}</span> y se configura en <a href="/settings/staff">Cuentas del equipo</a>, junto con el resto de la cuenta.</p>
+
+    <!-- La semana completa en un solo envío: el caso de uso reemplaza la semana entera y la valida como
+         una semana, así que un tramo inválido no guarda nada. Las horas se escriben HH:MM; un tramo con
+         las dos horas vacías es un tramo que no se usa. -->
+    <section class="schedules-week" aria-labelledby="schedules-week-title">
+      <h2 class="board-section-title" id="schedules-week-title">Semana</h2>
+      <form method="post" action="/settings/horarios" class="schedules-week-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="staff" value="{{.Schedules.Selected}}">
+        <table class="board-table schedules-week-table">
+          <thead>
+            <tr>
+              <th scope="col">Día</th>
+              <th scope="col">Abre</th>
+              <th scope="col">Cierra</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range $day := .Schedules.Days}}
+            {{range $index, $slot := $day.Slots}}
+            <tr>
+              {{if eq $index 0}}<th scope="row" rowspan="{{len $day.Slots}}" class="schedules-day">{{$day.Name}}</th>{{end}}
+              <td>
+                <label class="schedules-cell-label" for="{{$slot.OpenID}}">Abre</label>
+                <input id="{{$slot.OpenID}}" name="{{$slot.OpenField}}" type="text" inputmode="numeric"
+                       value="{{$slot.OpenValue}}" placeholder="09:00" autocomplete="off">
+              </td>
+              <td>
+                <label class="schedules-cell-label" for="{{$slot.CloseID}}">Cierra</label>
+                <input id="{{$slot.CloseID}}" name="{{$slot.CloseField}}" type="text" inputmode="numeric"
+                       value="{{$slot.CloseValue}}" placeholder="13:00" autocomplete="off">
+              </td>
+            </tr>
+            {{end}}
+            {{end}}
+          </tbody>
+        </table>
+        <button type="submit" name="accion" value="semana" class="button-primary">Guardar la semana</button>
+      </form>
+    </section>
+
+    <!-- Las excepciones: lo que la semana no dice. Un bloqueo cierra un rango (vacaciones, un feriado);
+         una ventana extra abre uno que la semana no cubre. Cada fila se quita con su propio formulario,
+         que lleva el id de la excepción como campo oculto: lo único que una persona no puede tipear. -->
+    <section class="schedules-exceptions" aria-labelledby="schedules-exceptions-title">
+      <h2 class="board-section-title" id="schedules-exceptions-title">Excepciones</h2>
+      {{if .Schedules.Exceptions}}
+      <table class="board-table">
+        <thead>
+          <tr>
+            <th scope="col">Tipo</th>
+            <th scope="col">Fechas</th>
+            <th scope="col">Horas</th>
+            <th scope="col">Quitar</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Schedules.Exceptions}}
+          <tr>
+            <td>{{.Kind}}</td>
+            <td>{{.Dates}}</td>
+            <td>{{.Window}}</td>
+            <td>
+              <form method="post" action="/settings/horarios" class="schedules-remove-form">
+                <input type="hidden" name="csrf" value="{{$.CSRF}}">
+                <input type="hidden" name="staff" value="{{$.Schedules.Selected}}">
+                <input type="hidden" name="excepcion_id" value="{{.ID}}">
+                <button type="submit" name="accion" value="quitar-excepcion">Quitar</button>
+              </form>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{else}}
+      <p class="card-meta">Esta persona no tiene excepciones: su disponibilidad es exactamente la semana de arriba.</p>
+      {{end}}
+
+      <form method="post" action="/settings/horarios" class="board-form schedules-exception-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="staff" value="{{.Schedules.Selected}}">
+        <div class="field">
+          <label for="schedules-exception-kind">Tipo</label>
+          <select id="schedules-exception-kind" name="tipo">
+            <option value="bloqueo"{{if eq .Schedules.Exception.Kind "bloqueo"}} selected{{end}}>bloqueo: cierra ese rango</option>
+            <option value="extra"{{if eq .Schedules.Exception.Kind "extra"}} selected{{end}}>ventana extra: abre ese rango</option>
+          </select>
+          <span class="help">Un bloqueo suspende la disponibilidad de la semana; una ventana extra agrega horas que la semana no tiene. La misma excepción, con la misma hora, hace una cosa o la otra según lo que elijas acá.</span>
+        </div>
+        <div class="field">
+          <label for="schedules-exception-from">Desde qué día</label>
+          <input id="schedules-exception-from" name="fecha_desde" type="text" value="{{.Schedules.Exception.From}}"
+                 placeholder="2026-01-31" autocomplete="off">
+          <span class="help">El formato es 2026-01-31.</span>
+        </div>
+        <div class="field">
+          <label for="schedules-exception-to">Hasta qué día</label>
+          <input id="schedules-exception-to" name="fecha_hasta" type="text" value="{{.Schedules.Exception.To}}"
+                 placeholder="2026-01-31" autocomplete="off">
+          <span class="help">Si la excepción dura un solo día, repetí la misma fecha.</span>
+        </div>
+        <div class="field">
+          <label for="schedules-exception-start">Desde qué hora</label>
+          <input id="schedules-exception-start" name="desde" type="text" inputmode="numeric"
+                 value="{{.Schedules.Exception.Start}}" placeholder="10:00" autocomplete="off">
+          <span class="help">Opcional. Las dos horas vacías significan el día completo, y sólo un bloqueo puede cubrirlo.</span>
+        </div>
+        <div class="field">
+          <label for="schedules-exception-end">Hasta qué hora</label>
+          <input id="schedules-exception-end" name="hasta" type="text" inputmode="numeric"
+                 value="{{.Schedules.Exception.End}}" placeholder="12:00" autocomplete="off">
+          <span class="help">Si escribís una hora, escribí la otra.</span>
+        </div>
+        <button type="submit" name="accion" value="excepcion" class="button-primary">Agregar la excepción</button>
+      </form>
+    </section>
+    {{else if not .Schedules.Notice}}
+    <!-- Sin nadie agendable no hay semana que editar: una tabla de siete días vacíos diría que la persona
+         no trabaja nunca. La frase dice de dónde sale la primera cuenta agendable. -->
+    <p class="card-meta">El negocio todavía no tiene una cuenta agendable y activa: los horarios son de quien puede recibir reservas. Se marca en <a href="/settings/staff">Cuentas del equipo</a>, y desde ahí esta pantalla le configura la semana.</p>
+    {{end}}
+  </main>
+</body>
+</html>

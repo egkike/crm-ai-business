@@ -92,16 +92,20 @@ func (s *stubCatalogUpdate) Execute(_ context.Context, caller auth.Caller, id st
 // scripts the field it needs.
 func panelSettingsFakes() *SettingsDependencies {
 	return &SettingsDependencies{
-		CatalogSearch:         &stubCatalogSearch{},
-		CatalogCreate:         &stubCatalogCreate{},
-		CatalogUpdate:         &stubCatalogUpdate{},
-		AreaList:              &stubAreaList{},
-		AreaCreate:            &stubAreaCreate{},
-		AreaRename:            &stubAreaRename{},
-		AreaDelete:            &stubAreaDelete{},
-		InternalAccounts:      &stubInternalAccounts{},
-		InternalAccountCreate: &stubInternalAccountCreate{},
-		InternalAccountUpdate: &stubInternalAccountUpdate{},
+		CatalogSearch:           &stubCatalogSearch{},
+		CatalogCreate:           &stubCatalogCreate{},
+		CatalogUpdate:           &stubCatalogUpdate{},
+		AreaList:                &stubAreaList{},
+		AreaCreate:              &stubAreaCreate{},
+		AreaRename:              &stubAreaRename{},
+		AreaDelete:              &stubAreaDelete{},
+		InternalAccounts:        &stubInternalAccounts{},
+		InternalAccountCreate:   &stubInternalAccountCreate{},
+		InternalAccountUpdate:   &stubInternalAccountUpdate{},
+		ScheduleRead:            &stubScheduleRead{},
+		ScheduleSet:             &stubScheduleSet{},
+		ScheduleExceptionAdd:    &stubScheduleExceptionAdd{},
+		ScheduleExceptionRemove: &stubScheduleExceptionRemove{},
 	}
 }
 
@@ -1597,6 +1601,10 @@ func TestNewHandlerRefusesAnIncompleteSettingsSurface(t *testing.T) {
 		{name: "sin listado de cuentas internas", mutate: func(d *SettingsDependencies) { d.InternalAccounts = nil }},
 		{name: "sin alta de cuentas internas", mutate: func(d *SettingsDependencies) { d.InternalAccountCreate = nil }},
 		{name: "sin edición de cuentas internas", mutate: func(d *SettingsDependencies) { d.InternalAccountUpdate = nil }},
+		{name: "sin lectura de horarios", mutate: func(d *SettingsDependencies) { d.ScheduleRead = nil }},
+		{name: "sin guardado del horario semanal", mutate: func(d *SettingsDependencies) { d.ScheduleSet = nil }},
+		{name: "sin alta de excepciones de horario", mutate: func(d *SettingsDependencies) { d.ScheduleExceptionAdd = nil }},
+		{name: "sin baja de excepciones de horario", mutate: func(d *SettingsDependencies) { d.ScheduleExceptionRemove = nil }},
 	}
 
 	for _, tc := range cases {
@@ -2483,4 +2491,996 @@ func TestStaffPasswordNeverReachesALogLine(t *testing.T) {
 	if strings.Contains(logged.String(), staffTypedPassword) {
 		t.Fatalf("la contraseña tipeada llegó al log; la salida es\n%s", logged.String())
 	}
+}
+
+// --- doubles and fixtures of the schedules screen (T6 S4) ------------------
+
+// stubScheduleRead is RF10's calendar read: it records the caller and the account of every call, so
+// "the page read the account the team read offered" is an observable fact, and answers the calendar a
+// test scripts.
+type stubScheduleRead struct {
+	callers  []auth.Caller
+	staffIDs []string
+	schedule usecase.StaffSchedule
+	err      error
+}
+
+func (s *stubScheduleRead) ListSchedule(_ context.Context, caller auth.Caller, staffID string) (usecase.StaffSchedule, error) {
+	s.callers = append(s.callers, caller)
+	s.staffIDs = append(s.staffIDs, staffID)
+	if s.err != nil {
+		return usecase.StaffSchedule{}, s.err
+	}
+	schedule := s.schedule
+	if schedule.StaffID == "" {
+		schedule.StaffID = staffID
+	}
+	return schedule, nil
+}
+
+// stubScheduleSet is RF10's whole-week save: the CARRIER the transport built is what the suite reads,
+// and a scripted error is the use case refusing the payload as a week.
+type stubScheduleSet struct {
+	requests []usecase.SetScheduleRequest
+	callers  []auth.Caller
+	err      error
+}
+
+func (s *stubScheduleSet) SetSchedule(_ context.Context, caller auth.Caller, request usecase.SetScheduleRequest) (usecase.StaffSchedule, error) {
+	s.requests = append(s.requests, request)
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return usecase.StaffSchedule{}, s.err
+	}
+	return usecase.StaffSchedule{StaffID: request.StaffID, Entries: request.Entries}, nil
+}
+
+// stubScheduleExceptionAdd is RF10's exception creation.
+type stubScheduleExceptionAdd struct {
+	requests []usecase.AddExceptionRequest
+	callers  []auth.Caller
+	err      error
+}
+
+func (s *stubScheduleExceptionAdd) AddException(_ context.Context, caller auth.Caller, request usecase.AddExceptionRequest) (domain.HoursException, error) {
+	s.requests = append(s.requests, request)
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return domain.HoursException{}, s.err
+	}
+	return domain.HoursException{
+		ID:        "3f0f0c1e-3333-4333-8333-cccccccccccc",
+		AccountID: request.StaffID,
+		Kind:      request.Kind,
+		StartDate: request.StartDate,
+		EndDate:   request.EndDate,
+		StartMin:  request.StartMin,
+		EndMin:    request.EndMin,
+	}, nil
+}
+
+// stubScheduleExceptionRemove is RF10's exception removal: the account and the id travel together,
+// because an id from another calendar must not be removable by naming it.
+type stubScheduleExceptionRemove struct {
+	staffIDs     []string
+	exceptionIDs []string
+	callers      []auth.Caller
+	err          error
+}
+
+func (s *stubScheduleExceptionRemove) RemoveException(_ context.Context, caller auth.Caller, staffID, exceptionID string) error {
+	s.staffIDs = append(s.staffIDs, staffID)
+	s.exceptionIDs = append(s.exceptionIDs, exceptionID)
+	s.callers = append(s.callers, caller)
+	return s.err
+}
+
+// scheduleSettings is the settings wiring of the schedules suite: the team read and the four calendar
+// ports, all addressable by the test that scripts them.
+func scheduleSettings() (*SettingsDependencies, *stubInternalAccounts, *stubScheduleRead, *stubScheduleSet, *stubScheduleExceptionAdd, *stubScheduleExceptionRemove) {
+	team, read := &stubInternalAccounts{}, &stubScheduleRead{}
+	set, add, remove := &stubScheduleSet{}, &stubScheduleExceptionAdd{}, &stubScheduleExceptionRemove{}
+	settings := panelSettingsFakes()
+	settings.InternalAccounts, settings.ScheduleRead = team, read
+	settings.ScheduleSet, settings.ScheduleExceptionAdd, settings.ScheduleExceptionRemove = set, add, remove
+	return settings, team, read, set, add, remove
+}
+
+// buildSchedulePanelForRole is the schedules suite's panel: the panel's real identity chain (session →
+// Accounts.AccountEligibility → auth.Caller) with the settings wiring of the screen.
+func buildSchedulePanelForRole(t *testing.T, settings *SettingsDependencies, role auth.Role) *Handler {
+	t.Helper()
+	return buildCatalogPanelForRole(t, settings, role)
+}
+
+const (
+	scheduleStaffID = "00000000-0000-4000-8000-0000000000a1"
+	scheduleIdleID  = "00000000-0000-4000-8000-0000000000a2"
+	scheduleBlockID = "3f0f0c1e-4444-4444-8444-dddddddddddd"
+	scheduleExtraID = "3f0f0c1e-5555-4555-8555-eeeeeeeeeeee"
+)
+
+// scheduleTeam is the team the schedules screen reads: the Owner (not bookable), a bookable staff
+// member with an explicit zero buffer, a bookable staff member with the schema's NULL buffer, a
+// bookable but DEACTIVATED account, and an admin with no agenda.
+func scheduleTeam() []domain.InternalAccount {
+	zero := 0
+	return []domain.InternalAccount{
+		{
+			ID:          ownerAccountID,
+			DisplayName: "Dueña del negocio",
+			Email:       "owner@example.com",
+			Role:        string(auth.RoleOwner),
+			IsActive:    true,
+		},
+		{
+			ID:            scheduleStaffID,
+			DisplayName:   "Ana Pérez",
+			Email:         "ana@example.com",
+			Role:          string(auth.RoleStaff),
+			IsActive:      true,
+			IsBookable:    true,
+			BufferMinutes: &zero,
+		},
+		{
+			ID:          scheduleIdleID,
+			DisplayName: "Carla Gómez",
+			Email:       "carla@example.com",
+			Role:        string(auth.RoleStaff),
+			IsActive:    true,
+			IsBookable:  true,
+		},
+		{
+			ID:          "00000000-0000-4000-8000-0000000000a3",
+			DisplayName: "Beto Ruiz",
+			Email:       "beto@example.com",
+			Role:        string(auth.RoleAdmin),
+			IsActive:    false,
+			IsBookable:  true,
+		},
+		{
+			ID:          "00000000-0000-4000-8000-0000000000a4",
+			DisplayName: "Diego Sosa",
+			Email:       "diego@example.com",
+			Role:        string(auth.RoleAdmin),
+			IsActive:    true,
+		},
+	}
+}
+
+// scheduleCalendar is the calendar the read answers for Ana: two windows on Monday, one on Saturday,
+// a whole-day block and an extra with hours.
+func scheduleCalendar() usecase.StaffSchedule {
+	extraStart, extraEnd := 600, 720
+	return usecase.StaffSchedule{
+		StaffID: scheduleStaffID,
+		Entries: []domain.ScheduleEntry{
+			{Weekday: 1, StartMin: 540, EndMin: 720},
+			{Weekday: 1, StartMin: 840, EndMin: 1080},
+			{Weekday: 6, StartMin: 600, EndMin: 720},
+		},
+		Exceptions: []domain.HoursException{
+			{ID: scheduleBlockID, AccountID: scheduleStaffID, Kind: domain.ExceptionBlock,
+				StartDate: "2026-12-24", EndDate: "2026-12-24"},
+			{ID: scheduleExtraID, AccountID: scheduleStaffID, Kind: domain.ExceptionExtra,
+				StartDate: "2026-12-26", EndDate: "2026-12-27", StartMin: &extraStart, EndMin: &extraEnd},
+		},
+	}
+}
+
+// scheduleWeekSubmission is one week's cells: the given fields over an empty week, with the token and
+// the account every action carries.
+func scheduleWeekSubmission(fields map[string]string) url.Values {
+	complete := map[string]string{formScheduleStaff: scheduleStaffID}
+	for name, value := range fields {
+		complete[name] = value
+	}
+	form := boardForm(complete)
+	form.Set(formScheduleAction, actionSaveWeek)
+	return form
+}
+
+// --- GET /settings/horarios: who reads it and what it shows ----------------
+
+// TestSchedulesRendersTheWeekForOwnerAndAdmin pins the document of RF10's calendar: the Owner and the
+// Admin see the bookable staff as a chooser, the seven days with their windows, the stored buffer, and
+// the exceptions in both directions — a whole-day block and an extra with hours read differently.
+func TestSchedulesRendersTheWeekForOwnerAndAdmin(t *testing.T) {
+	for _, role := range []auth.Role{auth.RoleOwner, auth.RoleAdmin} {
+		t.Run(string(role), func(t *testing.T) {
+			settings, team, read, _, _, _ := scheduleSettings()
+			team.accounts = scheduleTeam()
+			read.schedule = scheduleCalendar()
+			panel := buildSchedulePanelForRole(t, settings, role)
+
+			rec := get(panel, pathSettingsSchedules, "127.0.0.1:3002", authenticated())
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s como %s = %d, se espera 200", pathSettingsSchedules, role, rec.Code)
+			}
+			body := rec.Body.String()
+			for _, want := range []string{
+				// El selector de persona, con el enlace que lee la agenda de cada cuenta.
+				"Ana Pérez", "Carla Gómez",
+				`href="/settings/horarios?staff=` + scheduleStaffID + `"`,
+				// El día que se configura, por su nombre y no por un número.
+				"Horario de", "lunes", "sábado",
+				// Las ventanas de la semana tal como se guardan: minutos leídos como HH:MM.
+				`value="09:00"`, `value="12:00"`, `value="14:00"`, `value="18:00"`,
+				// Las celdas de cada día, con el día en la numeración del dominio y el tramo numerado; el
+				// día que se repite abarca sus tramos en una sola celda de encabezado.
+				`name="abre_1_1"`, `name="cierra_6_1"`, `rowspan="3"`,
+				// El buffer del equipo, que esta pantalla sólo lee.
+				"0 min", "Cuentas del equipo",
+				// Las dos direcciones de excepción, y las dos formas de una: con horas y el día completo.
+				"bloqueo", "ventana extra", "todo el día", "10:00–12:00",
+				"2026-12-24", "del 2026-12-26 al 2026-12-27",
+				// El alta de una excepción con su vocabulario.
+				`name="tipo"`, "Agregar la excepción",
+			} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("el documento no muestra %q; el cuerpo es\n%s", want, body)
+				}
+			}
+			// Las cuentas que no pueden llevar agenda no se ofrecen: ni la desactivada, ni la que no es
+			// agendable, ni el Owner.
+			for _, unwanted := range []string{"Beto Ruiz", "Diego Sosa", "Dueña del negocio"} {
+				if strings.Contains(body, unwanted) {
+					t.Fatalf("el documento ofrece la cuenta %q, que no es staff agendable", unwanted)
+				}
+			}
+			if len(read.staffIDs) != 1 || read.staffIDs[0] != scheduleStaffID {
+				t.Fatalf("calendarios leídos = %v, se espera el de la primera cuenta agendable (%s)",
+					read.staffIDs, scheduleStaffID)
+			}
+			if read.callers[0].Role != role {
+				t.Fatalf("la lectura viajó con el rol %q, se espera %q", read.callers[0].Role, role)
+			}
+			if len(team.callers) != 1 {
+				t.Fatalf("lecturas del equipo = %d, se espera una: la persona se elige de esa lectura", len(team.callers))
+			}
+		})
+	}
+}
+
+// TestSchedulesRefusesEveryRoleBelowOwnerAndAdmin pins the gate of the document: a staff member reads
+// their agenda through Hermes, not from the panel, and an account that may no longer act (a client, an
+// unrecognized role, a row that no longer exists) answers the same way — the login — with NO use case
+// called, not even the team read the chooser needs.
+func TestSchedulesRefusesEveryRoleBelowOwnerAndAdmin(t *testing.T) {
+	cases := []struct {
+		name     string
+		standing dto.AccountEligibility
+	}{
+		{name: "staff", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleStaff)}},
+		{name: "cliente", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleClient)}},
+		{name: "rol desconocido", standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: "fantasma"}},
+		{name: "la cuenta ya no existe", standing: dto.AccountEligibility{}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, team, read, set, add, remove := scheduleSettings()
+			panel := buildCatalogPanel(t, settings, tc.standing)
+
+			rec := get(panel, pathSettingsSchedules, "127.0.0.1:3002", authenticated())
+
+			if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+				t.Fatalf("GET %s = %d → %q, se espera 303 /login",
+					pathSettingsSchedules, rec.Code, rec.Header().Get("Location"))
+			}
+			if len(team.callers) != 0 || len(read.callers) != 0 || len(set.requests) != 0 ||
+				len(add.requests) != 0 || len(remove.staffIDs) != 0 {
+				t.Fatalf("un rol sin permiso llegó a un caso de uso: %d lecturas de equipo, %d calendarios, %d semanas, %d excepciones",
+					len(team.callers), len(read.callers), len(set.requests), len(add.requests))
+			}
+		})
+	}
+}
+
+// TestSchedulesPicksTheAccountFromTheTeamRead pins the selection: the account comes from the team read
+// and never from a typed id. A request that names a non-bookable, deactivated or unknown account falls
+// back to the first bookable one AND says so — the page must not answer with a stranger's calendar
+// silently, and it must not read a calendar for an account the read did not offer.
+func TestSchedulesPicksTheAccountFromTheTeamRead(t *testing.T) {
+	cases := []struct {
+		name      string
+		requested string
+	}{
+		{name: "no agendable", requested: ownerAccountID},
+		{name: "desactivada y agendable", requested: "00000000-0000-4000-8000-0000000000a3"},
+		{name: "un id que no existe", requested: "99999999-9999-4999-8999-999999999999"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, team, read, _, _, _ := scheduleSettings()
+			team.accounts = scheduleTeam()
+			read.schedule = scheduleCalendar()
+			panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+			rec := get(panel, pathSettingsSchedules+"?staff="+url.QueryEscape(tc.requested), "127.0.0.1:3002", authenticated())
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET con una cuenta que no se ofrece = %d, se espera 200", rec.Code)
+			}
+			if !strings.Contains(rec.Body.String(), msgSchedulesStaffNotBookable) {
+				t.Fatalf("el documento no avisa que la cuenta pedida no está entre el staff agendable; el cuerpo es\n%s",
+					rec.Body.String())
+			}
+			if len(read.staffIDs) != 1 || read.staffIDs[0] != scheduleStaffID {
+				t.Fatalf("calendarios leídos = %v, se espera el de la primera cuenta agendable (%s)",
+					read.staffIDs, scheduleStaffID)
+			}
+		})
+	}
+}
+
+// TestSchedulesShowsTheBufferOfTheSelectedAccount pins the buffer read: it comes from the team read,
+// which is the only read where the column's NULL is still distinguishable — a NULL ("no buffer
+// configured") and an explicit 0 are different facts about the account.
+func TestSchedulesShowsTheBufferOfTheSelectedAccount(t *testing.T) {
+	cases := []struct {
+		name     string
+		staffID  string
+		wanted   string
+		unwanted string
+	}{
+		{name: "0 explícito", staffID: scheduleStaffID, wanted: "0 min"},
+		{name: "sin configurar", staffID: scheduleIdleID, wanted: "sin buffer configurado", unwanted: "0 min"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, team, read, _, _, _ := scheduleSettings()
+			team.accounts = scheduleTeam()
+			read.schedule = usecase.StaffSchedule{StaffID: tc.staffID}
+			panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+			rec := get(panel, pathSettingsSchedules+"?staff="+tc.staffID, "127.0.0.1:3002", authenticated())
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET = %d, se espera 200", rec.Code)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, tc.wanted) {
+				t.Fatalf("el documento no lee el buffer como %q; el cuerpo es\n%s", tc.wanted, body)
+			}
+			if tc.unwanted != "" && strings.Contains(body, tc.unwanted) {
+				t.Fatalf("el documento lee el buffer como %q, que es otra cosa; el cuerpo es\n%s", tc.unwanted, body)
+			}
+			if len(read.staffIDs) != 1 || read.staffIDs[0] != tc.staffID {
+				t.Fatalf("calendarios leídos = %v, se espera [%s]", read.staffIDs, tc.staffID)
+			}
+		})
+	}
+}
+
+// TestSchedulesWithoutABookableAccountSaysSo pins the empty case: a business with no bookable, active
+// account has no calendar to edit, so the page says how one is created and reads no calendar at all —
+// a table of seven empty days would claim the business never works.
+func TestSchedulesWithoutABookableAccountSaysSo(t *testing.T) {
+	settings, team, read, _, _, _ := scheduleSettings()
+	team.accounts = []domain.InternalAccount{{
+		ID:          ownerAccountID,
+		DisplayName: "Dueña del negocio",
+		Email:       "owner@example.com",
+		Role:        string(auth.RoleOwner),
+		IsActive:    true,
+	}}
+	panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsSchedules, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET sin staff agendable = %d, se espera 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "no tiene una cuenta agendable") {
+		t.Fatalf("el documento no explica que no hay staff agendable; el cuerpo es\n%s", body)
+	}
+	if strings.Contains(body, `name="`+scheduleOpenPrefix) {
+		t.Fatalf("el documento ofrece celdas de horario sin ninguna cuenta agendable; el cuerpo es\n%s", body)
+	}
+	if len(read.callers) != 0 {
+		t.Fatalf("calendarios leídos = %d, se esperan 0: no hay a quién configurarle la semana", len(read.callers))
+	}
+}
+
+// TestSchedulesReadRefusalBecomesTheNotice pins the read's business answer: a *domain.SemanticError is
+// the use case's sentence in the page's notice (never a 500, never a silent empty week).
+func TestSchedulesReadRefusalBecomesTheNotice(t *testing.T) {
+	const sentence = "solo el Owner o un Admin administran los horarios del staff: un staff no edita sus propios horarios."
+
+	settings, team, read, _, _, _ := scheduleSettings()
+	team.accounts = scheduleTeam()
+	read.err = domain.NewSemanticError(usecase.CodeRoleNotAllowed, sentence)
+	panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsSchedules, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("una lectura rechazada = %d, se espera 200 con el aviso", rec.Code)
+	}
+	if count := strings.Count(rec.Body.String(), sentence); count != 1 {
+		t.Fatalf("la sentencia del caso de uso aparece %d veces, se espera una", count)
+	}
+}
+
+// TestSchedulesReadFailureIs500 pins S-C2's rule on this screen: a broken store is the one 500, both in
+// the team read that chooses the person and in the calendar read that fills the week.
+func TestSchedulesReadFailureIs500(t *testing.T) {
+	cases := []struct {
+		name   string
+		break_ func(*stubInternalAccounts, *stubScheduleRead)
+	}{
+		{name: "la lectura del equipo", break_: func(team *stubInternalAccounts, _ *stubScheduleRead) {
+			team.err = errors.New("disco lleno")
+		}},
+		{name: "la lectura del calendario", break_: func(_ *stubInternalAccounts, read *stubScheduleRead) {
+			read.err = errors.New("disco lleno")
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, team, read, _, _, _ := scheduleSettings()
+			team.accounts = scheduleTeam()
+			read.schedule = scheduleCalendar()
+			tc.break_(team, read)
+			panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+			logs := captureLog(t)
+
+			rec := get(panel, pathSettingsSchedules, "127.0.0.1:3002", authenticated())
+
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("GET con el almacén roto = %d, se espera 500", rec.Code)
+			}
+			if got := rec.Header().Get("Location"); got != "" {
+				t.Fatalf("un almacén roto redirigió a %q", got)
+			}
+			if !strings.Contains(rec.Body.String(), msgInternal) {
+				t.Fatalf("el 500 no dice %q", msgInternal)
+			}
+			if strings.Contains(rec.Body.String(), "disco lleno") {
+				t.Fatalf("el 500 filtró el error interno; el cuerpo es\n%s", rec.Body.String())
+			}
+			if !strings.Contains(logs.String(), "horario") && !strings.Contains(logs.String(), "cuentas para los horarios") {
+				t.Fatalf("no se registró la causa; el log es %q", logs.String())
+			}
+		})
+	}
+}
+
+// --- POST /settings/horarios: the three actions ---------------------------
+
+// TestSchedulesSavesTheWholeWeek pins the `semana` action: the cells become the week's entries in
+// minutes, the account travels as the one the document offered, the buffer is NOT sent (nil is the use
+// case's "leave it as it is"), and the answer is a 303 back to that same account's calendar.
+func TestSchedulesSavesTheWholeWeek(t *testing.T) {
+	settings, team, _, set, _, _ := scheduleSettings()
+	team.accounts = scheduleTeam()
+	panel := buildSchedulePanelForRole(t, settings, auth.RoleAdmin)
+
+	form := scheduleWeekSubmission(map[string]string{
+		scheduleOpenPrefix + "1_1":  "09:00",
+		scheduleClosePrefix + "1_1": "12:00",
+		// Un tramo con las dos horas vacías no es una ventana: es un tramo que no se usa.
+		scheduleOpenPrefix + "1_2":  "",
+		scheduleClosePrefix + "1_2": "",
+		scheduleOpenPrefix + "3_1":  "14:00",
+		scheduleClosePrefix + "3_1": "24:00",
+	})
+
+	rec := post(panel, pathSettingsSchedules, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST de la semana = %d, se espera 303", rec.Code)
+	}
+	if got, want := rec.Header().Get("Location"), "/settings/horarios?staff="+scheduleStaffID; got != want {
+		t.Fatalf("Location = %q, se espera %q: la persona vuelve al calendario que estaba editando", got, want)
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie == nil {
+		t.Fatal("la semana guardada no aparcó la confirmación")
+	}
+	if len(set.requests) != 1 {
+		t.Fatalf("guardados = %d, se espera uno", len(set.requests))
+	}
+
+	got := set.requests[0]
+	if got.StaffID != scheduleStaffID {
+		t.Fatalf("staff = %q, se espera %q", got.StaffID, scheduleStaffID)
+	}
+	if got.BufferMin != nil {
+		t.Fatalf("buffer = %v: un guardado del calendario no puede tocar el buffer de la cuenta", got.BufferMin)
+	}
+	want := []domain.ScheduleEntry{
+		{Weekday: 1, StartMin: 540, EndMin: 720},
+		{Weekday: 3, StartMin: 840, EndMin: 1440},
+	}
+	if len(got.Entries) != len(want) {
+		t.Fatalf("ventanas = %+v, se esperan %+v", got.Entries, want)
+	}
+	for i := range want {
+		if got.Entries[i] != want[i] {
+			t.Fatalf("ventana %d = %+v, se espera %+v", i, got.Entries[i], want[i])
+		}
+	}
+}
+
+// TestSchedulesRefusesTheClocksItCannotRead pins the ONE family of refusal this transport owns on the
+// week: a cell that is not a clock, a half-written window and a field that names a day or a slot the
+// document does not have. Nothing reaches the use case, the page comes back with every readable cell,
+// and the sentence is the transport's — no schedule rule was consulted.
+func TestSchedulesRefusesTheClocksItCannotRead(t *testing.T) {
+	cases := []struct {
+		name string
+		cell map[string]string
+		want string
+	}{
+		{
+			name: "una hora que no es un número",
+			cell: map[string]string{scheduleOpenPrefix + "1_1": "nueve", scheduleClosePrefix + "1_1": "12:00"},
+			want: msgScheduleClockInvalid,
+		},
+		{
+			name: "minutos que no existen en un reloj",
+			cell: map[string]string{scheduleOpenPrefix + "1_1": "10:75", scheduleClosePrefix + "1_1": "12:00"},
+			want: msgScheduleClockInvalid,
+		},
+		{
+			name: "una sola punta de la ventana",
+			cell: map[string]string{scheduleOpenPrefix + "1_1": "09:00", scheduleClosePrefix + "1_1": ""},
+			want: msgScheduleWindowIncomplete,
+		},
+		{
+			name: "un día fuera del vocabulario",
+			cell: map[string]string{scheduleOpenPrefix + "9_1": "09:00", scheduleClosePrefix + "9_1": "10:00"},
+			want: msgScheduleSlotInvalid,
+		},
+		{
+			name: "una celda sin tramo",
+			cell: map[string]string{scheduleOpenPrefix + "1": "09:00", scheduleClosePrefix + "1": "10:00"},
+			want: msgScheduleSlotInvalid,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, team, _, set, _, _ := scheduleSettings()
+			team.accounts = scheduleTeam()
+			panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+			fields := map[string]string{
+				// Una ventana legible que el rechazo NO puede borrar: el eco devuelve lo tipeado.
+				scheduleOpenPrefix + "2_1":  "08:00",
+				scheduleClosePrefix + "2_1": "09:00",
+			}
+			for name, value := range tc.cell {
+				fields[name] = value
+			}
+
+			rec := post(panel, pathSettingsSchedules, "127.0.0.1:3002", boardCookies(), scheduleWeekSubmission(fields))
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST con una celda ilegible = %d, se espera 200 con la frase", rec.Code)
+			}
+			if got := rec.Header().Get("Allow"); got != "" {
+				t.Fatalf("Allow = %q, se espera vacío: el verbo es el que la ruta acepta", got)
+			}
+			body := rec.Body.String()
+			if count := strings.Count(body, html.EscapeString(tc.want)); count != 1 {
+				t.Fatalf("la frase del transporte aparece %d veces, se espera una; el cuerpo es\n%s", count, body)
+			}
+			if !strings.Contains(body, `value="08:00"`) {
+				t.Fatalf("el rechazo perdió la ventana legible que la persona tipeó; el cuerpo es\n%s", body)
+			}
+			if len(set.requests) != 0 {
+				t.Fatalf("una forma ilegible llegó al caso de uso: %+v", set.requests)
+			}
+			if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+				t.Fatalf("un rechazo aparcó un aviso: %+v", cookie)
+			}
+		})
+	}
+}
+
+// TestSchedulesSemanticRejectionKeepsTheTypedWeek pins the other half of requirement 4: a week the use
+// case refuses comes back with ITS sentence and with the week the person typed — not with the stored
+// one, which would hide the values the sentence is about.
+func TestSchedulesSemanticRejectionKeepsTheTypedWeek(t *testing.T) {
+	const sentence = "los horarios del lunes se solapan o se tocan (09:00–12:00 y 12:00–13:00): uní las ventanas que se tocan en una sola y no superpongas horarios."
+
+	settings, team, read, set, _, _ := scheduleSettings()
+	team.accounts = scheduleTeam()
+	read.schedule = scheduleCalendar()
+	set.err = domain.NewSemanticError(domain.CodeInvalidSchedule, sentence)
+	panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+	rec := post(panel, pathSettingsSchedules, "127.0.0.1:3002", boardCookies(), scheduleWeekSubmission(map[string]string{
+		scheduleOpenPrefix + "1_1":  "07:15",
+		scheduleClosePrefix + "1_1": "13:45",
+	}))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rechazo semántico = %d, se espera 200 con el documento", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("un rechazo semántico redirigió a %q: el redirect descarta lo que la persona escribió", got)
+	}
+	body := rec.Body.String()
+	if count := strings.Count(body, html.EscapeString(sentence)); count != 1 {
+		t.Fatalf("la sentencia del caso de uso aparece %d veces, se espera una", count)
+	}
+	for _, want := range []string{`value="07:15"`, `value="13:45"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("el documento no devuelve la semana tipeada (%q); el cuerpo es\n%s", want, body)
+		}
+	}
+	// La semana guardada del fixture no se cuela en el documento: el eco es el envío.
+	if strings.Contains(body, `value="09:00"`) {
+		t.Fatalf("el rechazo mostró la semana guardada en vez de la tipeada; el cuerpo es\n%s", body)
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+		t.Fatalf("un rechazo aparcó un aviso: %+v", cookie)
+	}
+	if len(read.staffIDs) != 1 {
+		t.Fatalf("calendarios leídos = %d, se espera uno: el documento se renderiza entero", len(read.staffIDs))
+	}
+}
+
+// TestSchedulesAddsAnException pins the `excepcion` action in both directions: the two dates cross
+// VERBATIM (the use case trims and validates them), and the two clocks become the optional window —
+// with both empty meaning the whole day, which only a block may cover.
+func TestSchedulesAddsAnException(t *testing.T) {
+	extraStart, extraEnd := 780, 900
+	cases := []struct {
+		name string
+		form map[string]string
+		want usecase.AddExceptionRequest
+	}{
+		{
+			name: "ventana extra con horas",
+			form: map[string]string{
+				formScheduleExceptionKind: string(domain.ExceptionExtra),
+				formScheduleExceptionFrom: "2026-12-26",
+				formScheduleExceptionTo:   "2026-12-26",
+				formScheduleExceptionOpen: "13:00",
+				formScheduleExceptionShut: "15:00",
+			},
+			want: usecase.AddExceptionRequest{
+				StaffID: scheduleStaffID, Kind: domain.ExceptionExtra,
+				StartDate: "2026-12-26", EndDate: "2026-12-26",
+				StartMin: &extraStart, EndMin: &extraEnd,
+			},
+		},
+		{
+			name: "bloqueo de día completo",
+			form: map[string]string{
+				formScheduleExceptionKind: string(domain.ExceptionBlock),
+				formScheduleExceptionFrom: "2026-12-24",
+				formScheduleExceptionTo:   "2026-12-24",
+			},
+			want: usecase.AddExceptionRequest{
+				StaffID: scheduleStaffID, Kind: domain.ExceptionBlock,
+				StartDate: "2026-12-24", EndDate: "2026-12-24",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, team, _, _, add, _ := scheduleSettings()
+			team.accounts = scheduleTeam()
+			panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+			fields := map[string]string{formScheduleStaff: scheduleStaffID}
+			for name, value := range tc.form {
+				fields[name] = value
+			}
+			form := boardForm(fields)
+			form.Set(formScheduleAction, actionAddScheduleException)
+
+			rec := post(panel, pathSettingsSchedules, "127.0.0.1:3002", boardCookies(), form)
+
+			if rec.Code != http.StatusSeeOther {
+				t.Fatalf("POST de la excepción = %d, se espera 303", rec.Code)
+			}
+			if got, want := rec.Header().Get("Location"), "/settings/horarios?staff="+scheduleStaffID; got != want {
+				t.Fatalf("Location = %q, se espera %q", got, want)
+			}
+			if cookie := responseCookie(t, rec, flashCookieName); cookie == nil {
+				t.Fatal("la excepción guardada no aparcó la confirmación")
+			}
+			if len(add.requests) != 1 {
+				t.Fatalf("altas = %d, se espera una", len(add.requests))
+			}
+			if !sameExceptionRequest(add.requests[0], tc.want) {
+				t.Fatalf("request = %+v, se espera %+v", add.requests[0], tc.want)
+			}
+		})
+	}
+}
+
+// sameExceptionRequest compares an exception carrier including its two optional minutes.
+func sameExceptionRequest(got, want usecase.AddExceptionRequest) bool {
+	if got.StaffID != want.StaffID || got.Kind != want.Kind ||
+		got.StartDate != want.StartDate || got.EndDate != want.EndDate {
+		return false
+	}
+	return sameOptionalInt(got.StartMin, want.StartMin) && sameOptionalInt(got.EndMin, want.EndMin)
+}
+
+// sameOptionalInt compares two optional minutes, with nil as its own value.
+func sameOptionalInt(got, want *int) bool {
+	if got == nil || want == nil {
+		return got == nil && want == nil
+	}
+	return *got == *want
+}
+
+// TestSchedulesExceptionRejectionKeepsTheTypedValues pins the echo of a refused exception: the use
+// case's sentence, the two dates exactly as they were typed (the transport neither trims nor
+// normalises them — that is the use case's business), and the clock cells that were typed.
+func TestSchedulesExceptionRejectionKeepsTheTypedValues(t *testing.T) {
+	const sentence = "una ventana extra necesita hora de inicio y de fin: solo un bloqueo puede cubrir el día completo."
+
+	settings, team, _, _, add, _ := scheduleSettings()
+	team.accounts = scheduleTeam()
+	add.err = domain.NewSemanticError(domain.CodeInvalidHoursException, sentence)
+	panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+	form := boardForm(map[string]string{
+		formScheduleStaff:         scheduleStaffID,
+		formScheduleExceptionKind: string(domain.ExceptionExtra),
+		formScheduleExceptionFrom: " 2026-12-26 ",
+		formScheduleExceptionTo:   "2026-12-27",
+	})
+	form.Set(formScheduleAction, actionAddScheduleException)
+
+	rec := post(panel, pathSettingsSchedules, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rechazo de la excepción = %d, se espera 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, html.EscapeString(sentence)) {
+		t.Fatalf("el documento no lleva la sentencia del caso de uso; el cuerpo es\n%s", body)
+	}
+	if !strings.Contains(body, `value=" 2026-12-26 "`) {
+		t.Fatalf("el documento recortó una fecha que el caso de uso tenía que juzgar; el cuerpo es\n%s", body)
+	}
+	if !strings.Contains(body, `value="extra"`) && !strings.Contains(body, `value="extra" selected`) {
+		t.Fatalf("el documento no devuelve el tipo tipeado; el cuerpo es\n%s", body)
+	}
+	if len(add.requests) != 1 {
+		t.Fatalf("altas = %d, se espera una", len(add.requests))
+	}
+	if add.requests[0].StartDate != " 2026-12-26 " {
+		t.Fatalf("StartDate = %q, se espera la fecha tal como se tipeó: el transporte no recorta", add.requests[0].StartDate)
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+		t.Fatalf("un rechazo aparcó un aviso: %+v", cookie)
+	}
+}
+
+// TestSchedulesRemovesAnException pins the `quitar-excepcion` action: the account and the id travel
+// together — the port's own rule, so an id from another calendar is not removable by naming it — and a
+// refusal comes back as the page's sentence.
+func TestSchedulesRemovesAnException(t *testing.T) {
+	t.Run("se quita", func(t *testing.T) {
+		settings, team, _, _, _, remove := scheduleSettings()
+		team.accounts = scheduleTeam()
+		panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+		form := boardForm(map[string]string{
+			formScheduleStaff:       scheduleStaffID,
+			formScheduleExceptionID: scheduleBlockID,
+		})
+		form.Set(formScheduleAction, actionRemoveScheduleException)
+
+		rec := post(panel, pathSettingsSchedules, "127.0.0.1:3002", boardCookies(), form)
+
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("POST de la baja = %d, se espera 303", rec.Code)
+		}
+		if len(remove.staffIDs) != 1 || remove.staffIDs[0] != scheduleStaffID {
+			t.Fatalf("cuentas = %v, se espera [%s]", remove.staffIDs, scheduleStaffID)
+		}
+		if len(remove.exceptionIDs) != 1 || remove.exceptionIDs[0] != scheduleBlockID {
+			t.Fatalf("excepciones = %v, se espera [%s]", remove.exceptionIDs, scheduleBlockID)
+		}
+	})
+
+	t.Run("el caso de uso la rechaza", func(t *testing.T) {
+		const sentence = "no existe una excepción con ese identificador para ese staff."
+
+		settings, team, _, _, _, remove := scheduleSettings()
+		team.accounts = scheduleTeam()
+		remove.err = domain.NewSemanticError(usecase.CodeHoursExceptionNotFound, sentence)
+		panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+		form := boardForm(map[string]string{
+			formScheduleStaff:       scheduleStaffID,
+			formScheduleExceptionID: scheduleBlockID,
+		})
+		form.Set(formScheduleAction, actionRemoveScheduleException)
+
+		rec := post(panel, pathSettingsSchedules, "127.0.0.1:3002", boardCookies(), form)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("baja rechazada = %d, se espera 200 con la sentencia", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), html.EscapeString(sentence)) {
+			t.Fatalf("el documento no lleva la sentencia del caso de uso; el cuerpo es\n%s", rec.Body.String())
+		}
+		if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+			t.Fatalf("un rechazo aparcó un aviso: %+v", cookie)
+		}
+	})
+}
+
+// TestSchedulesRefusesAnUnknownAction pins the dispatcher: a submission that names no action, or one
+// this route does not have, is a malformed submission and not a method problem — the document comes
+// back (200, no `Allow`) with the panel's sentence and nothing executes.
+func TestSchedulesRefusesAnUnknownAction(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(url.Values)
+	}{
+		{name: "sin accion", mutate: func(form url.Values) { form.Del(formScheduleAction) }},
+		{name: "una acción que no existe", mutate: func(form url.Values) { form.Set(formScheduleAction, "borrar_todo") }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, team, read, set, add, remove := scheduleSettings()
+			team.accounts = scheduleTeam()
+			read.schedule = scheduleCalendar()
+			panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+			form := scheduleWeekSubmission(map[string]string{
+				scheduleOpenPrefix + "1_1":  "09:00",
+				scheduleClosePrefix + "1_1": "12:00",
+			})
+			tc.mutate(form)
+
+			rec := post(panel, pathSettingsSchedules, "127.0.0.1:3002", boardCookies(), form)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST sin acción = %d, se espera 200 con la frase", rec.Code)
+			}
+			if got := rec.Header().Get("Allow"); got != "" {
+				t.Fatalf("Allow = %q, se espera vacío: el verbo es el que la ruta acepta", got)
+			}
+			if !strings.Contains(rec.Body.String(), msgUnknownAction) {
+				t.Fatalf("el documento no dice %q; el cuerpo es\n%s", msgUnknownAction, rec.Body.String())
+			}
+			if len(set.requests) != 0 || len(add.requests) != 0 || len(remove.staffIDs) != 0 {
+				t.Fatalf("un envío sin acción llegó a un caso de uso: %d semanas, %d excepciones, %d bajas",
+					len(set.requests), len(add.requests), len(remove.staffIDs))
+			}
+			// La página vuelve completa: el calendario se lee igual, porque el cuerpo ES el calendario.
+			if len(team.callers) != 1 || len(read.staffIDs) != 1 {
+				t.Fatalf("lecturas = %d del equipo y %d del calendario, se espera una de cada una",
+					len(team.callers), len(read.staffIDs))
+			}
+		})
+	}
+}
+
+// TestSchedulesPostWithoutCSRFIs403 pins the prologue the screen reuses: a submission without the
+// double-submit token is refused before any use case sees it.
+func TestSchedulesPostWithoutCSRFIs403(t *testing.T) {
+	settings, team, read, set, _, _ := scheduleSettings()
+	team.accounts = scheduleTeam()
+	read.schedule = scheduleCalendar()
+	panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+	form := scheduleWeekSubmission(map[string]string{
+		scheduleOpenPrefix + "1_1":  "09:00",
+		scheduleClosePrefix + "1_1": "12:00",
+	})
+	form.Del(formFieldCSRF)
+
+	rec := post(panel, pathSettingsSchedules, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST sin token = %d, se espera 403", rec.Code)
+	}
+	if len(set.requests) != 0 || len(read.callers) != 0 || len(team.callers) != 0 {
+		t.Fatalf("una petición sin token llegó a un caso de uso: %d semanas, %d calendarios, %d equipos",
+			len(set.requests), len(read.callers), len(team.callers))
+	}
+}
+
+// TestSchedulesRefusesAnotherVerb pins the Spanish 405 of the route, with both methods it accepts: the
+// method is decided inside the handler and never as a mux pattern.
+func TestSchedulesRefusesAnotherVerb(t *testing.T) {
+	settings, _, _, _, _, _ := scheduleSettings()
+	panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+	rec := issue(panel, http.MethodPut, pathSettingsSchedules, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT %s = %d, se espera 405", pathSettingsSchedules, rec.Code)
+	}
+	if got, want := rec.Header().Get("Allow"), "POST, GET"; got != want {
+		t.Fatalf("Allow = %q, se espera %q", got, want)
+	}
+}
+
+// TestSchedulesWriteFailureIs500 pins the store boundary of the three actions: a failure that is not a
+// business sentence is the panel's generic 500, never a redirect that would disguise it.
+func TestSchedulesWriteFailureIs500(t *testing.T) {
+	cases := []struct {
+		name   string
+		break_ func(*stubScheduleSet, *stubScheduleExceptionAdd, *stubScheduleExceptionRemove)
+		form   url.Values
+	}{
+		{
+			name: "la semana",
+			break_: func(set *stubScheduleSet, _ *stubScheduleExceptionAdd, _ *stubScheduleExceptionRemove) {
+				set.err = errors.New("disco lleno")
+			},
+			form: scheduleWeekSubmission(map[string]string{
+				scheduleOpenPrefix + "1_1":  "09:00",
+				scheduleClosePrefix + "1_1": "12:00",
+			}),
+		},
+		{
+			name: "la excepción",
+			break_: func(_ *stubScheduleSet, add *stubScheduleExceptionAdd, _ *stubScheduleExceptionRemove) {
+				add.err = errors.New("disco lleno")
+			},
+			form: scheduleExceptionSubmission(),
+		},
+		{
+			name: "la baja",
+			break_: func(_ *stubScheduleSet, _ *stubScheduleExceptionAdd, remove *stubScheduleExceptionRemove) {
+				remove.err = errors.New("disco lleno")
+			},
+			form: scheduleRemovalSubmission(),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, team, _, set, add, remove := scheduleSettings()
+			team.accounts = scheduleTeam()
+			tc.break_(set, add, remove)
+			panel := buildSchedulePanelForRole(t, settings, auth.RoleOwner)
+
+			rec := post(panel, pathSettingsSchedules, "127.0.0.1:3002", boardCookies(), tc.form)
+
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("POST con el almacén roto = %d, se espera 500", rec.Code)
+			}
+			if strings.Contains(rec.Body.String(), "disco lleno") {
+				t.Fatalf("el 500 filtró el error interno; el cuerpo es\n%s", rec.Body.String())
+			}
+		})
+	}
+}
+
+// scheduleExceptionSubmission is one exception from the form, as a browser sends it.
+func scheduleExceptionSubmission() url.Values {
+	form := boardForm(map[string]string{
+		formScheduleStaff:         scheduleStaffID,
+		formScheduleExceptionKind: string(domain.ExceptionBlock),
+		formScheduleExceptionFrom: "2026-12-24",
+		formScheduleExceptionTo:   "2026-12-24",
+	})
+	form.Set(formScheduleAction, actionAddScheduleException)
+	return form
+}
+
+// scheduleRemovalSubmission is one removal from the list, as a browser sends it.
+func scheduleRemovalSubmission() url.Values {
+	form := boardForm(map[string]string{
+		formScheduleStaff:       scheduleStaffID,
+		formScheduleExceptionID: scheduleBlockID,
+	})
+	form.Set(formScheduleAction, actionRemoveScheduleException)
+	return form
 }

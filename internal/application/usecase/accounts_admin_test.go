@@ -215,6 +215,13 @@ func staffCreateInput() dto.InternalAccountInput {
 	}
 }
 
+// recordCarriesPassword reports whether any field of the record renders the plaintext. It formats
+// the WHOLE record instead of enumerating fields: dto.InternalAccountRecord has one field today, and
+// a predicate over its rendering cannot miss a field a later slice adds to it.
+func recordCarriesPassword(record dto.InternalAccountRecord) bool {
+	return strings.Contains(fmt.Sprintf("%+v", record), staffPassword)
+}
+
 // TestAccountsAdminCreatesAnAccountWithTheSharedCredentialRules pins the creation the panel needs: the
 // password reaches the store HASHED with the Owner bootstrap's own parameters (one hasher, one cost),
 // the plaintext does not leave the input, and the answer is the stored record without a credential.
@@ -258,8 +265,18 @@ func TestAccountsAdminCreatesAnAccountWithTheSharedCredentialRules(t *testing.T)
 	}
 
 	// El registro que se devuelve no lleva la contraseña en ninguna forma.
-	if fmt.Sprintf("%+v", record) != strings.ReplaceAll(fmt.Sprintf("%+v", record), staffPassword, "") {
-		t.Fatal("el registro devuelto contiene la contraseña")
+	//
+	// La comprobación se hace con DOS registros: el real y uno de control que sí lleva la contraseña en
+	// un campo. El control prueba que el predicado PUEDE fallar —la versión vacua de este chequeo
+	// comparaba el registro consigo mismo y nunca podía fallar (advisory R3-001 de la review de
+	// S3b)— y la aserción real es la misma condición sobre el registro devuelto.
+	carrier := record
+	carrier.Account.Email = staffPassword
+	if !recordCarriesPassword(carrier) {
+		t.Fatalf("el control no detectó una contraseña escrita en el registro: la aserción de abajo sería vacua")
+	}
+	if recordCarriesPassword(record) {
+		t.Fatalf("el registro devuelto contiene la contraseña: %+v", record)
 	}
 	if record.Account.ID != stored.ID || record.Account.Email != stored.Email || !record.Account.IsActive {
 		t.Fatalf("record = %+v, se esperaba la cuenta creada y activa", record.Account)
@@ -307,6 +324,15 @@ func TestAccountsAdminRefusesInvalidAccountFields(t *testing.T) {
 			mutate:  func(in *dto.InternalAccountInput) { in.Password = "corta" },
 			code:    usecase.CodeInvalidInternalAccount,
 			message: "la contraseña de la cuenta necesita al menos 12 caracteres.",
+		},
+		{
+			// Doce espacios satisfacen el piso de longitud y no son un secreto: el piso cuenta
+			// CARACTERES, así que la regla de sólo espacios es propia y no un caso más del largo
+			// (advisory R1-password-whitespace-policy de la review de S3b).
+			name:    "contraseña de solo espacios",
+			mutate:  func(in *dto.InternalAccountInput) { in.Password = "            " },
+			code:    usecase.CodeInvalidInternalAccount,
+			message: "la contraseña de la cuenta no puede ser solo espacios.",
 		},
 		{
 			name:    "rol de cliente",

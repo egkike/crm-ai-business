@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/egkike/crm-ai-business/internal/domain"
@@ -326,5 +327,59 @@ func TestAccountsRepoUpdateCannotMintASecondOwner(t *testing.T) {
 	row, _ := readAccountsRow(t, handle, uuid(2))
 	if row.role != "staff" {
 		t.Fatalf("rol = %q, el intento rechazado no debe cambiar la fila", row.role)
+	}
+}
+
+// TestAccountsRepoUpdateKeepsAHostileIDOutOfTheError pins advisory R3-004 of the S3b review: the id of
+// an edit comes from the transport, and the adapter answers an unexpected state with an error the panel
+// LOGS. A message built from that id is a log line a request can break (a newline writes a second line)
+// or forge (a verb), so no text this classification produces may carry it.
+//
+// The anomaly it classifies — a row that exists, is not the owner and still was not written — cannot
+// happen through the guard of the statement, so the test MANUFACTURES it with a trigger that ignores the
+// update: the row is there, the role is read, and the answer is the "estado inesperado" branch. The
+// positive control comes first (the same hostile id DOES write while the trigger is absent), which is
+// what proves the second call took the anomaly path instead of a refusal nobody reached.
+func TestAccountsRepoUpdateKeepsAHostileIDOutOfTheError(t *testing.T) {
+	handle := openDB(t)
+	ctx := context.Background()
+	repo := newAccountsRepoOf(t, handle)
+
+	// Un id hostil con la forma que el esquema acepta (36 caracteres) y el contenido que rompería una
+	// línea de log: dos saltos de línea y dos verbos de formato.
+	hostileID := "a\n%s%v\n" + strings.Repeat("b", 29)
+	if len(hostileID) != 36 {
+		t.Fatalf("el fixture mide %d caracteres, el esquema exige 36", len(hostileID))
+	}
+	seedAccount(t, handle, account{id: hostileID, email: "ana@example.com", role: "staff", active: true, name: "Ana"})
+
+	update := domain.InternalAccountUpdate{ID: hostileID, Role: "staff", IsActive: true, IsBookable: true}
+	if err := repo.UpdateInternalAccount(ctx, update); err != nil {
+		t.Fatalf("el control debía escribir: UpdateInternalAccount() = %v", err)
+	}
+
+	if _, err := handle.Exec(`CREATE TRIGGER skip_account_updates BEFORE UPDATE ON accounts BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+		t.Fatalf("crear el disparador del escenario: %v", err)
+	}
+
+	err := repo.UpdateInternalAccount(ctx, update)
+	if err == nil {
+		t.Fatal("UpdateInternalAccount() = nil: el escenario debía caer en el estado inesperado")
+	}
+	if errors.Is(err, domain.ErrInternalAccountNotFound) || errors.Is(err, domain.ErrLastOwnerProtected) {
+		t.Fatalf("err = %v, se esperaba el estado inesperado y no un centinela de negocio", err)
+	}
+	if strings.Contains(err.Error(), hostileID) {
+		t.Fatalf("el id del request llegó al texto del error (y por lo tanto al log): %q", err.Error())
+	}
+	if strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("el texto del error trae un salto de línea: %q", err.Error())
+	}
+
+	// Y un id hostil que ninguna fila lleva sigue siendo el centinela mudo de "esa cuenta no existe",
+	// nunca un mensaje que lo recite.
+	missing := domain.InternalAccountUpdate{ID: "c\n%v" + strings.Repeat("d", 31), Role: "staff", IsActive: true}
+	if err := repo.UpdateInternalAccount(ctx, missing); !errors.Is(err, domain.ErrInternalAccountNotFound) {
+		t.Fatalf("err = %v, se esperaba domain.ErrInternalAccountNotFound", err)
 	}
 }
