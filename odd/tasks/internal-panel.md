@@ -1796,3 +1796,41 @@ la sonda del listado-con-conteo incluida; `panel-clients-dependency-optional` a 
 
 Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK, scan de identificadores
 limpio y `go test -race ./...` verde en los once paquetes.
+
+**L57 — T8 S2: el caso de uso del tablero, y una tendencia que miraba para adelante** (2026-12-08)
+
+S2 entrega `usecase.Dashboard` con sus carriers: RBAC Owner/Admin re-assertado en el caso de uso, la zona del
+negocio leída por request, los cuatro agregados armados en un carrier concreto, y **todas las semanas de la
+ventana dibujadas en orden con ceros** — un gráfico que saltea una semana vacía une dos semanas lejanas en una
+barra y miente sobre la tendencia.
+
+**El defecto que trajo, y que era mío.** El worker lo declaró en su lista de riesgos: la ventana abría en la
+semana de `now` y corría **hacia adelante**, así que una tendencia de 13 semanas dibujaba la semana en curso
+más doce semanas futuras en cero. Un gráfico del futuro no es una verdad más chica: no informa nada. Y el
+origen está en la frase que yo acepté como contrato al cerrar S1 —«`From` must be the local Monday of `now`»—:
+tomada literal, obliga a mirar para adelante porque `WeeklyActivityQuery` corre `From + Weeks`.
+
+El arreglo es una línea y un concepto: la ventana **cierra** en la semana de `now` y corre hacia atrás
+(`WeekStart(now, zone).AddDate(0, 0, -7*(weeks-1))`), así la última barra es la semana en curso y las
+anteriores son las que pasaron. Cuatro aserciones del worker pinaban el comportamiento equivocado y se
+corrigieron, el test se renombró (`…AsksForTheWindowOpenedBy…` → `…ClosedBy…`) y se agregó una que fija **la
+última** semana dibujada: el error no puede volver por la puerta de atrás sin romper un test.
+
+**Dos correcciones chicas en el mismo commit.** La frase del rechazo por huso mandaba a `setup --timezone`, que
+quedó vieja cuando T6 puso el huso en el perfil del panel: ahora manda a Configuración › Perfil, que es donde
+está. Y el comentario de `schema_reports_test.go` dice «tres índices», que es lo que la migración 12 crea
+(advisory R3-004 del review de S1, cerrado acá).
+
+**La no-atomicidad, pineada.** La tendencia son dos escaneos independientes, así que un ticket escrito entre
+ambos aparece en una serie y no en la otra de la misma ventana. Está fijado como semántica —cuatro lecturas
+independientes, `Created` puede superar a `Closed` y se renderiza tal cual, nunca se balancea— y no como
+accidente (fila `reports-snapshot-not-atomic`).
+
+**Cómo se probó lo que importa**: el reloj se fija en `2026-03-09T01:00:00Z`, que es domingo 22:00 en Buenos
+Aires y ya lunes 01:00 UTC, así que UTC y el huso del negocio nombran semanas distintas; el test exige que la
+ventana cierre en el lunes local y **no** en el lunes UTC, y que la zona de la consulta sea la cargada. La
+mutación lo confirma: cambiando `WeekStart(now, location)` por `WeekStart(now, time.UTC)` fallan los dos tests
+de ventana.
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK, scan de identificadores
+limpio y `go test -race ./...` verde en los once paquetes.

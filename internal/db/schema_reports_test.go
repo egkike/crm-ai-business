@@ -30,7 +30,7 @@ var dashboardIndexes = []struct {
 }
 
 // TestMigrationV12AddsDashboardIndexes proves the step on an EXISTING database:
-// the rows that predate it survive byte for byte, and the four indexes the
+// the rows that predate it survive byte for byte, and the three indexes the
 // aggregates need are there afterwards.
 func TestMigrationV12AddsDashboardIndexes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "crm.db")
