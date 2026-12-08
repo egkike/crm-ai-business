@@ -20,10 +20,11 @@ import (
 // Four things, and the port (domain.DashboardStore) owns none of them:
 //
 //   - The window. The screen asks for a number of weeks, and this layer turns it into the
-//     first local Monday the adapter demands plus the count it will draw. The window OPENS at the
-//     Monday of the week of `now` and runs forward from there, which is what the port's From
-//     means (the week of the instant is the first bar); the panel asks for exactly the number of
-//     bars it draws.
+//     first local Monday the adapter demands plus the count it will draw. The window CLOSES at
+//     the Monday of the week of `now` and runs BACKWARDS from there, so the last bar is the
+//     current week; the port only knows `From + Weeks` forward, which is why the first Monday is
+//     this week's Monday minus (weeks-1) weeks. Opening the window at the current week would draw
+//     the future as a flat line of zeroes, which is the defect this contract exists to prevent.
 //   - The gaps. The port answers only the weeks that HOLD a ticket; a chart that skipped an
 //     empty week would join two distant weeks into one bar and lie about the trend, so every
 //     week of the window is emitted here, in order, with zeroes where nothing happened.

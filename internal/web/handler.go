@@ -11,7 +11,9 @@
 // item), the areas screen (`/settings/areas`), the team screen (`/settings/staff`: the listing and
 // the two writes that create and edit an account), the schedules and profile screens of the same
 // surface (`/settings/horarios`, `/settings/perfil`) and the clients screen (`/settings/clientes`:
-// the merge of two duplicate rows), which are the settings screens the slices add here.
+// the merge of two duplicate rows), which are the settings screens the slices add here, plus the
+// operational dashboard (pathReports) of RF17's F4 half: one read-only document with the counts of
+// open and overdue tickets and the weekly trend.
 //
 // The use cases those verbs need are wired at composition (C8 item 7): a missing dependency
 // must refuse to start with a Spanish message, never panic on the first form submission.
@@ -140,15 +142,16 @@ type Dependencies struct {
 	// Clients is the clients screen (T7 of odd/tasks/internal-panel.md): the merge of two duplicate
 	// rows. One value for the same reason Board and Settings are — the pieces that make the document
 	// arrive together and are validated together — and ClientsDependencies (clients_merge.go)
-	// documents each of them.
-	//
-	// It is the ONE field of this struct a panel may be composed without, and the reason is recorded
-	// where it will be read: the transport suite's shared fixtures predate this screen and are not this
-	// slice's to change, so requiring it here would fail every one of them at composition instead of
-	// testing what it was written to test. Absent wiring means the screen is NOT MOUNTED (the route
-	// answers the panel's Spanish 404), and a value that IS present must be complete — a half-wired
-	// screen is refused at startup like every other partial wiring.
+	// documents each of them. It is required like every other surface: a panel that cannot serve a
+	// screen its own navigation offers is a panel composed wrong, and it is refused at startup.
 	Clients *ClientsDependencies
+
+	// Reports is the operational dashboard (T8 of odd/tasks/internal-panel.md, RF17's F4 half): the
+	// counts of open and overdue tickets by type and area, and the weekly trend. One value for the same
+	// reason Board, Workflow, Settings and Clients are one — the pieces that make the document arrive
+	// together and are validated together, and the export of F5 joins this struct instead of a new field
+	// of Dependencies. Required like the rest, for the same reason.
+	Reports *ReportsDependencies
 
 	// MintCSRF mints the token that ROTATES the double-submit after an authenticated login
 	// (C6). It is an injectable seam, not a configuration knob: crypto/rand cannot be asked to
@@ -197,6 +200,10 @@ func NewHandler(deps Dependencies) (*Handler, error) {
 		return nil, errors.New("panel web: se requieren los casos de uso del editor de workflows")
 	case deps.Settings == nil:
 		return nil, errors.New("panel web: se requieren los casos de uso de los settings del negocio")
+	case deps.Clients == nil:
+		return nil, errors.New("panel web: se requieren los casos de uso de la pantalla de clientes")
+	case deps.Reports == nil:
+		return nil, errors.New("panel web: se requieren los casos de uso del tablero operativo")
 	}
 	if err := deps.Board.validate(); err != nil {
 		return nil, err
@@ -207,13 +214,11 @@ func NewHandler(deps Dependencies) (*Handler, error) {
 	if err := deps.Settings.validate(); err != nil {
 		return nil, err
 	}
-	// A clients screen that is wired at all must be wired completely: the absence of the value is the
-	// documented "this panel has no clients screen" (see Dependencies.Clients), and one missing port
-	// inside it is the fail-closed error every other surface answers with.
-	if deps.Clients != nil {
-		if err := deps.Clients.validate(); err != nil {
-			return nil, err
-		}
+	if err := deps.Clients.validate(); err != nil {
+		return nil, err
+	}
+	if err := deps.Reports.validate(); err != nil {
+		return nil, err
 	}
 
 	templates, err := parseTemplates()
@@ -289,12 +294,15 @@ func (h *Handler) routes() *http.ServeMux {
 
 	// T7's clients screen: the document that names the two rows, and the write route that resolves them
 	// and fuses them behind the house's double gate. They are TWO routes because the read is a form and
-	// the write is a destructive action — the board's shape — and the screen is mounted only for a panel
-	// wired with it (Dependencies.Clients).
-	if h.deps.Clients != nil {
-		mux.Handle(pathSettingsClients, h.withSession(h.handleSettingsClients))
-		mux.Handle(pathSettingsClientsMerge, h.withSession(h.handleSettingsClientsMerge))
-	}
+	// the write is a destructive action — the board's shape.
+	mux.Handle(pathSettingsClients, h.withSession(h.handleSettingsClients))
+	mux.Handle(pathSettingsClientsMerge, h.withSession(h.handleSettingsClientsMerge))
+
+	// T8's operational dashboard: ONE GET and nothing else — the read-only document of RF17's F4
+	// half. A method the route does not accept answers the panel's Spanish 405 (inside the handler,
+	// which is where every document of this panel decides its methods), the session is required like
+	// on any other document, and the role rule is the use case's OWN sentence rendered verbatim.
+	mux.Handle(pathReports, h.withSession(h.handleReports))
 
 	mux.Handle("/", h.withSession(h.handleDocument))
 	return mux
@@ -471,6 +479,11 @@ type pageData struct {
 	// Clients is the state of the clients screen (T7): the two sides of the merge form, and the
 	// confirmation of a merge the first POST did not execute. It is nil for every other document.
 	Clients *clientsView
+
+	// Reports is the state of the operational dashboard (T8): the three count tables, the weekly
+	// trend of every week of the window, the zone the weeks were cut in and the instant of the read —
+	// or the sentence of a read that was refused. It is nil for every other document.
+	Reports *reportsView
 
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix

@@ -1834,3 +1834,35 @@ de ventana.
 
 Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK, scan de identificadores
 limpio y `go test -race ./...` verde en los once paquetes.
+
+**L58 — T8 S3: la pantalla del tablero, y las dos excepciones que se cierran** (2026-12-08)
+
+S3 entrega `GET /reportes`: sólo lectura, con `?semanas=N` (default 12), sesión y caller resueltos por el
+panel, y el caso de uso de S2 detrás. Renderiza las tres tablas de conteo —la de áreas con la fila «sin
+área» como propia— la tendencia con **todas** las semanas de la ventana, la zona en que se cortaron y el
+instante de generación. Un rechazo del caso de uso se renderiza como su frase en español con 200 y sin
+tablas, porque un rechazo de rol no es un negocio vacío; cualquier otro fallo es el 500 genérico del panel.
+
+**La CSP decidió el gráfico, y quedó mejor que la alternativa obvia.** `design/system.md` no tiene
+componente de chart, la CSP del panel es `style-src 'self'` —así que no hay estilos inline— y el CSS vive en
+`web/`, fuera de la superficie del slice. Las barras son un `<meter>` nativo con el conteo escrito al lado
+como dato autoritativo: cero JS, cero estilo inline, y el número siempre legible aunque el navegador dibuje
+la barra a su manera.
+
+**Dos excepciones que no se documentaron: se cerraron.**
+
+1. **Las dependencias opcionales del panel.** `Clients` había nacido como «la única» por ocho fixtures
+   ajenos al slice que la parió; `Reports` copió el patrón y la excepción se volvió manera. Las dos son
+   obligatorias ahora: entran al switch all-or-nothing de `NewHandler`, validan sin condicional y montan
+   siempre. Los **16** literales `Dependencies{}` del paquete cablean un doble mínimo, y ningún fixture se
+   debilitó para compilar: todos ya eran de cableado completo. El 500 de un puerto que falla sigue pineado;
+   lo que desapareció es el 404 por superficie sin cablear, y con él los dos tests que lo fijaban —se
+   reemplazaron por dos negativos en `TestNewHandlerRefusesIncompleteWiring`, no se borraron sin más.
+2. **El único `//nolint` del repositorio.** El literal de la ruta `/reportes` es palabra española y
+   `misspell` la marcaba; la supresión vivía al lado del literal. Ahora la excepción vive en un solo lugar,
+   `misspell.ignore-rules` de `.golangci.yml`, como el resto de los falsos positivos del español, y no queda
+   ninguna directiva `nolint` en el árbol. Y no es decoración: sin la palabra en la config, el linter
+   reporta exactamente dos problemas sobre esa ruta.
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `go build` OK, `go test ./internal/web/ ./cmd/server/`
+verde, `go test -race ./internal/web/` verde y `golangci-lint run ./...` con 0 issues.
