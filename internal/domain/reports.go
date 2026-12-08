@@ -14,9 +14,10 @@ import (
 // loyalty metrics of RF12 have their own priority (Should, F5) and are owned by
 // another requirement (odd/tasks/internal-panel.md L55, decision 1).
 //
-// Why ONE narrow port and not a query builder: the dashboard asks four fixed
-// questions and renders four fixed tables, so a port with four purpose-named reads
-// states its answers in the type system. A flexible "report" abstraction would be a
+// Why ONE narrow port and not a query builder: the dashboard renders four fixed
+// tables, and it asks for them with three purpose-named reads — the two overdue
+// tables are ONE set with two labels (OverdueTickets) — so a port that names each
+// answer in the type system is enough. A flexible "report" abstraction would be a
 // query language the panel could aim anywhere, which is the opposite of a product
 // that knows what a dashboard is.
 //
@@ -73,6 +74,31 @@ type CountedGroup struct {
 	// Count is how many tickets the group holds. It is never negative, and a group
 	// the aggregate did not produce is absent rather than zero.
 	Count int
+}
+
+// OverdueTickets is the answer of the dashboard's one overdue read: the SAME set of
+// tickets — open, with a stored deadline that has already passed — grouped twice.
+//
+// It is one carrier for two tables and not two reads because the type table and the
+// area table are one question with two labels: they share the predicate verbatim and
+// differ only in the GROUP BY. Two reads of the same set is what the declared ceiling
+// could not afford (internal/db/volume_test.go, T8 S4: 57.8 ms grouped by type plus
+// 42.7 ms grouped by area over 100k tickets, each one paying the configuration-derived
+// open-set membership over the whole table). The adapter groups by (type, area) in one
+// pass and folds the cross-tab in memory — groups are tiny, tickets are not.
+//
+// Both groupings carry the same contract, so a caller never has to remember which
+// table it is reading.
+type OverdueTickets struct {
+	// ByType is the overdue set grouped by ticket type name, ordered by count
+	// descending and then by name ascending. Inactive types are NOT filtered out, for
+	// the reason CountOpenTicketsByType gives.
+	ByType []CountedGroup
+
+	// ByArea is the same set grouped by area name, in the same order. A ticket in no
+	// queue is reported with an empty Name (see CountedGroup), so the per-area numbers
+	// add up to the business total.
+	ByArea []CountedGroup
 }
 
 // WeeklyActivity is one ISO week of the trend: the tickets created in it and the
@@ -141,25 +167,23 @@ type DashboardStore interface {
 	// database answers an empty slice, never an error.
 	CountOpenTicketsByType(ctx context.Context) ([]CountedGroup, error)
 
-	// CountOverdueTicketsByType returns the OVERDUE open tickets grouped by ticket
-	// type name: the SLA number of L55 decision 3, spelled exactly like the
-	// `overdue` alert ("open tickets whose stored deadline is in the past") so the
-	// dashboard and the alerts cannot contradict each other.
+	// CountOverdueTickets returns the OVERDUE open tickets — the SLA number of L55
+	// decision 3, spelled exactly like the `overdue` alert ("open tickets whose stored
+	// deadline is in the past") so the dashboard and the alerts cannot contradict each
+	// other — grouped by ticket type name AND by area name, from ONE read.
+	//
+	// Both groupings describe the same set, so their totals agree; see
+	// OverdueTickets for why this is one read and not two.
 	//
 	// now is the canonical instant the comparison is made against
 	// (domain.InstantLayout); the domain never reads the clock, so the caller
 	// injects the moment. A non-canonical instant is a rejection: the comparison is
 	// over stored text and another spelling would name a different moment.
 	//
-	// Same order and same empty answer as CountOpenTicketsByType.
-	CountOverdueTicketsByType(ctx context.Context, now string) ([]CountedGroup, error)
-
-	// CountOverdueTicketsByArea returns the overdue open tickets grouped by the
-	// ticket's area name, under the same rule and the same now.
-	//
-	// A ticket with no area is reported with an empty Name (see CountedGroup), so
-	// the per-area numbers add up to the business total.
-	CountOverdueTicketsByArea(ctx context.Context, now string) ([]CountedGroup, error)
+	// Both groupings carry the order and the empty answer CountOpenTicketsByType
+	// documents: count descending then name ascending, and an empty database answers
+	// empty slices, never an error.
+	CountOverdueTickets(ctx context.Context, now string) (OverdueTickets, error)
 
 	// WeeklyTicketActivity returns the ISO weeks of the query's window that hold at
 	// least one created or closed ticket, in ascending week order.

@@ -38,8 +38,9 @@ import (
 // # What it does not own
 //
 // The aggregates. Which tickets are open is the configuration-derived rule the board and the
-// alert sweep share, and the adapter applies it verbatim (domain.DashboardStore); the four
-// answers arrive ordered and are rendered as they came. This layer also does not reconcile
+// alert sweep share, and the adapter applies it verbatim (domain.DashboardStore); the three
+// answers arrive ordered and are rendered as they came, the two overdue tables out of the one
+// read that groups the overdue set twice (domain.OverdueTickets). This layer also does not reconcile
 // the two weekly series: created and closed come from two independent reads, and a ticket
 // written between them appears in one and not the other (the accepted advisory
 // reports-snapshot-not-atomic, odd/tasks/backlog.md). The dashboard reports the two reads it
@@ -156,14 +157,9 @@ func (uc *Dashboard) Execute(ctx context.Context, caller auth.Caller, query dto.
 		return dto.DashboardReport{}, dashboardStoreError("contar los tickets abiertos por tipo", err)
 	}
 
-	overdueByType, err := uc.store.CountOverdueTicketsByType(ctx, instant)
+	overdue, err := uc.store.CountOverdueTickets(ctx, instant)
 	if err != nil {
-		return dto.DashboardReport{}, dashboardStoreError("contar los tickets vencidos por tipo", err)
-	}
-
-	overdueByArea, err := uc.store.CountOverdueTicketsByArea(ctx, instant)
-	if err != nil {
-		return dto.DashboardReport{}, dashboardStoreError("contar los tickets vencidos por área", err)
+		return dto.DashboardReport{}, dashboardStoreError("contar los tickets vencidos", err)
 	}
 
 	activity, err := uc.store.WeeklyTicketActivity(ctx, domain.WeeklyActivityQuery{
@@ -179,8 +175,8 @@ func (uc *Dashboard) Execute(ctx context.Context, caller auth.Caller, query dto.
 		GeneratedAt:   instant,
 		TimeZone:      zone,
 		OpenByType:    dashboardGroups(openByType),
-		OverdueByType: dashboardGroups(overdueByType),
-		OverdueByArea: dashboardGroups(overdueByArea),
+		OverdueByType: dashboardGroups(overdue.ByType),
+		OverdueByArea: dashboardGroups(overdue.ByArea),
 		Weekly:        dashboardWeeks(activity, from, weeks),
 	}, nil
 }

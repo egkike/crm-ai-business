@@ -355,7 +355,7 @@ var migrations = []migration{
 		//
 		// Three additive indexes, no row to rewrite and nothing to backfill: every
 		// ticket this database already holds stays byte for byte as it was, and the
-		// step only makes the four aggregates of the dashboard answerable without a
+		// step only makes the dashboard's reads answerable without a
 		// full table scan.
 		//
 		// Additive is not free, and the cost is the write side: each INSERT of a
@@ -1595,7 +1595,7 @@ CREATE UNIQUE INDEX login_attempts_identifier_uniq ON login_attempts (identifier
 // RF17 asks for an operational dashboard — "tickets abiertos/overdue por tipo,
 // área y SLA" plus the weekly trend — and every one of those numbers is an
 // aggregate over `tickets`, the table every other flow of the product writes.
-// Migration 12 adds exactly the three indexes the dashboard's four aggregates
+// Migration 12 adds exactly the three indexes the dashboard's four tables
 // read, and no more: an index no shipped query uses is write cost with no reader.
 //
 // The dashboard never counts in UTC (see domain.DashboardStore and

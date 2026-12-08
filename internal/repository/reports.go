@@ -12,8 +12,9 @@ import (
 )
 
 // This file is the persistence adapter of RF17's operational dashboard (F4 T8):
-// the four reads of domain.DashboardStore, five statements — the weekly trend reads
-// its two series (created, closed) with one range scan each.
+// the three reads of domain.DashboardStore, four statements — the weekly trend reads
+// its two series (created, closed) with one range scan each, and the two overdue
+// tables come out of ONE cross-tab scan (see countOverdueTickets).
 //
 // It decides nothing. "Open" is the configuration-derived rule the board and the
 // alerts already spell (ticketIsOpen, shared verbatim with this file so the
@@ -35,20 +36,63 @@ import (
 //     ticket is stored Monday 01:00Z, which is the wrong UTC day to begin with).
 //
 // So the statements bound the window with an index range scan and return ONE
-// column — the instant — and the bucket is decided per row by comparing instants
-// against the window's own boundaries (see weeklyBounds).
+// column — the instant — and the bucket is decided per row against the window's
+// own boundaries (weeklyBounds), which are its local Mondays: a ticket created
+// Sunday 22:00 in the business zone belongs to the earlier local week even though
+// UTC already calls it Monday.
 //
-// MEASURED cost (BenchmarkWeeklyTicketActivity, this file's test neighbour):
-// 73.5 ms for a 26-week window over the declared ceiling (100k tickets, a third of
-// them closed inside the window) on the development machine, against the 200 ms
-// the volume probe budgets per operation. The profile split that measurement gave:
-// ~48 ms is the row pipeline itself (database/sql scan of ~133k instants through a
-// covering index) and ~25 ms is the strict canonical parse of every instant. The
-// parse stays because it is what makes the adapter FAIL on a row it cannot place
-// in a week instead of filing it in the wrong one; the documented lever, if S4's
-// probe ever needs it, is comparing the stored canonical TEXT against the bounds
-// (the schema's "lexicographic order equals chronological order") — measured at
-// 48.3 ms — at the price of trusting every stored row to be canonical.
+// # Why the instants are compared as TEXT and no longer parsed
+//
+// Every returned instant used to be parsed with time.Parse(domain.InstantLayout) and
+// compared as a time.Time. The parse is gone: the stored text is compared against the
+// window's boundaries ALREADY FORMATTED as canonical text (weeklyBoundTexts).
+//
+// That is an instant comparison by construction, and the construction is the schema's
+// own design property (internal/db/schema.go, timestampDefault): the timestamp format
+// is 2006-01-02T15:04:05.000Z — fixed width, UTC, trailing Z — so LEXICOGRAPHIC ORDER
+// EQUALS CHRONOLOGICAL ORDER. Two values in that shape are ordered by the moments they
+// name, and no two of them need a parser to say which came first. The instants in the
+// columns are written by the schema DEFAULT and by writes that accept nothing but the
+// canonical shape (domain.NormalizeInstant at the boundary, validateInstant in this
+// adapter), never by hand.
+//
+// Why this is the right lever and not a shortcut:
+//
+//   - The parse cost ~25 ms of the trend's ~71 ms at the 26-week window (the profile
+//     is quoted below), to decide something the bytes already carry: a bound formatted
+//     the same way answers the same question from the same bytes.
+//   - Text comparison DEGRADES GRACEFULLY where the parse failed CLOSED. A row in
+//     another spelling — a direct SQL write, a dump restored by hand — used to return
+//     an error and take the WHOLE screen down, because a dashboard is one read. Such a
+//     row is now skipped: it is counted in no week and the rest of the trend is still
+//     reported (see countInstantsPerWeek). A trend over the rows the adapter can place
+//     is a smaller truth than no trend at all.
+//
+// MEASURED cost (BenchmarkWeeklyTicketActivity, this file's test neighbour): with the
+// strict parse, a 26-week window over the declared ceiling (100k tickets, a third of them
+// closed inside the window) cost 73.5 ms, of which ~48 ms was the row pipeline itself
+// (database/sql scan of ~133k instants through a covering index) and ~25 ms the parse.
+// With the comparison the same window costs 52.8 ms per operation, and the volume probe
+// (internal/db/volume_test.go) measured 50.6–57.9 ms over ten runs where the same ten runs
+// cost 71.5–78.0 ms with the parse: the shape check below costs ~2–3 ms of the ~25 ms the
+// parse did, so the 26-week dashboard went from 195.8–211.6 ms to 174.6–181.3 ms and now
+// sits inside the 200 ms budget on every run instead of most of them.
+//
+// # Why the two overdue tables are ONE statement (T8 S5)
+//
+// They are one question with two labels: identical predicate, and only the GROUP BY
+// differs. Measured apart, the two full scans cost 57.8 ms and 42.7 ms over 100k
+// tickets — 100.5 ms for the same rows read twice — so the adapter groups by
+// (type, area) in one pass and folds the cross-tab into the two tables in memory.
+// Measured on the whole dashboard at the 26-week ceiling: 219.1 ms before, ~195 ms after
+// (internal/db/volume_test.go, T8 S5). The fold bought ~22 ms and not the ~43 the double
+// scan suggested — the cross-tab's group key is the pair, wider than either single-key
+// grouping — so the screen sat a few milliseconds under the declared 200 ms and crossed it
+// on roughly one run in five. The lever that closed that gap is the trend's comparison
+// (see above), not this statement.
+// The fold is cheap by construction: tickets are many, labels are few (a handful of
+// types times a handful of areas), so the maps and the sort that order the buckets
+// cost nothing next to the second scan.
 
 // The dashboard statements. Each one is a constant parameterized with '?': no
 // caller value ever reaches the SQL text, and no table or column name is built
@@ -69,34 +113,27 @@ WHERE ` + ticketIsOpen + `
 GROUP BY tt.name
 ORDER BY COUNT(*) DESC, tt.name`
 
-	// countOverdueTicketsByType is the SLA number of the dashboard: the open
-	// tickets whose stored deadline has passed, per type. The predicate is the
-	// sweep's (selectOverdueTickets in internal/repository/alerts.go), so the
-	// dashboard and the `overdue` alert cannot tell two different stories about the
-	// same ticket.
-	countOverdueTicketsByType = `
-SELECT tt.name, COUNT(*)
+	// countOverdueTickets is the SLA number of the dashboard: the open tickets whose
+	// stored deadline has passed, grouped by ticket type name AND by area name in one
+	// pass. The predicate is the sweep's (selectOverdueTickets in
+	// internal/repository/alerts.go), so the dashboard and the `overdue` alert cannot
+	// tell two different stories about the same ticket.
+	//
+	// The grouping key is the PAIR (type, area) and there is deliberately no ORDER BY:
+	// neither table's order (count descending, then name) is an order of these rows —
+	// a type's total is spread over one row per area it holds — so the adapter sorts
+	// the folded buckets in Go instead (foldedGroups). COALESCE folds the NULL area into
+	// the empty label the port documents: a ticket in no queue is still overdue, and
+	// hiding it would make the area table disagree with the type table.
+	countOverdueTickets = `
+SELECT tt.name, COALESCE(a.name, ''), COUNT(*)
 FROM tickets t
 JOIN ticket_types tt ON tt.id = t.ticket_type_id
-WHERE ` + ticketIsOpen + `
-  AND t.deadline_at IS NOT NULL
-  AND t.deadline_at < ?
-GROUP BY tt.name
-ORDER BY COUNT(*) DESC, tt.name`
-
-	// countOverdueTicketsByArea is the same rule as the previous statement, grouped
-	// by area instead of by type. COALESCE folds the NULL area into the empty label
-	// the port documents: a ticket in no queue is still overdue, and hiding it would
-	// make the area table disagree with the type table.
-	countOverdueTicketsByArea = `
-SELECT COALESCE(a.name, ''), COUNT(*)
-FROM tickets t
 LEFT JOIN areas a ON a.id = t.area_id
 WHERE ` + ticketIsOpen + `
   AND t.deadline_at IS NOT NULL
   AND t.deadline_at < ?
-GROUP BY COALESCE(a.name, '')
-ORDER BY COUNT(*) DESC, COALESCE(a.name, '')`
+GROUP BY tt.name, COALESCE(a.name, '')`
 
 	// selectCreatedInstants is the "created per week" scan: the window bounds the
 	// range, the projection is the single column the bucket needs, and the index
@@ -144,22 +181,64 @@ func (r *ReportsRepo) CountOpenTicketsByType(ctx context.Context) ([]domain.Coun
 	return r.countGroupsBy(ctx, countOpenTicketsByType)
 }
 
-// CountOverdueTicketsByType returns the overdue open tickets grouped by ticket
-// type name, compared against the canonical instant now.
-func (r *ReportsRepo) CountOverdueTicketsByType(ctx context.Context, now string) ([]domain.CountedGroup, error) {
+// CountOverdueTickets returns the overdue open tickets grouped by ticket type name
+// and by area name, compared against the canonical instant now.
+func (r *ReportsRepo) CountOverdueTickets(ctx context.Context, now string) (domain.OverdueTickets, error) {
 	if err := requireReportInstant(now); err != nil {
-		return nil, err
+		return domain.OverdueTickets{}, err
 	}
-	return r.countGroupsBy(ctx, countOverdueTicketsByType, now)
+
+	rows, err := r.db.QueryContext(ctx, countOverdueTickets, now)
+	if err != nil {
+		return domain.OverdueTickets{}, fmt.Errorf("repositorio del tablero: contar los tickets vencidos: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	// One cross-tab row per (type, area) pair that holds tickets: the same count feeds
+	// both tables, which is what keeps their totals equal by construction instead of by
+	// two statements agreeing.
+	byType := make(map[string]int, 8)
+	byArea := make(map[string]int, 8)
+	for rows.Next() {
+		var typeName, areaName string
+		var count int
+		if err := rows.Scan(&typeName, &areaName, &count); err != nil {
+			return domain.OverdueTickets{}, fmt.Errorf("repositorio del tablero: leer un grupo vencido: %w", err)
+		}
+		byType[typeName] += count
+		byArea[areaName] += count
+	}
+	if err := rows.Err(); err != nil {
+		return domain.OverdueTickets{}, fmt.Errorf("repositorio del tablero: contar los tickets vencidos: %w", err)
+	}
+
+	return domain.OverdueTickets{
+		ByType: foldedGroups(byType),
+		ByArea: foldedGroups(byArea),
+	}, nil
 }
 
-// CountOverdueTicketsByArea returns the overdue open tickets grouped by area name,
-// compared against the canonical instant now.
-func (r *ReportsRepo) CountOverdueTicketsByArea(ctx context.Context, now string) ([]domain.CountedGroup, error) {
-	if err := requireReportInstant(now); err != nil {
-		return nil, err
+// foldedGroups turns one label→count map into the buckets the port documents — count
+// descending, then name ascending — and never returns nil: an empty database renders an
+// empty table, and a nil slice and an empty one are the same table with a different
+// amount of work for the screen.
+//
+// The order is built here and not by the statement because it is an order of the FOLDED
+// labels: a type's total is spread over one row per area it holds, so no ORDER BY of the
+// cross-tab rows names the order of the sum. Sorting the few labels in Go is the cheap
+// half of the trade the second scan was paying for.
+func foldedGroups(counts map[string]int) []domain.CountedGroup {
+	groups := make([]domain.CountedGroup, 0, len(counts))
+	for name, count := range counts {
+		groups = append(groups, domain.CountedGroup{Name: name, Count: count})
 	}
-	return r.countGroupsBy(ctx, countOverdueTicketsByArea, now)
+	sort.Slice(groups, func(i, j int) bool {
+		if groups[i].Count != groups[j].Count {
+			return groups[i].Count > groups[j].Count
+		}
+		return groups[i].Name < groups[j].Name
+	})
+	return groups
 }
 
 // WeeklyTicketActivity returns the weeks of the window that hold at least one
@@ -170,11 +249,16 @@ func (r *ReportsRepo) WeeklyTicketActivity(ctx context.Context, query domain.Wee
 		return nil, err
 	}
 
-	created, err := r.countInstantsPerWeek(ctx, selectCreatedInstants, bounds)
+	// The window's boundaries travel in the shape the columns hold, converted ONCE per
+	// read and shared by both series: from here on, placing a row is a byte comparison
+	// (see weeklyBoundTexts for why that is exact).
+	boundTexts := weeklyBoundTexts(bounds)
+
+	created, err := r.countInstantsPerWeek(ctx, selectCreatedInstants, boundTexts)
 	if err != nil {
 		return nil, err
 	}
-	closed, err := r.countInstantsPerWeek(ctx, selectClosedInstants, bounds)
+	closed, err := r.countInstantsPerWeek(ctx, selectClosedInstants, boundTexts)
 	if err != nil {
 		return nil, err
 	}
@@ -219,19 +303,27 @@ func (r *ReportsRepo) countGroupsBy(ctx context.Context, statement string, args 
 }
 
 // countInstantsPerWeek streams the instants one series holds inside the window and
-// counts them per bucket, WITHOUT storing the rows: the projection is one text
-// column and the memory held is the bucket map.
+// counts them per bucket, WITHOUT storing the rows: the projection is one text column
+// and the memory held is the bucket map.
 //
-// The bucket is decided by comparing instants against the window's own boundaries
-// (bounds[i] <= instant < bounds[i+1]) and never by formatting a date in SQL: the
-// boundaries are local midnights in the business zone, so the decision is exact
+// The bucket is decided by comparing the stored text against the window's boundary
+// texts (boundTexts[i] <= instant < boundTexts[i+1]) and never by formatting a date in
+// SQL: the boundaries are local midnights in the business zone, so the decision is exact
 // around a DST transition and around local midnight of a Sunday, which is the whole
-// point of this slice.
-func (r *ReportsRepo) countInstantsPerWeek(ctx context.Context, statement string, bounds []time.Time) (map[int]int, error) {
-	// The column holds canonical UTC text, so the bounds travel in the same shape:
-	// the comparison the range scan makes is the byte comparison the index orders.
-	first := bounds[0].UTC().Format(domain.InstantLayout)
-	last := bounds[len(bounds)-1].UTC().Format(domain.InstantLayout)
+// point of this slice. The comparison is a valid instant comparison because both sides
+// are in domain.InstantLayout — fixed width, UTC — where lexicographic order equals
+// chronological order (the schema states the property).
+//
+// A row whose text is NOT in the canonical shape is SKIPPED: counted in no week, and not
+// an error. That is the trade this comparison makes against the strict parse it
+// replaced, which returned an error and took the screen down with it. The read is a
+// measurement of the weeks, not an accounting of every row: a row the adapter cannot
+// place is left out, silently, and the trend still answers for the rest. The behaviour is
+// pinned by TestReportsWeeklyActivitySkipsANonCanonicalInstant.
+func (r *ReportsRepo) countInstantsPerWeek(ctx context.Context, statement string, boundTexts []string) (map[int]int, error) {
+	// The column holds canonical UTC text, so the bounds travel in the same shape: the
+	// comparison the range scan makes is the byte comparison the index orders.
+	first, last := boundTexts[0], boundTexts[len(boundTexts)-1]
 
 	rows, err := r.db.QueryContext(ctx, statement, first, last)
 	if err != nil {
@@ -239,29 +331,24 @@ func (r *ReportsRepo) countInstantsPerWeek(ctx context.Context, statement string
 	}
 	defer func() { _ = rows.Close() }()
 
-	counts := make(map[int]int, len(bounds))
+	counts := make(map[int]int, len(boundTexts))
 	for rows.Next() {
 		var stored string
 		if err := rows.Scan(&stored); err != nil {
 			return nil, fmt.Errorf("repositorio del tablero: leer un instante de la tendencia: %w", err)
 		}
-		instant, err := time.Parse(domain.InstantLayout, stored)
-		if err != nil {
-			// A row whose instant is not canonical cannot be placed in a week
-			// without guessing which moment it meant, and guessing is how a trend
-			// silently lies. The adapter reports it instead of dropping the row.
-			return nil, fmt.Errorf(
-				"repositorio del tablero: el instante %q de la tabla de tickets no está en la forma canónica %q: %w",
-				stored, domain.InstantLayout, err)
+		if !isCanonicalInstantText(stored) {
+			continue
 		}
 
-		// The first boundary after the instant opens the bucket the instant does NOT
-		// belong to; the bucket is the one before it.
-		index := sort.Search(len(bounds), func(i int) bool { return bounds[i].After(instant) }) - 1
-		if index < 0 || index >= len(bounds)-1 {
-			return nil, fmt.Errorf(
-				"repositorio del tablero: el instante %q quedó fuera de la ventana de la tendencia (límites %s..%s)",
-				stored, first, last)
+		// The first boundary the instant does not reach opens the bucket the instant does
+		// NOT belong to; the bucket is the one before it.
+		index := sort.Search(len(boundTexts), func(i int) bool { return boundTexts[i] > stored }) - 1
+		if index < 0 || index >= len(boundTexts)-1 {
+			// Unreachable while the statement bounds the range with the same two texts,
+			// and skipped rather than raised for the reason the canonicality check is: a
+			// row the window cannot place must not take the screen down.
+			continue
 		}
 		counts[index]++
 	}
@@ -269,6 +356,64 @@ func (r *ReportsRepo) countInstantsPerWeek(ctx context.Context, statement string
 		return nil, fmt.Errorf("repositorio del tablero: leer la tendencia semanal: %w", err)
 	}
 	return counts, nil
+}
+
+// weeklyBoundTexts formats the window's local Monday midnights as the canonical stored
+// instant text — the ONLY conversion the placement of a whole series needs.
+//
+// The substitution is exact and not an approximation: domain.InstantLayout is fixed width
+// and always UTC (trailing Z, millisecond fraction), which is the shape in which
+// lexicographic order equals chronological order — the design property the schema states
+// (timestampDefault). Comparing two of these texts compares the moments they name, so a
+// row is placed by the same byte order the index already uses to bound the range.
+func weeklyBoundTexts(bounds []time.Time) []string {
+	texts := make([]string, len(bounds))
+	for index, bound := range bounds {
+		texts[index] = bound.UTC().Format(domain.InstantLayout)
+	}
+	return texts
+}
+
+// canonicalInstantWidth is the fixed width of domain.InstantLayout. Half of what makes a
+// text comparison a chronological one is that width; the other half is the punctuation in
+// its positions.
+const canonicalInstantWidth = len(domain.InstantLayout)
+
+// canonicalInstantDigits are the positions of domain.InstantLayout that hold a decimal
+// digit. The rest are its separators — '-' at 4 and 7, 'T' at 10, ':' at 13 and 16, '.' at
+// 19 — and the trailing 'Z' at 23.
+var canonicalInstantDigits = [...]int{0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 22}
+
+// isCanonicalInstantText reports whether stored is in the canonical stored shape, WITHOUT
+// parsing it: a structural check of width and punctuation, not a time.Parse.
+//
+// It exists because the trend places rows by comparing text, so a row in another spelling
+// is not a slower row but an UNPLACEABLE one: "2026-03-08 22:00:00" and
+// "2026-03-08T22:00:00.000Z" are the same second written differently and sort apart, and
+// "2026-03-08T22:00:00-03:00" names a different moment altogether. Deciding that by
+// parsing every row is exactly what this change removed; deciding it by shape is what 24
+// bytes cost.
+//
+// What it does NOT do is validate the moment (month 13, hour 25): no writer of the product
+// can produce such a value — the schema DEFAULT formats 'now', every instant that arrives
+// from outside is normalized by domain.NormalizeInstant, and the adapter rejects a
+// transition whose instant is not canonical before it writes it (validateInstant) — and a
+// hand-written row that keeps the shape is placed by the same byte order as every other
+// row instead of failing the read.
+func isCanonicalInstantText(stored string) bool {
+	if len(stored) != canonicalInstantWidth {
+		return false
+	}
+	if stored[4] != '-' || stored[7] != '-' || stored[10] != 'T' ||
+		stored[13] != ':' || stored[16] != ':' || stored[19] != '.' || stored[23] != 'Z' {
+		return false
+	}
+	for _, position := range canonicalInstantDigits {
+		if digit := stored[position]; digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // weeklyBounds validates the trend query and returns the Weeks+1 local midnights

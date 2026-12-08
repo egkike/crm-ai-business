@@ -146,10 +146,14 @@ func TestReportsOpenTicketsCountedByType(t *testing.T) {
 }
 
 // TestOverdueTicketsCountedByTypeAndArea pins the SLA aggregate of L55 decision 3:
-// open tickets whose stored deadline is in the past, grouped by type and by area.
-// A CLOSED ticket that still carries a past deadline is the case the rule exists
-// for, and it must not be counted — the dashboard cannot report as overdue a
-// conversation that ended.
+// open tickets whose stored deadline is in the past, grouped by type and by area —
+// BOTH tables out of ONE read (domain.OverdueTickets). A CLOSED ticket that still
+// carries a past deadline is the case the rule exists for, and it must not be counted:
+// the dashboard cannot report as overdue a conversation that ended.
+//
+// The fixture is shaped so the fold has to work: one type (consulta) sits in TWO areas,
+// so its per-type number is a sum over two cross-tab rows and not a single row copied
+// across — a fold that reported the row instead of adding it would answer consulta=1.
 func TestReportsOverdueTicketsCountedByTypeAndArea(t *testing.T) {
 	handle := openDB(t)
 	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
@@ -176,25 +180,40 @@ func TestReportsOverdueTicketsCountedByTypeAndArea(t *testing.T) {
 
 	now := "2026-06-01T00:00:00.000Z"
 
-	byType, err := repo.CountOverdueTicketsByType(context.Background(), now)
+	counts, err := repo.CountOverdueTickets(context.Background(), now)
 	if err != nil {
-		t.Fatalf("CountOverdueTicketsByType() error inesperado: %v", err)
-	}
-	if want := []string{"consulta=2", "venta=1"}; !reflect.DeepEqual(groupPairs(byType), want) {
-		t.Fatalf("vencidos por tipo = %v, se esperaba %v", groupPairs(byType), want)
+		t.Fatalf("CountOverdueTickets() error inesperado: %v", err)
 	}
 
-	byArea, err := repo.CountOverdueTicketsByArea(context.Background(), now)
-	if err != nil {
-		t.Fatalf("CountOverdueTicketsByArea() error inesperado: %v", err)
+	// Ordered by count descending, then label ascending: consulta holds two tickets and
+	// venta one.
+	if want := []string{"consulta=2", "venta=1"}; !reflect.DeepEqual(groupPairs(counts.ByType), want) {
+		t.Fatalf("vencidos por tipo = %v, se esperaba %v", groupPairs(counts.ByType), want)
 	}
+
 	// The empty name is the "no area" bucket: the schema keeps area_id NULL for a
 	// ticket in no queue, and dropping those rows would make the area total
 	// disagree with the type total on the same screen. All three groups hold one
 	// ticket, so the tie is broken by label ascending ("" first).
-	if want := []string{"=1", "Soporte=1", "Ventas=1"}; !reflect.DeepEqual(groupPairs(byArea), want) {
-		t.Fatalf("vencidos por área = %v, se esperaba %v", groupPairs(byArea), want)
+	if want := []string{"=1", "Soporte=1", "Ventas=1"}; !reflect.DeepEqual(groupPairs(counts.ByArea), want) {
+		t.Fatalf("vencidos por área = %v, se esperaba %v", groupPairs(counts.ByArea), want)
 	}
+
+	// One read, two labels: the totals cannot disagree, because the same counted rows
+	// fed both tables. It is asserted because it is the invariant the fold buys.
+	if typeTotal, areaTotal := totalGroups(counts.ByType), totalGroups(counts.ByArea); typeTotal != areaTotal {
+		t.Fatalf("las dos tablas de vencidos suman %d por tipo y %d por área", typeTotal, areaTotal)
+	}
+}
+
+// totalGroups adds up one table, so a test can state that two groupings describe the
+// same set of tickets.
+func totalGroups(groups []domain.CountedGroup) int {
+	total := 0
+	for _, group := range groups {
+		total += group.Count
+	}
+	return total
 }
 
 // TestWeeklyActivityCutsTheWeekInTheBusinessTimezone is the contract of this
@@ -235,6 +254,10 @@ func TestReportsWeeklyActivityCutsTheWeekInTheBusinessTimezone(t *testing.T) {
 
 	// Created in the local week of 2026-03-02 (Sunday 22:00 local).
 	seed(uuid(820), db.TicketTypeConsultaID, "nuevo", localInstant(loc, 2026, time.March, 8, 22, 0), "")
+	// Created EXACTLY on the boundary that opens the following week (local Monday 00:00):
+	// the window's weeks are half-open — [monday, next monday) — so this ticket belongs to
+	// 2026-03-09 and not to the week that closes on it.
+	seed(uuid(826), db.TicketTypeConsultaID, "nuevo", localInstant(loc, 2026, time.March, 9, 0, 0), "")
 	// Created in the local week of 2026-03-09 (Monday 00:30 local), the week UTC
 	// would have given the ticket above.
 	seed(uuid(821), db.TicketTypeConsultaID, "nuevo", localInstant(loc, 2026, time.March, 9, 0, 30), "")
@@ -255,7 +278,87 @@ func TestReportsWeeklyActivityCutsTheWeekInTheBusinessTimezone(t *testing.T) {
 
 	// Only the weeks that hold a ticket are reported: the use case fills the empty
 	// ones, because it is the layer that knows how many weeks the chart draws.
-	want := []string{"2026-03-02 1/1", "2026-03-09 1/0", "2026-03-16 0/1"}
+	// The boundary ticket of 2026-03-09 00:00 local is in the second week, not in the first.
+	want := []string{"2026-03-02 1/1", "2026-03-09 2/0", "2026-03-16 0/1"}
+	if got := weekCells(weeks); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tendencia semanal = %v, se esperaba %v", got, want)
+	}
+}
+
+// TestWeeklyActivitySkipsANonCanonicalInstant pins what the trend does with a row that no
+// writer of the product produced: the columns hold the canonical instant text (the schema
+// DEFAULT and domain.NormalizeInstant), and the adapter places a row by comparing that
+// text against the window's bounds. A row whose text is not in the canonical shape cannot
+// be placed by that comparison, so it is SKIPPED — not counted in any week, and not an
+// error for the screen.
+//
+// The trade is deliberate and therefore pinned: the strict parse this replaced failed
+// CLOSED, so one hand-written row (a direct SQL write, a restored dump) took the whole
+// dashboard down. The trend now reports the rows it can place and leaves the others out;
+// the count of skipped rows is not reported, which is the price of not failing.
+//
+// The fixture asserts first that the rows really do reach the adapter — they sort INSIDE
+// the window the statement bounds — because a row the range scan filtered out would prove
+// nothing about the skip.
+func TestReportsWeeklyActivitySkipsANonCanonicalInstant(t *testing.T) {
+	handle := openDB(t)
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	repo := newReportsOf(t, handle)
+
+	loc, err := time.LoadLocation(businessZone)
+	if err != nil {
+		t.Fatalf("cargar la zona %s: %v", businessZone, err)
+	}
+
+	from := time.Date(2026, time.March, 2, 0, 0, 0, 0, loc)
+	query := domain.WeeklyActivityQuery{From: from, Weeks: 3, Location: loc}
+
+	// The window as the statement bounds it, in the stored shape.
+	opening := from.UTC().Format(domain.InstantLayout)
+	closing := from.AddDate(0, 0, 7*query.Weeks).UTC().Format(domain.InstantLayout)
+
+	// Three spellings of a moment inside the window that are NOT the stored shape: an
+	// offset instead of UTC, no fractional part at all, and a space where the 'T'
+	// separator belongs.
+	nonCanonical := map[string]string{
+		"con desfase horario":   "2026-03-08T22:00:00-03:00",
+		"sin fracción":          "2026-03-20T10:00:00Z",
+		"con espacio separador": "2026-03-12 09:00:00.000Z",
+	}
+	for name, stored := range nonCanonical {
+		if stored < opening || stored >= closing {
+			t.Fatalf("%s = %q queda fuera de la ventana %s..%s: la prueba no ejercitaría el descarte",
+				name, stored, opening, closing)
+		}
+	}
+
+	seed := func(id, createdAt, closedAt string) {
+		seedReportTicket(t, handle, uuid(1), reportTicket{
+			id: id, typeID: db.TicketTypeConsultaID, state: "nuevo", createdAt: createdAt, closedAt: closedAt,
+		})
+	}
+
+	// The rows the trend must report: three tickets created in the local week of 2026-03-02,
+	// one of them carrying a canonical closing instant in the week of 2026-03-09.
+	seed(uuid(830), localInstant(loc, 2026, time.March, 2, 10, 0), "")
+	seed(uuid(831), localInstant(loc, 2026, time.March, 2, 11, 0), localInstant(loc, 2026, time.March, 10, 9, 0))
+	// The rows it must not report: one per non-canonical spelling of created_at …
+	seed(uuid(832), "2026-03-08T22:00:00-03:00", "")
+	seed(uuid(833), "2026-03-20T10:00:00Z", "")
+	seed(uuid(834), "2026-03-12 09:00:00.000Z", "")
+	// … and one whose unplaceable column is closed_at, over a canonical created_at (so it
+	// counts as created and not as closed).
+	seed(uuid(835), localInstant(loc, 2026, time.March, 2, 12, 0), "2026-03-12 09:00:00")
+
+	weeks, err := repo.WeeklyTicketActivity(context.Background(), query)
+	if err != nil {
+		t.Fatalf("WeeklyTicketActivity() con un instante no canónico devolvió error: %v", err)
+	}
+
+	// Exactly the placeable rows, in their weeks: the three canonical creations in the first
+	// week, the one canonical closure in the second, and nothing at all from the four
+	// unplaceable instants — no extra week, no count borrowed by a neighbour.
+	want := []string{"2026-03-02 3/0", "2026-03-09 0/1"}
 	if got := weekCells(weeks); !reflect.DeepEqual(got, want) {
 		t.Fatalf("tendencia semanal = %v, se esperaba %v", got, want)
 	}
@@ -288,6 +391,20 @@ func TestReportsWeeklyActivityIsEmptyWithoutTickets(t *testing.T) {
 	if len(open) != 0 {
 		t.Fatalf("abiertos sin tickets = %v, se esperaba vacío", groupPairs(open))
 	}
+
+	// The overdue read answers BOTH tables empty — and not nil, which is the same table
+	// with a different amount of work for the screen.
+	overdue, err := repo.CountOverdueTickets(context.Background(), "2026-06-01T00:00:00.000Z")
+	if err != nil {
+		t.Fatalf("CountOverdueTickets() sin tickets error inesperado: %v", err)
+	}
+	if overdue.ByType == nil || overdue.ByArea == nil {
+		t.Fatalf("vencidos sin tickets = %#v, se esperaban dos tablas vacías y no nulas", overdue)
+	}
+	if len(overdue.ByType) != 0 || len(overdue.ByArea) != 0 {
+		t.Fatalf("vencidos sin tickets = %v / %v, se esperaba vacío",
+			groupPairs(overdue.ByType), groupPairs(overdue.ByArea))
+	}
 }
 
 // TestWeeklyActivityRejectsAnInvalidWindow pins the fail-closed bounds of the
@@ -318,19 +435,18 @@ func TestReportsWeeklyActivityRejectsAnInvalidWindow(t *testing.T) {
 	}
 }
 
-// TestOverdueAggregatesRejectANonCanonicalInstant pins the fail-closed rule the
-// stored columns rest on: the deadline comparison is lexicographic, so an instant
-// in another spelling would silently compare as a different moment.
-func TestReportsOverdueAggregatesRejectANonCanonicalInstant(t *testing.T) {
+// TestOverdueTicketsRejectANonCanonicalInstant pins the fail-closed rule the stored
+// columns rest on: the deadline comparison is lexicographic, so an instant in another
+// spelling would silently compare as a different moment. The rejection happens before the
+// statement runs, so neither table is answered.
+func TestReportsOverdueTicketsRejectANonCanonicalInstant(t *testing.T) {
 	handle := openDB(t)
 	repo := newReportsOf(t, handle)
 
 	for _, now := range []string{"", "2026-06-01", "2026-06-01T00:00:00-03:00", "2026-06-01 00:00:00"} {
-		if groups, err := repo.CountOverdueTicketsByType(context.Background(), now); err == nil {
-			t.Fatalf("CountOverdueTicketsByType(%q) = %v, se esperaba un rechazo", now, groupPairs(groups))
-		}
-		if groups, err := repo.CountOverdueTicketsByArea(context.Background(), now); err == nil {
-			t.Fatalf("CountOverdueTicketsByArea(%q) = %v, se esperaba un rechazo", now, groupPairs(groups))
+		if counts, err := repo.CountOverdueTickets(context.Background(), now); err == nil {
+			t.Fatalf("CountOverdueTickets(%q) = %v / %v, se esperaba un rechazo",
+				now, groupPairs(counts.ByType), groupPairs(counts.ByArea))
 		}
 	}
 }

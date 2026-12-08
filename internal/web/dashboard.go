@@ -78,7 +78,8 @@ type DashboardReporter interface {
 // the document arrive together; the export of F5 joins this struct instead of a new field of
 // Dependencies.
 type ReportsDependencies struct {
-	// Dashboard is the read of the whole screen: the four aggregates of RF17's operational half and
+	// Dashboard is the read of the whole screen: the three reads of RF17's operational half that
+	// serve its four tables, and
 	// the trend, cut in the business zone and authorized by its own role rule.
 	Dashboard DashboardReporter
 }
@@ -212,13 +213,18 @@ func (h *Handler) handleReports(w http.ResponseWriter, r *http.Request, session 
 // range and its Spanish sentence belong to the layer that can satisfy them, and re-implementing the
 // bound here would be a second owner of a product limit — while a value that is not an integer is
 // refused with the transport's own sentence, because it cannot become the int the use case takes.
-// An absent or empty value is the documented default; it is not a refusal.
+//
+// Only an ABSENT value (no key, or `semanas=`) is the documented default. The emptiness is decided on
+// the raw value and the trimming happens for the parse, never for the decision: `?semanas=%20` is a
+// value the person composed, and honouring it as the default would answer a request they never made
+// (backlog reports-weeks-whitespace-defaults). Everything else is parsed after trimming — so
+// `?semanas=%204%20` is still the four weeks it reads as — and a value that is not an integer, the
+// whitespace-only one included, is the transport's refusal.
 func reportsWeeks(raw string) (int, bool) {
-	text := strings.TrimSpace(raw)
-	if text == "" {
+	if raw == "" {
 		return defaultReportWeeks, true
 	}
-	weeks, err := strconv.Atoi(text)
+	weeks, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil {
 		return 0, false
 	}

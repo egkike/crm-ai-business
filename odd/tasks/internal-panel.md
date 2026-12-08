@@ -1866,3 +1866,54 @@ la barra a su manera.
 
 Gate del slice: `gofmt` limpio, `go vet` limpio, `go build` OK, `go test ./internal/web/ ./cmd/server/`
 verde, `go test -race ./internal/web/` verde y `golangci-lint run ./...` con 0 issues.
+
+**L59 — T8 S4–S6: el techo, medido y cumplido (y el rojo que lo hizo posible)** (2026-12-08)
+
+El último tramo de T8 no fue una pantalla: fue una promesa que la fase heredaba sin número. El presupuesto
+declarado desde F1 —**200 ms p95 con 10k clientes y 100k tickets**— cubría resolución, catálogo, listados y una
+transición, pero **ningún agregado**. Y el advisory `R1-list-count-amplification` llevaba fases diciendo lo
+mismo de otra forma: que cada request del board pagaba un segundo `COUNT(*)` y que nadie lo había medido.
+
+**S4 midió, y salió rojo.** Tablero a 12 semanas (el default del panel) **180,2 ms**, entraba. Tablero a 26
+semanas —la ventana documentada— **220,3 ms**: no entraba, con el desglose hecho: los tres conteos 148,9 ms
+(abiertos por tipo 48,3 + vencidos por tipo 57,8 + vencidos por área 42,7) y la tendencia 70,5. El worker **no
+ensanchó el presupuesto**: dejó el probe rojo, aisló la causa y listó tres palancas. El advisory R1 quedó
+cuantificado de paso: listado 139,8 + conteo 46,2 = **189,9 ms**, entra por 10,1.
+
+**S5 (palanca b) rindió la mitad de lo previsto.** Unir los dos agregados de vencidos en un solo escaneo
+`GROUP BY tt.name, COALESCE(a.name,'')` ahorró **22 ms, no 43**: el escaneo compartido sigue pagando por fila la
+membresía del conjunto abierto (`ticketIsOpen`, un `IN` sobre `ticket_transitions`). El tablero a 26 semanas
+quedó en 194,9–201,8 ms sobre diez corridas: **8 verdes, 2 rojas**. Un probe que falla una de cada cinco veces
+es peor que uno rojo, porque el check requerido del CI fallaría en un runner cargado y parecería una regresión.
+
+**S6 (palanca a) lo cerró, y por qué no es un atajo.** La tendencia ya no parsea cada instante: convierte las
+cotas de la ventana a texto canónico **una vez por lectura** y ubica cada fila comparando texto (`sort.Search`).
+El bucketing sigue en Go contra los lunes locales de la ventana, así que el contrato de S1 —domingo 22:00 local
+pertenece a la semana anterior— queda intacto y gana un caso de triangulación nuevo (lunes 00:00 exacto cae en
+la semana **nueva**). Y el argumento de fondo no es de rendimiento: el esquema declara que el formato existe
+para eso —*«Lexicographic order equals chronological order»*— y los instantes sólo los escriben los defaults y
+el adaptador. El parseo estricto, en cambio, costaba una fragilidad que nadie había puesto en la balanza: **una
+sola** fila no canónica tumbaba la pantalla entera con un error.
+
+Ese cambio de contrato es explícito y pineado: una fila fuera de la forma **se omite** —no entra en ninguna
+semana y no es error—, con su test (`TestReportsWeeklyActivitySkipsANonCanonicalInstant`, cuatro instantes
+imposibles) y su frase en `countInstantsPerWeek`. El precio, que queda anotado en el backlog con dueño: la
+omisión es silenciosa, no hay contador de filas omitidas.
+
+**Lo medido, diez corridas por lado:**
+
+| | antes de la palanca (a) | después |
+|---|---|---|
+| Tablero 26 semanas | 195,8 – 211,6 ms · **4/10 verdes** | **174,3 – 177,4 ms · 10/10 verdes**, 22,6 ms de margen |
+| Tablero 12 semanas | 156,4 – 169,1 ms | 146,4 – 147,0 ms |
+| Tendencia sola | 71,5 – 78,0 ms | 49,5 – 53,7 ms (`Benchmark`: 52,8, era 73,5) |
+| Board con conteo (R1) | 189,9 ms | 189,7 ms |
+
+El presupuesto **no se tocó** (`ceilingBudget` sigue en 200 ms), no se agregó ningún índice de esquema, y la
+próxima palanca —un escaneo condicional que una abiertos y vencidos, que comparten predicado— quedó **sin
+tirar**, porque con 22,6 ms de margen ya no hace falta.
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK,
+`go test ./internal/repository/ ./internal/application/usecase/ ./internal/web/` verde,
+`go test ./internal/db/ -run Ceiling -count=10 -v` con **110 subtest y 0 fallos**, y `test -race` verde en los
+once paquetes.

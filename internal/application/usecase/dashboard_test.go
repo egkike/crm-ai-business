@@ -45,18 +45,16 @@ const (
 	dashboardNow = "2026-03-12T15:00:00.000Z"
 )
 
-// fakeDashboard is the domain.DashboardStore double: the four answers it was scripted with,
+// fakeDashboard is the domain.DashboardStore double: the three answers it was scripted with,
 // the failures it can be scripted to return, and the reads it actually received.
 type fakeDashboard struct {
-	openByType    []domain.CountedGroup
-	overdueByType []domain.CountedGroup
-	overdueByArea []domain.CountedGroup
-	activity      []domain.WeeklyActivity
+	openByType []domain.CountedGroup
+	overdue    domain.OverdueTickets
+	activity   []domain.WeeklyActivity
 
-	openErr        error
-	overdueTypeErr error
-	overdueAreaErr error
-	activityErr    error
+	openErr     error
+	overdueErr  error
+	activityErr error
 
 	calls   []string
 	nows    []string
@@ -68,16 +66,10 @@ func (f *fakeDashboard) CountOpenTicketsByType(context.Context) ([]domain.Counte
 	return f.openByType, f.openErr
 }
 
-func (f *fakeDashboard) CountOverdueTicketsByType(_ context.Context, now string) ([]domain.CountedGroup, error) {
-	f.calls = append(f.calls, "vencidos por tipo")
+func (f *fakeDashboard) CountOverdueTickets(_ context.Context, now string) (domain.OverdueTickets, error) {
+	f.calls = append(f.calls, "vencidos por tipo y área")
 	f.nows = append(f.nows, now)
-	return f.overdueByType, f.overdueTypeErr
-}
-
-func (f *fakeDashboard) CountOverdueTicketsByArea(_ context.Context, now string) ([]domain.CountedGroup, error) {
-	f.calls = append(f.calls, "vencidos por área")
-	f.nows = append(f.nows, now)
-	return f.overdueByArea, f.overdueAreaErr
+	return f.overdue, f.overdueErr
 }
 
 func (f *fakeDashboard) WeeklyTicketActivity(_ context.Context, query domain.WeeklyActivityQuery) ([]domain.WeeklyActivity, error) {
@@ -211,10 +203,13 @@ func TestDashboardServesOwnerAndAdmin(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fixture := newDashboardFixture(t, dashboardNow)
 			fixture.store.openByType = []domain.CountedGroup{{Name: "consulta", Count: 7}, {Name: "venta", Count: 2}}
-			fixture.store.overdueByType = []domain.CountedGroup{{Name: "consulta", Count: 3}}
-			// The empty name is the "no area" bucket the port documents: it crosses this
-			// layer untouched, because "sin área" is a label the screen writes.
-			fixture.store.overdueByArea = []domain.CountedGroup{{Name: "Ventas", Count: 2}, {Name: "", Count: 1}}
+			// The two overdue tables reach the panel as ONE read answered them: the empty name is
+			// the "no area" bucket the port documents, and it crosses this layer untouched,
+			// because "sin área" is a label the screen writes.
+			fixture.store.overdue = domain.OverdueTickets{
+				ByType: []domain.CountedGroup{{Name: "consulta", Count: 3}},
+				ByArea: []domain.CountedGroup{{Name: "Ventas", Count: 2}, {Name: "", Count: 1}},
+			}
 			fixture.store.activity = []domain.WeeklyActivity{{WeekStart: "2026-03-09", Created: 4, Closed: 2}}
 
 			report, err := fixture.uc.Execute(context.Background(), caller, dto.DashboardQuery{Weeks: 2})
@@ -362,9 +357,9 @@ func TestDashboardDrawsEveryWeekOfTheWindowWithZeroesInOrder(t *testing.T) {
 }
 
 // TestDashboardOnAnEmptyBusinessDrawsTheWholeWindowOfZeroes pins the empty database: the
-// four aggregates answer empty slices (never nil-with-an-error, never a missing week), so
-// the screen renders its headings with an empty table and a flat trend of the requested
-// length instead of a broken page.
+// three reads answer empty slices — both overdue tables included — (never nil-with-an-error,
+// never a missing week), so the screen renders its headings with an empty table and a flat
+// trend of the requested length instead of a broken page.
 func TestDashboardOnAnEmptyBusinessDrawsTheWholeWindowOfZeroes(t *testing.T) {
 	fixture := newDashboardFixture(t, dashboardNow)
 
@@ -388,7 +383,7 @@ func TestDashboardOnAnEmptyBusinessDrawsTheWholeWindowOfZeroes(t *testing.T) {
 // created and closed series come from two separate scans with no shared transaction, so a
 // ticket written between them appears in one series and not the other. The dashboard
 // reports the reads it made and never balances them — a week with more closed than created
-// tickets is rendered exactly like that, and the four questions reach the store as four
+// tickets is rendered exactly like that, and the screen's questions reach the store as three
 // independent reads.
 func TestDashboardReportsTwoIndependentReadsInsteadOfAnAtomicSnapshot(t *testing.T) {
 	fixture := newDashboardFixture(t, dashboardNow)
@@ -405,12 +400,15 @@ func TestDashboardReportsTwoIndependentReadsInsteadOfAnAtomicSnapshot(t *testing
 		t.Fatalf("tendencia = %v, se esperaba %v (el tablero no equilibra las dos lecturas)", got, want)
 	}
 
-	// Four independent questions, one per aggregate: no shared read, no snapshot.
+	// Three independent questions, no shared read and no snapshot. The two overdue tables are
+	// ONE question (domain.OverdueTickets): the same set with two labels, which is why folding
+	// them into one scan took nothing away from this contract — there was never a transaction
+	// between them to lose.
 	asked := append([]string(nil), fixture.store.calls...)
-	if len(asked) != 4 {
-		t.Fatalf("el store recibió %d lectura(s) (%v), se esperaban las 4 independientes", len(asked), asked)
+	if len(asked) != 3 {
+		t.Fatalf("el store recibió %d lectura(s) (%v), se esperaban las 3 independientes", len(asked), asked)
 	}
-	for _, question := range []string{"abiertos por tipo", "vencidos por tipo", "vencidos por área", "tendencia semanal"} {
+	for _, question := range []string{"abiertos por tipo", "vencidos por tipo y área", "tendencia semanal"} {
 		found := false
 		for _, call := range asked {
 			if call == question {
@@ -421,10 +419,10 @@ func TestDashboardReportsTwoIndependentReadsInsteadOfAnAtomicSnapshot(t *testing
 			t.Fatalf("el store no recibió la lectura %q (recibió %v)", question, asked)
 		}
 	}
-	// The two overdue reads share ONE instant: the screen compares both against the same
-	// moment even though they are two reads of a moving table.
-	if len(fixture.store.nows) != 2 || fixture.store.nows[0] != fixture.store.nows[1] {
-		t.Fatalf("los vencidos compararon contra instantes distintos: %v", fixture.store.nows)
+	// The two overdue tables are compared against ONE instant, and it is the one the clock
+	// answered: a single read cannot disagree with itself about when "now" was.
+	if len(fixture.store.nows) != 1 || fixture.store.nows[0] != dashboardNow {
+		t.Fatalf("los vencidos compararon contra %v, se esperaba el único instante %q", fixture.store.nows, dashboardNow)
 	}
 }
 
@@ -514,10 +512,9 @@ func TestDashboardRejectsAWindowOutsideTheDeclaredBound(t *testing.T) {
 // error — never dressed up as a business rejection.
 func TestDashboardKeepsStoreFailuresInternalAndPassesSemanticRefusalsThrough(t *testing.T) {
 	reads := map[string]func(*fakeDashboard, error){
-		"abiertos por tipo": func(f *fakeDashboard, err error) { f.openErr = err },
-		"vencidos por tipo": func(f *fakeDashboard, err error) { f.overdueTypeErr = err },
-		"vencidos por área": func(f *fakeDashboard, err error) { f.overdueAreaErr = err },
-		"tendencia semanal": func(f *fakeDashboard, err error) { f.activityErr = err },
+		"abiertos por tipo":        func(f *fakeDashboard, err error) { f.openErr = err },
+		"vencidos por tipo y área": func(f *fakeDashboard, err error) { f.overdueErr = err },
+		"tendencia semanal":        func(f *fakeDashboard, err error) { f.activityErr = err },
 	}
 
 	for name, script := range reads {

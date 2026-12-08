@@ -435,16 +435,7 @@ func TestDashboardPassesTheRequestedWindowThrough(t *testing.T) {
 	})
 
 	t.Run("un valor fuera del rango lo rechaza el caso de uso", func(t *testing.T) {
-		dashboard := scriptedDashboard()
-		dashboard.guard = func(caller auth.Caller, query dto.DashboardQuery) error {
-			if err := reportsGuard(caller, query); err != nil {
-				return err
-			}
-			if query.Weeks < 1 || query.Weeks > 520 {
-				return domain.NewSemanticError(usecase.CodeInvalidDashboardQuery, reportsWindowRefusal)
-			}
-			return nil
-		}
+		dashboard := boundedDashboard()
 		panel := buildReportsPanel(t, dashboard, auth.RoleOwner)
 
 		rec := get(panel, pathReports+"?semanas=0", "127.0.0.1:3002", boardCookies())
@@ -480,4 +471,89 @@ func TestDashboardPassesTheRequestedWindowThrough(t *testing.T) {
 			t.Fatalf("un valor que no es un número llegó al caso de uso: %v", dashboard.queries)
 		}
 	})
+
+	// A URL that carries `semanas` with nothing but spaces is a value the person COMPOSED, not an
+	// absent one: honouring it as the default would read a request they made as a request they
+	// never made (backlog reports-weeks-whitespace-defaults).
+	t.Run("un valor que es sólo espacios lo rechaza el transporte", func(t *testing.T) {
+		dashboard := scriptedDashboard()
+		panel := buildReportsPanel(t, dashboard, auth.RoleOwner)
+
+		rec := get(panel, pathReports+"?semanas=%20", "127.0.0.1:3002", boardCookies())
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET ?semanas=%%20 = %d, se espera 200 con la sentencia", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), msgReportsWeeksUnreadable) {
+			t.Fatalf("un valor de sólo espacios no se rechazó como ilegible; el cuerpo es\n%s", rec.Body.String())
+		}
+		if len(dashboard.queries) != 0 {
+			t.Fatalf("un valor de sólo espacios llegó al caso de uso como la ventana por omisión: %v", dashboard.queries)
+		}
+	})
+
+	// The other half of the trim: whitespace AROUND a number is still that number, so the fix that
+	// refuses the whitespace-only value cannot be "refuse anything with a space in it".
+	t.Run("un valor con espacios alrededor sigue siendo su número", func(t *testing.T) {
+		dashboard := scriptedDashboard()
+		panel := buildReportsPanel(t, dashboard, auth.RoleOwner)
+
+		rec := get(panel, pathReports+"?semanas=%204%20", "127.0.0.1:3002", boardCookies())
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET ?semanas=%%204%%20 = %d, se espera 200", rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), msgReportsWeeksUnreadable) {
+			t.Fatalf("un valor con espacios alrededor se rechazó como ilegible; el cuerpo es\n%s", rec.Body.String())
+		}
+		if len(dashboard.queries) != 1 || dashboard.queries[0].Weeks != 4 {
+			t.Fatalf("la ventana pedida = %v, se espera una de 4 semanas", dashboard.queries)
+		}
+	})
+
+	// Any integer Atoi accepts travels to the use case untouched — including a negative one, which
+	// the use case refuses with ITS sentence. The transport owns no bound, and this subtest is what
+	// says so out loud instead of leaving the negative branch covered only by contract (backlog
+	// reports-negative-weeks-transport-unproved).
+	t.Run("un entero negativo lo rechaza el caso de uso, no el transporte", func(t *testing.T) {
+		dashboard := boundedDashboard()
+		panel := buildReportsPanel(t, dashboard, auth.RoleOwner)
+
+		rec := get(panel, pathReports+"?semanas=-1", "127.0.0.1:3002", boardCookies())
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET ?semanas=-1 = %d, se espera 200 con la sentencia", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), reportsWindowRefusal) {
+			t.Fatalf("el documento no muestra la sentencia de la ventana del caso de uso; el cuerpo es\n%s", rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), msgReportsWeeksUnreadable) {
+			t.Fatalf("el rechazo de -1 vino del transporte; se espera el del caso de uso")
+		}
+		// The number arrived as the URL carried it: a transport that clamped or refused it here
+		// would be a second owner of a product limit.
+		if len(dashboard.queries) != 1 || dashboard.queries[0].Weeks != -1 {
+			t.Fatalf("la ventana pedida = %v, se espera la que pidió el URL (-1)", dashboard.queries)
+		}
+		if bars := strings.Count(rec.Body.String(), "<meter"); bars != 0 {
+			t.Fatalf("la tendencia de una ventana rechazada dibuja %d barras", bars)
+		}
+	})
+}
+
+// boundedDashboard is the double whose guard applies the use case's OWN window bound (1..520), so
+// a subtest can prove WHICH layer refused a value: the sentence the document shows names the owner
+// of the rule.
+func boundedDashboard() *fakeDashboard {
+	dashboard := scriptedDashboard()
+	dashboard.guard = func(caller auth.Caller, query dto.DashboardQuery) error {
+		if err := reportsGuard(caller, query); err != nil {
+			return err
+		}
+		if query.Weeks < 1 || query.Weeks > 520 {
+			return domain.NewSemanticError(usecase.CodeInvalidDashboardQuery, reportsWindowRefusal)
+		}
+		return nil
+	}
+	return dashboard
 }

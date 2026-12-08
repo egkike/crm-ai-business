@@ -9,6 +9,14 @@
 // in its own step WITHOUT -race (ci.yml, "go test ceiling probe (no -race)"),
 // which keeps the declared 200ms ceiling asserted on real latency. The rest
 // of the package's correctness tests still run under -race.
+//
+// Since T8 S4/S5 (odd/tasks/internal-panel.md) the same probe covers the surface the PANEL
+// waits on at the ceiling, not only the MCP tool paths: the dashboard's four tables out of
+// three reads plus its weekly trend in ONE read (the way the screen asks for them), the trend
+// alone, and the board's list-with-count (advisory R1-list-count-amplification: every board
+// request runs a second, pageless COUNT(*) over the same predicate, and nobody had measured
+// it). The budget is the one declared above and it is the same for every probe: a path that
+// does not fit is a finding to report, never a budget to widen.
 
 package db_test
 
@@ -21,7 +29,10 @@ import (
 	"time"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
+	"github.com/egkike/crm-ai-business/internal/auth"
 	"github.com/egkike/crm-ai-business/internal/db"
+	"github.com/egkike/crm-ai-business/internal/domain"
 	"github.com/egkike/crm-ai-business/internal/repository"
 )
 
@@ -40,7 +51,36 @@ const (
 	// ceilingPageSize is the page the ticket views are measured with: the value the
 	// application layer applies by default (usecase.DefaultTicketListLimit).
 	ceilingPageSize = 20
+
+	// ceilingZone is the business timezone of the reports fixture: UTC-3, so a week
+	// boundary cut in UTC and one cut in the business zone fall on different days
+	// (the whole reason the trend is bucketed in the business zone).
+	ceilingZone = "America/Argentina/Buenos_Aires"
+
+	// ceilingTrendWeeks is the window the dashboard probes ask for: 26 ISO weeks, the
+	// same window internal/repository/reports.go documents for the trend alone (73.5 ms
+	// over 100k tickets), so the numbers of the two measurements describe the same
+	// question instead of different ones.
+	ceilingTrendWeeks = 26
+
+	// ceilingScreenWeeks is the window the panel asks for when the URL does not say
+	// (web.reportsWeeks' default, which that package does not export): the window an
+	// operator actually lands on, and therefore the one the dashboard is measured with
+	// first.
+	ceilingScreenWeeks = 12
 )
+
+// ceilingNow is the instant the reports fixture and the dashboard probe agree on: a
+// Monday at 09:00 in the business zone, the day the window's last bar is named after.
+// It is FIXED, and not the wall clock, because the use case cuts the window from the
+// clock it reads: a fixed clock keeps the probe reading the window the fixture was
+// seeded for, on every run, whatever the day.
+var ceilingNow = time.Date(2026, time.March, 2, 12, 0, 0, 0, time.UTC)
+
+// ceilingClock is the Clock the dashboard probe holds (usecase.Clock satisfied).
+type ceilingClock struct{ now time.Time }
+
+func (c ceilingClock) Now() time.Time { return c.now }
 
 // TestScaleCeiling seeds the declared ceiling and pins that the tool paths README
 // promises answer inside the budget on the loaded database: identity resolution,
@@ -48,6 +88,10 @@ const (
 // (review R3-coverage-scope — the first version measured resolution and search
 // only, so "the tools answer inside the budget" was a claim about half the
 // surface).
+//
+// T8 S4 adds the two reads that were never measured there: the panel's dashboard
+// (the four tables of RF17's operational half and the trend, one screen read) and the
+// board's list-with-count.
 func TestScaleCeiling(t *testing.T) {
 	ctx := context.Background()
 
@@ -75,6 +119,35 @@ func TestScaleCeiling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTicketsRepo() error inesperado: %v", err)
 	}
+
+	// T8 S4's wiring: the dashboard read exactly as the panel composes it (the reports
+	// adapter, the business zone and one clock), and the board's list use case, which is
+	// the path that pays the header's second COUNT(*).
+	reports, err := repository.NewReportsRepo(handle)
+	if err != nil {
+		t.Fatalf("NewReportsRepo() error inesperado: %v", err)
+	}
+	bookings, err := repository.NewBookingsRepo(handle)
+	if err != nil {
+		t.Fatalf("NewBookingsRepo() error inesperado: %v", err)
+	}
+	// The zone is business data and the dashboard refuses to cut a week without it: the
+	// fixture configures it the way the bootstrap subcommand does.
+	if err := bookings.SaveTimezone(ctx, ceilingZone, "Negocio de carga"); err != nil {
+		t.Fatalf("configurar la zona horaria del negocio: %v", err)
+	}
+	dashboard, err := usecase.NewDashboard(reports, bookings, usecase.WithClock(ceilingClock{now: ceilingNow}))
+	if err != nil {
+		t.Fatalf("NewDashboard() error inesperado: %v", err)
+	}
+	board, err := usecase.NewListTickets(tickets)
+	if err != nil {
+		t.Fatalf("NewListTickets() error inesperado: %v", err)
+	}
+	// The owner reads the whole business, which is the direction the dashboard and the
+	// board are measured in: no visibility narrowing and no per-area filter, the widest
+	// predicate either read can be asked for.
+	owner := auth.Caller{Role: auth.RoleOwner}
 
 	// A client written first and one written last: the last is the honest probe
 	// (a resolver that scans and happens to hit the first row proves nothing).
@@ -162,6 +235,172 @@ func TestScaleCeiling(t *testing.T) {
 			return nil
 		})
 	})
+
+	// --- T8 S4: the panel's reads against the SAME declared ceiling ---------------------
+
+	// assertDashboard reads the dashboard once and refuses to time an empty answer: every
+	// table has to hold the rows the fixture seeded, and every week of the window has to
+	// hold activity, or the measurement would describe queries that answer nothing.
+	assertDashboard := func(t *testing.T, query dto.DashboardQuery) {
+		t.Helper()
+
+		report, err := dashboard.Execute(ctx, owner, query)
+		if err != nil {
+			t.Fatalf("Dashboard.Execute() error inesperado: %v", err)
+		}
+		if len(report.OpenByType) == 0 || len(report.OverdueByType) == 0 || len(report.OverdueByArea) == 0 {
+			t.Fatalf("el tablero contó %d grupos abiertos y %d vencidos por tipo y %d vencidos por área con el techo cargado",
+				len(report.OpenByType), len(report.OverdueByType), len(report.OverdueByArea))
+		}
+		busy := 0
+		for _, week := range report.Weekly {
+			if week.Created > 0 || week.Closed > 0 {
+				busy++
+			}
+		}
+		if len(report.Weekly) != query.Weeks || busy != query.Weeks {
+			t.Fatalf("la tendencia dibuja %d semanas, %d con datos; se esperan %d con datos",
+				len(report.Weekly), busy, query.Weeks)
+		}
+		t.Logf("tablero de %d semanas: %d grupos abiertos por tipo, %d vencidos por tipo, %d vencidos por área, %d/%d semanas con datos",
+			query.Weeks, len(report.OpenByType), len(report.OverdueByType), len(report.OverdueByArea), busy, len(report.Weekly))
+	}
+
+	// The dashboard: the four tables of RF17's operational half — out of three reads, since S5
+	// folds the two overdue ones — plus the weekly trend, in ONE screen read, the way the panel
+	// asks for the whole screen. It is measured in the two windows the product actually asks
+	// for, because the trend grows with the window and the budget does not: the screen's default
+	// first, then the window reports.go documents.
+	t.Run("tablero operativo: la ventana por omisión del panel (12 semanas)", func(t *testing.T) {
+		query := dto.DashboardQuery{Weeks: ceilingScreenWeeks}
+		assertDashboard(t, query)
+
+		measure(t, ceilingBudget, func() error {
+			_, err := dashboard.Execute(ctx, owner, query)
+			return err
+		})
+	})
+
+	// The same screen in the 26-week window the trend's own benchmark uses (reports.go: 73.5 ms
+	// for the trend alone). This probe is the FINDING of T8 S4, and it is left asserting the
+	// declared budget instead of a budget of its own.
+	//
+	// S4 MEASURED it RED: ~220 ms median (three count aggregates 148.9 ms = open 48.3 + overdue
+	// by type 57.8 + overdue by area 42.7, each paying the configuration-derived open-set
+	// membership — ticketIsOpen, an IN over ticket_transitions — over the whole tickets table,
+	// plus the trend's 70.5 ms) against 200 ms for the SUM. The attributed causes were, in that
+	// order: the two overdue aggregates describing ONE set with TWO labels, and the trend's
+	// strict canonical parse of every instant.
+	//
+	// S5 pulled the first lever — domain.DashboardStore.CountOverdueTickets answers both tables
+	// from one (type, area) scan folded in Go — and this is what it measured: 219.1 ms before;
+	// after, ten runs of this same probe: 201.8 / 199.9 / 197.8 / 197.6 / 196.0 / 195.5 /
+	// 195.3 / 195.1 / 194.9 ms (and one more run over the budget, median not logged). So the
+	// fold bought ~22 ms and NOT the ~43 ms the double scan suggested (the cross-tab's group key
+	// is the pair, wider than either single-key grouping), and the screen sat a few milliseconds
+	// under the ceiling and crossed it on roughly one run in five.
+	//
+	// S5's follow-up pulled the second lever — the trend compares the stored canonical TEXT
+	// against the window's bounds instead of parsing every instant (reports.go) — and this is
+	// what it measured, ten runs of this same probe:
+	//
+	//	12 semanas: 147.1 147.2 147.4 147.8 148.1 148.2 148.8 149.2 151.5 152.0 ms
+	//	26 semanas: 174.6 175.1 176.3 177.7 178.2 178.5 179.3 179.5 180.1 181.3 ms
+	//
+	// Ten green out of ten, worst case 18.7 ms inside the budget, against 195.8–211.6 ms and six
+	// RED in the ten runs immediately before it; the trend's own subtest below went from
+	// 71.5–78.0 ms to 50.6–57.9 ms over those same ten runs. The margin is now real, and it is
+	// the WHOLE margin. The next lever, NOT pulled, is that the open-by-type aggregate (~48 ms)
+	// and the overdue one share one predicate over one table and could be answered by one
+	// conditional-aggregation scan; an index on tickets (ticket_type_id, state) was measured too
+	// (148.9 → 126.8 ms for the three aggregates, with a deadline_at index and ANALYZE alongside,
+	// so the split is not isolated) and it is a migration, i.e. its own decision. Either one now
+	// buys headroom this probe does not need, which is why neither is here.
+	t.Run("tablero operativo: la ventana de la tendencia documentada (26 semanas)", func(t *testing.T) {
+		query := dto.DashboardQuery{Weeks: ceilingTrendWeeks}
+		assertDashboard(t, query)
+
+		measure(t, ceilingBudget, func() error {
+			_, err := dashboard.Execute(ctx, owner, query)
+			return err
+		})
+	})
+
+	// The trend ON ITS OWN, over the same window and the same fixture: it is the statement
+	// reports.go documents at 73.5 ms / 26 weeks, so measuring it apart from the three count
+	// aggregates is what separates the bucket scan's cost from the dashboard's.
+	t.Run("la tendencia semanal sola", func(t *testing.T) {
+		fixture := newCeilingFixture(t)
+		query := domain.WeeklyActivityQuery{
+			From:     fixture.firstMonday,
+			Weeks:    ceilingTrendWeeks,
+			Location: fixture.location,
+		}
+
+		weeks, err := reports.WeeklyTicketActivity(ctx, query)
+		if err != nil {
+			t.Fatalf("WeeklyTicketActivity() error inesperado: %v", err)
+		}
+		if len(weeks) != ceilingTrendWeeks {
+			t.Fatalf("la tendencia devolvió %d semanas con datos, se esperan %d", len(weeks), ceilingTrendWeeks)
+		}
+		// The fixture's own check: every seeded ticket was created inside the window, so the
+		// created series of the whole window has to add up to the seeded ceiling exactly.
+		created, closed := 0, 0
+		for _, week := range weeks {
+			created += week.Created
+			closed += week.Closed
+		}
+		if created != volumeTickets {
+			t.Fatalf("la serie de creados suma %d, se esperan los %d tickets sembrados", created, volumeTickets)
+		}
+		t.Logf("tendencia sobre %d semanas: %d creados, %d cerrados", ceilingTrendWeeks, created, closed)
+
+		measure(t, ceilingBudget, func() error {
+			_, err := reports.WeeklyTicketActivity(ctx, query)
+			return err
+		})
+	})
+
+	// The board's list-WITH-COUNT (advisory R1-list-count-amplification): every request of the
+	// panel's board runs the page read and then a SECOND, pageless COUNT(*) over the same
+	// predicate. It had never been measured against the declared ceiling; this is that probe.
+	t.Run("listado del board con su conteo", func(t *testing.T) {
+		query := dto.TicketQuery{Limit: ceilingPageSize}
+
+		result, err := board.Execute(ctx, owner, query)
+		if err != nil {
+			t.Fatalf("ListTickets.Execute() error inesperado: %v", err)
+		}
+		if len(result.Tickets) != ceilingPageSize {
+			t.Fatalf("el board devolvió %d tickets, se espera la página de %d", len(result.Tickets), ceilingPageSize)
+		}
+		// B4: the header's number is the total of the same predicate, not the page's size. A
+		// count that collapsed into len(page) would leave the amplification unmeasured.
+		if result.Total <= len(result.Tickets) {
+			t.Fatalf("el total del encabezado = %d, se espera el total del predicado (la página es %d)",
+				result.Total, len(result.Tickets))
+		}
+		t.Logf("el encabezado cuenta %d tickets y la página trae %d", result.Total, len(result.Tickets))
+
+		measure(t, ceilingBudget, func() error {
+			_, err := board.Execute(ctx, owner, query)
+			return err
+		})
+	})
+
+	// The header's count on its own: the second evaluation the advisory names, measured apart
+	// from the page it accompanies, so the amplification has a number instead of an adjective.
+	t.Run("el conteo del encabezado solo", func(t *testing.T) {
+		query := dto.TicketQuery{
+			Limit:      ceilingPageSize,
+			Visibility: dto.TicketVisibility{Unrestricted: true},
+		}
+		measure(t, ceilingBudget, func() error {
+			_, err := tickets.CountTickets(ctx, query)
+			return err
+		})
+	})
 }
 
 // errTransitionNotApplied reports a guarded write that refused its own from-state
@@ -218,6 +457,15 @@ func measure(t *testing.T, budget time.Duration, fn func() error) {
 // seedCeiling loads the ceiling dataset: clients, the fixed ticket type from the
 // migration seed, tickets with their opening events, and catalog rows carrying
 // knowledge text so the FTS index has real content to search.
+//
+// The ticket rows carry CANONICAL instants spread over the dashboard's trend window
+// (ceilingFixture below), not `datetime('now')`: the reports adapter places a row by
+// comparing its stored text against the window's bounds, so a row written in another shape
+// would be SKIPPED (reports.go), and a trend over rows all stamped in the same second
+// would measure no bucketing at all. The fixture also
+// declares the columns the dashboard's aggregates read — the terminal state with its
+// closed_at, a deadline in the past, and an area — because timing a scan that answers
+// no rows would prove nothing about the statements the panel waits on.
 func seedCeiling(t *testing.T, handle *sql.DB) {
 	t.Helper()
 
@@ -268,19 +516,138 @@ func seedCeiling(t *testing.T, handle *sql.DB) {
 	}
 
 	const ticketTypeID = "00000000-0000-4000-8000-000000000001"
+	fixture := newCeilingFixture(t)
 	seed("tickets",
-		`INSERT INTO tickets (id, ticket_type_id, client_id, state, created_at, updated_at) VALUES (?, ?, ?, 'nuevo', datetime('now'), datetime('now'))`,
+		`INSERT INTO tickets (id, ticket_type_id, client_id, area_id, state, created_at, updated_at, closed_at, deadline_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		volumeTickets,
 		func(index int) []any {
-			return []any{volumeTicketID(index), ticketTypeID, volumeClientID(index % volumeClients)}
+			created := fixture.created(index)
+
+			state := fixture.initialState
+			var closedAt any
+			if instant, closed := fixture.closedAt(index, created); closed {
+				state, closedAt = fixture.terminalState, instant
+			}
+
+			var deadlineAt any
+			if instant, overdue := fixture.deadlineAt(index, created); overdue {
+				deadlineAt = instant
+			}
+
+			var areaID any
+			if id, inArea := fixture.areaID(index); inArea {
+				areaID = id
+			}
+
+			instant := created.UTC().Format(domain.InstantLayout)
+			return []any{
+				volumeTicketID(index), ticketTypeID, volumeClientID(index % volumeClients),
+				areaID, state, instant, instant, closedAt, deadlineAt,
+			}
 		})
 
 	seed("ticket_events",
-		`INSERT INTO ticket_events (ticket_id, actor, kind, payload, created_at) VALUES (?, 'system', 'opened', '{}', datetime('now'))`,
+		`INSERT INTO ticket_events (ticket_id, actor, kind, payload, created_at) VALUES (?, 'system', 'opened', '{}', ?)`,
 		volumeTickets,
 		func(index int) []any {
-			return []any{volumeTicketID(index)}
+			// The opening event is stamped at the instant its ticket was created: the two
+			// are one write of one fact (dto.NewTicket), and a fixture that dated them apart
+			// would describe a history the product cannot produce.
+			return []any{volumeTicketID(index), fixture.created(index).UTC().Format(domain.InstantLayout)}
 		})
+}
+
+// ceilingFixture is the geometry of the seeded ticket rows: the first local Monday of the
+// dashboard's trend window, the step between two consecutive creations and the business
+// zone the window is cut in.
+type ceilingFixture struct {
+	// firstMonday is the local Monday that opens the window, computed the way the
+	// dashboard use case computes it for ceilingNow (domain.WeekStart minus weeks-1
+	// weeks), so every seeded creation lands inside the window the probe reads.
+	firstMonday time.Time
+
+	// step is the distance between two consecutive creations: 100k rows spread evenly
+	// across the window, which is the shape a year of a busy business has.
+	step time.Duration
+
+	// location is the business zone the weeks are cut in.
+	location *time.Location
+
+	// initialState and terminalState are the ends of the 'consulta' pipeline the schema seeds
+	// its rows from (domain.ConsultaTemplate), read from the template instead of hardcoded:
+	// the "open" rows have to be open and the closed ones terminal by the SAME configuration
+	// the aggregates ask (ticketIsOpen), or the fixture would be asserting a vocabulary of its
+	// own.
+	initialState  string
+	terminalState string
+}
+
+// newCeilingFixture builds the geometry from ceilingNow and the business zone.
+func newCeilingFixture(t *testing.T) ceilingFixture {
+	t.Helper()
+
+	location, err := time.LoadLocation(ceilingZone)
+	if err != nil {
+		t.Fatalf("cargar la zona horaria del negocio %s: %v", ceilingZone, err)
+	}
+	terminal := domain.ConsultaTemplate().TerminalStates()
+	if len(terminal) != 1 {
+		t.Fatalf("la plantilla 'consulta' declara %d estados sin transición de salida, se espera uno", len(terminal))
+	}
+
+	firstMonday := domain.WeekStart(ceilingNow, location).AddDate(0, 0, -7*(ceilingTrendWeeks-1))
+	return ceilingFixture{
+		firstMonday:   firstMonday,
+		step:          ceilingNow.Sub(firstMonday) / time.Duration(volumeTickets),
+		location:      location,
+		initialState:  domain.ConsultaTemplate().InitialState,
+		terminalState: terminal[0],
+	}
+}
+
+// created is the canonical instant seed row index was created at, inside the window.
+func (f ceilingFixture) created(index int) time.Time {
+	return f.firstMonday.Add(time.Duration(index) * f.step)
+}
+
+// closedAt is the instant seed row index reached the terminal state, when it does: one row
+// in three is closed a day after being created, the move that stamps closed_at and feeds
+// the trend's closed series. Row 0 stays OPEN because the transition probe above moves it
+// back and forth between two non-terminal states.
+func (f ceilingFixture) closedAt(index int, created time.Time) (string, bool) {
+	if index%3 != 1 {
+		return "", false
+	}
+	closed := created.Add(24 * time.Hour)
+	if closed.After(ceilingNow) {
+		closed = ceilingNow
+	}
+	return closed.UTC().Format(domain.InstantLayout), true
+}
+
+// deadlineAt is the stored SLA instant of seed row index: two open rows in three carry one,
+// six hours after their creation and always in the past, which is what gives the overdue
+// aggregates rows to count instead of an empty walk.
+func (f ceilingFixture) deadlineAt(index int, created time.Time) (string, bool) {
+	if index%3 == 1 || index%2 != 0 {
+		return "", false
+	}
+	deadline := created.Add(6 * time.Hour)
+	if deadline.After(ceilingNow) {
+		return "", false
+	}
+	return deadline.UTC().Format(domain.InstantLayout), true
+}
+
+// areaID is the area of seed row index: two rows in three sit in the seeded area and the rest
+// carry no area, so the by-area aggregate answers more than one bucket (the empty label the
+// port documents is one of them).
+func (f ceilingFixture) areaID(index int) (string, bool) {
+	if index%3 == 0 {
+		return "", false
+	}
+	return db.AreaVentasID, true
 }
 
 // uuidFromInt renders a deterministic RFC 4122 v4-shaped UUID for seed row n.
