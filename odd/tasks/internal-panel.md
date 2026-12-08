@@ -2002,4 +2002,56 @@ microsegundos sugiere 1,8–2,1 → **110–129 ms normalizados**; el board de 2
 sonda: los dos runs movieron el board un 0,81× y el tablero un 1,36× en sentido contrario, y ningún ancla modela
 eso. Si una mediana **normalizada** cruza los 200 ms, es un hallazgo para reportar con los dos números —nunca un
 motivo para editar `referenceCalibrationMs`. Y el factor de un runner de CI todavía no está medido: la primera
-corrida de este esquema imprime `calibración de esta máquina` en cada sonda, y esa lectura es la medición.
+corrida de este esquema imprime `calibración de esta máquina` en cada sonda, (SNIP) y esa lectura es la medición.
+
+**L62 — T9: F4 cierra con las dos casillas del DoD verificadas sobre el binario** (2026-12-08)
+
+T9 no era escribir un párrafo sobre lo que F4 hizo: era probar que F4 **funciona desde cero**, en el orden
+que el DoD declara —`VPS → CLI owner → login → configurar negocio`— y dejar la receta que un operador puede
+seguir sin leer el código.
+
+**Lo que la revisión de la documentación encontró no era una receta vieja: era una receta imposible.**
+`docs/pairing.md` §4.6 sembraba la cuenta del dueño con un `INSERT` en `accounts` que nombraba una columna
+`name` inexistente —el DDL canónico usa `display_name`— y omitía `password_hash`, sin el cual el login del
+panel no puede verificar nada. Una cuenta creada así **no entra**. La sección se declaraba a sí misma
+transitoria («hasta que exista el comando de bootstrap»), y el comando existía desde T3. Se reescribió con el
+bootstrap real: las tres formas de invocación, la contraseña **sólo** por stdin, la salida exacta, los tres
+rechazos literales, la segunda invocación para la zona horaria, y el desbloqueo del operador
+`--clear-login-attempts` que este documento venía difiriendo a T9.
+
+**La corrida.** Base temporal de `mktemp`, binario único de 25.468.722 bytes. El camino de release se verificó
+entero: `pnpm --dir web build` → Astro → `go:embed` → `go build`, y el binario resultante sirve las dos
+superficies en loopback (`127.0.0.1:3001` MCP, `127.0.0.1:3002` panel). Después, el flujo del DoD con sus
+salidas reales:
+
+| Paso del DoD | Evidencia de la corrida |
+|---|---|
+| CLI owner | `setup --create-owner … --password-stdin` → `crm-ai-business setup: cuenta Owner creada: owner@demo.local (owner, activa)`, exit 0; cuatro rechazos con exit 1 (segundo Owner, falta de `--password-stdin`, teléfono inválido, zona IANA inválida) y ninguno escribe |
+| login | la pantalla `Acceso · Panel interno` aceptó el correo del bootstrap y la sesión cayó en el tablero, con su nota de que se cierra a los 30 minutos sin actividad |
+| configurar negocio | `/settings/perfil` vino con el nombre que escribió el setup y guardó una sección con el aviso «listo, la operación se completó.» |
+| binario único | `/`, `/workflows`, `/settings/catalogo`, `/settings/areas`, `/settings/staff`, `/settings/horarios`, `/settings/perfil`, `/settings/clientes`, `/reportes` y `/tickets/{id}` respondieron **200** autenticadas |
+| reportes | la línea de contexto real: «Semanas cortadas en America/Argentina/Buenos_Aires · lectura del … · últimas 12 semanas» |
+
+**Lo que la corrida no prueba, y queda escrito en la demo.** Los reportes se leyeron sobre un negocio **sin
+tickets**: lo verificado son los tres estados vacíos y el corte de las semanas en el huso, no una tabla con
+datos. De `/workflows`, catálogo, áreas, cuentas y horarios se registró ruta, 200 y título, no su contenido. Y
+el panel se maneja con navegador porque el repo no tiene driver HTTP versionado: los tests de `internal/web`
+son `httptest` en proceso. Nada de eso se rellenó.
+
+**Dos hallazgos al backlog, en este mismo commit.** `ticket-detail-unknown-id-200` —un `GET /tickets/<uuid
+inexistente>` responde 200 con su sentencia en vez de 404: correcto para una persona, opaco para un cliente
+automático— y `f3-demo-accounts-cannot-log-in` —el seed de cuentas de la demo F3 no escribe `password_hash`,
+así que quien encadene F3 con F4 va a creer que ya tiene un login.
+
+**Y una decisión de forma, tomada leyendo el canon.** Las dos casillas del DoD en `docs/PRD.md:844-845` **no**
+se marcan: ninguna fase de este PRD tiene sus casillas marcadas, y F1–F3 cerraron así. El cierre vive acá, con
+su evidencia, y el DoD queda como el criterio contra el que esta línea se puede auditar.
+
+Gate de la unidad: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK, scan de
+identificadores prohibidos `clean`, `go test -race ./...` verde, y los conteos del backlog verificados
+contando filas (`Abiertos 52`, `Aceptados 39`, `Cerrados 175 = 164 Fixed + 11 Obsolete`).
+
+**Forma de la slice.** 433 líneas autoradas en cuatro archivos, apenas sobre la guía de ~400: no se parte.
+Es una sola unidad documental de cierre de fase —no hay código, no hay dos comportamientos independientes y su
+valor está en que la demo y la receta del operador se lean juntas—, así que el corte de la unidad es este
+commit y el receipt cubre el rango entero.

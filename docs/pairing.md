@@ -207,19 +207,105 @@ hermes tools disable computer_use
 
 ### 4.6 Sembrar la cuenta del dueño
 
-El identificador del §4.4 tiene que resolver a una cuenta interna. Hasta que exista el
-comando de bootstrap (F4: `crm-ai-business setup --create-owner`), sembralo con SQL sobre
-la base del servidor:
+El identificador del §4.4 tiene que resolver a una cuenta interna, y esa cuenta tiene que
+poder entrar al panel: las dos cosas las crea el **bootstrap del binario**, por terminal,
+sin SQL y sin tocar la base a mano. El subcomando tiene tres formas y cada una se ejecuta
+sola — salida real de `crm-ai-business setup --help` (exit 0):
 
-```sql
-INSERT INTO accounts (id, name, phone, email, role, is_active)
-VALUES (<uuid>, 'Dueño', '<tu-teléfono-verbatim>', 'dueno@example.com', 'owner', 1);
+```text
+Uso: crm-ai-business setup --timezone=<IANA> [--business-name=<nombre>]
+     crm-ai-business setup --create-owner --phone=<teléfono> --email=<email>
+                           [--display-name=<nombre>] --password-stdin
+     crm-ai-business setup --clear-login-attempts=<identificador>
 ```
 
-- `phone` byte-exact y `email` en minúsculas (identificador de login UNIQUE).
-- Verificá la resolución por HTTP antes de seguir: un `curl` al `/mcp` con tu teléfono
-  como `X-Caller-Id` descubre el catálogo interno (20 tools); un teléfono
-  desconocido recibe `-32000`.
+> ⚠️ **Una sola cuenta Owner.** El bootstrap crea **la primera** y nada más: un segundo
+> intento se rechaza y no escribe nada. Cambiar de dueño no es re-sembrar, y esta receta no
+> cubre ese caso.
+>
+> ⚠️ **`--create-owner` y `--timezone` no se combinan.** Son dos invocaciones, en ese
+> orden: primero la cuenta, después la zona del negocio.
+
+#### 4.6.1 La cuenta Owner
+
+La contraseña entra **sólo** por la entrada estándar. Nunca como argumento: un argumento
+queda en el historial del shell y a la vista de cualquier proceso de la máquina.
+
+```bash
+printf '%s\n' "$OWNER_PANEL_PASSWORD" | ./crm-ai-business setup --create-owner \
+  --phone="$OWNER_PHONE" --email="$OWNER_EMAIL" --display-name="Dueño" --password-stdin
+```
+
+- `OWNER_PHONE` es el mismo valor del §4.4, y va **byte-exact**: los canales resuelven al
+dueño con él, tal como se escribe acá.
+- `OWNER_EMAIL` es el identificador del login del panel, y es el correo que vas a escribir
+  en la pantalla de entrada.
+- `OWNER_PANEL_PASSWORD` es material de instalación como el token del bot: guardalo donde
+guardás ese `.env`, nunca en un repo.
+
+Así se ve una corrida con datos genéricos (los de la demo de F4), salida exacta de éxito:
+
+```text
+$ printf 'demo-owner-2026-ok\n' | ./crm-ai-business setup --create-owner --phone=+5491100000001 --email=owner@demo.local --display-name="Duenio Demo" --password-stdin
+crm-ai-business setup: cuenta Owner creada: owner@demo.local (owner, activa)
+# → exit 0
+```
+
+Los tres rechazos que vas a ver, todos con **exit 1** y sin escribir nada:
+
+```text
+crm-ai-business: setup: ya existe una cuenta Owner: el bootstrap del producto crea solo la primera. No se escribió nada.
+crm-ai-business: setup: --create-owner lee la contraseña de la entrada estándar; agregá --password-stdin y escribila por stdin (una contraseña como argumento queda en el historial del shell y a la vista de cualquier proceso de la máquina). No se escribió nada
+crm-ai-business: setup: el teléfono del Owner debe ser solo dígitos, con un '+' opcional adelante y entre 8 y 15 dígitos: es la identidad con la que los canales lo resuelven, y se guarda tal cual.
+```
+
+#### 4.6.2 La zona horaria del negocio
+
+El segundo paso, y por separado:
+
+```bash
+./crm-ai-business setup --timezone=America/Argentina/Buenos_Aires --business-name="Taller Demo"
+# → crm-ai-business setup: zona horaria del negocio guardada: America/Argentina/Buenos_Aires   (exit 0)
+```
+
+`--business-name` es opcional. La zona es **dato del negocio**, no del despliegue: no viaja
+en una variable de entorno, se guarda con el perfil y viaja con los datos.
+
+Un nombre que el binario no puede cargar se rechaza sin escribir nada:
+
+```text
+$ ./crm-ai-business setup --timezone=Marte/Olympus
+crm-ai-business: setup: "Marte/Olympus" no es un nombre de zona horaria IANA (por ejemplo America/Argentina/Buenos_Aires); no se escribió nada
+```
+
+#### 4.6.3 Desbloquear el login del panel
+
+Cuando una negación sostenida deja la cuenta trabada, el gate de login **no se destraba
+solo**, y la salida no puede depender del panel — el panel es justamente lo que está
+bloqueado. La salida es este comando, en el host, con el binario del §4.1:
+
+```bash
+./crm-ai-business setup --clear-login-attempts="$OWNER_EMAIL"
+```
+
+- El identificador es el `--email` del Owner con el que se entra al panel, no el teléfono
+  (que es la identidad de los canales).
+- Se ejecuta sola, como muestra el uso: sin `--timezone` ni `--business-name`.
+- Borra el estado del gate de login de esa cuenta y nada más: no toca el rol, la contraseña
+  ni los datos del negocio.
+
+#### 4.6.4 Verificación de la cuenta antes de seguir
+
+- [ ] El panel deja entrar con `$OWNER_EMAIL` y la contraseña del paso 4.6.1; la pantalla
+      de entrada avisa que la sesión se cierra sola a los 30 minutos sin actividad.
+- [ ] En el historial del shell no quedó ninguna contraseña: entró por
+      `--password-stdin`, nunca como argumento.
+- [ ] La zona horaria del negocio está guardada (paso 4.6.2): sin ella los tools de
+      reservas rechazan hasta que se configure.
+- [ ] Un `curl` al `/mcp` con tu teléfono como `X-Caller-Id` descubre el catálogo interno
+      (20 tools); un teléfono desconocido recibe `-32000`.
+- [ ] Si el panel quedó trabado por intentos fallidos, `--clear-login-attempts` limpió el
+      gate y el login vuelve a responder.
 
 ### 4.7 Checklist de verificación del bot interno
 
