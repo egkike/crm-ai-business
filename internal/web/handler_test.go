@@ -99,6 +99,21 @@ func activeSession(now time.Time) domain.Session {
 	}
 }
 
+// panelClientsFakes is the zero-value clients wiring the rest of the suite starts from: a read that
+// knows no row and a merge that moves nothing. A test scripts the field it needs, which is the same
+// arrangement panelBoardFakes uses — and every suite that builds its own Dependencies{} literal needs
+// it, because the screen is a required part of the panel (Dependencies.Clients).
+func panelClientsFakes() *ClientsDependencies {
+	return &ClientsDependencies{Lookup: &stubClientLookup{}, Merge: &stubClientMerge{}}
+}
+
+// panelReportsFakes is the zero-value dashboard wiring the rest of the suite starts from: a read that
+// answers an empty business for whatever window it is asked for. Same arrangement, same reason
+// (Dependencies.Reports).
+func panelReportsFakes() *ReportsDependencies {
+	return &ReportsDependencies{Dashboard: &fakeDashboard{}}
+}
+
 // buildPanel wires a handler over the given fakes and asset set.
 func buildPanel(t *testing.T, sessions *stubSessions, assets Assets) *Handler {
 	t.Helper()
@@ -113,6 +128,11 @@ func buildPanel(t *testing.T, sessions *stubSessions, assets Assets) *Handler {
 		// wiring lives beside its own suite in board_test.go, so a transport test that does not
 		// script it gets an empty board and actions that answer their zero value.
 		Board: panelBoardFakes(),
+		// From F4 T7 and T8 on the clients screen and the dashboard are part of every panel too: no
+		// surface of this package is optional any more, so a fixture that leaves one out does not
+		// compose at all.
+		Clients: panelClientsFakes(),
+		Reports: panelReportsFakes(),
 	})
 	if err != nil {
 		t.Fatalf("NewHandler() = %v", err)
@@ -662,6 +682,8 @@ func TestNewHandlerRefusesIncompleteWiring(t *testing.T) {
 		Board:    panelBoardFakes(),
 		Workflow: panelWorkflowFakes(),
 		Settings: panelSettingsFakes(),
+		Clients:  panelClientsFakes(),
+		Reports:  panelReportsFakes(),
 	}
 
 	cases := []struct {
@@ -672,6 +694,10 @@ func TestNewHandlerRefusesIncompleteWiring(t *testing.T) {
 		{name: "sin caso de uso de login", mutate: func(d *Dependencies) { d.Login = nil }},
 		{name: "sin desbloqueo", mutate: func(d *Dependencies) { d.Lockout = nil }},
 		{name: "hoja resuelta sin árbol", mutate: func(d *Dependencies) { d.Assets = Assets{Stylesheet: "_astro/app.css"} }},
+		// No surface of this panel is optional: a screen left out is a startup error, never a route
+		// that answers the Spanish 404 while the navigation still points at it.
+		{name: "sin pantalla de clientes", mutate: func(d *Dependencies) { d.Clients = nil }},
+		{name: "sin tablero operativo", mutate: func(d *Dependencies) { d.Reports = nil }},
 	}
 
 	for _, tc := range cases {

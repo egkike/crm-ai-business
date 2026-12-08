@@ -565,6 +565,19 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+	// El tablero operativo (F4 T8 S3, RF17): el modelo de lectura de S1 y el caso de uso de S2. `reportsRepo` es
+	// el adaptador de sólo lectura del tablero —tres lecturas que sirven cuatro tablas, con los
+	// mismos índices que declara la migración 12
+	// crea—, y la zona horaria la responde `bookings`, la misma pieza que ya la lee para las reservas y el
+	// log de arranque: el tablero no puede cortar la semana en una zona distinta a la del negocio.
+	reportsRepo, err := repository.NewReportsRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	operationalDashboard, err := usecase.NewDashboard(reportsRepo, bookings)
+	if err != nil {
+		return app{}, err
+	}
 	// The compiled design layer, embedded in the binary. A tree without a build is a valid
 	// development state (documents render without a stylesheet); an AMBIGUOUS asset set —
 	// more than one CSS bundle, which is a half-published dist — refuses the start here.
@@ -643,6 +656,12 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 		Clients: &web.ClientsDependencies{
 			Lookup: clients,
 			Merge:  mergeClients,
+		},
+		// El tablero operativo (F4 T8 S3): un solo puerto hoy —el caso de uso que re-afirma el rol de
+		// Owner/Admin, lee la zona del negocio por request y dibuja todas las semanas de la ventana—; el
+		// export CSV/JSON de F5 entra en este mismo struct, no en un campo nuevo de Dependencies.
+		Reports: &web.ReportsDependencies{
+			Dashboard: operationalDashboard,
 		},
 	})
 	if err != nil {

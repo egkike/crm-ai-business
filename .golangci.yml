@@ -32,6 +32,11 @@ linters:
         - columnas
         - transicion
         - comparte
+        # The dashboard's route (/reportes, T8): the panel's navigation points at
+        # that URL, so the Spanish word is the product's, not a typo of
+        # "reporters". Declared here rather than suppressed with a linter directive at
+        # the call site, which is the one place a lint exception must not live.
+        - reportes
 
 run:
   timeout: 5m

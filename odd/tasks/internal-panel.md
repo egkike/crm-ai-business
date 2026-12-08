@@ -119,7 +119,7 @@ nunca son claves foráneas.)*
 | T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | **cerrada** — squash `84a1da7` (#189); slices y receipts en L35 |
 | T6 | S4 | settings del negocio: perfil y canales, catálogo, staff (roles, `is_bookable`, horarios), áreas y umbral de fidelización; incluye la retry-safety de `CreateArea` (backlog `R4-002`, `odd/tasks/backlog.md:47`) | inline | **cerrada** — squash `9ee49d5` (#191); nueve receipts y hallazgos en L36–L45 |
 | T7 | S8 | `merge_clients` desde el panel (Owner/Admin) con re-point transaccional de FKs, más el aviso de transferencia de identificadores que pide el advisory aceptado `R1-enabled-shadow` (`odd/tasks/backlog.md:39`) | inline | — |
-| T8 | S5 | reportes base de F4: dashboard operativo y tendencia semanal según L6; el export CSV/JSON queda en F5 como declara la prioridad del RF | inline | — |
+| T8 | S5 | reportes base de F4: dashboard operativo (abiertos y vencidos por tipo y área) y tendencia semanal (creados y cerrados por semana ISO en el huso del negocio), con la sonda del techo; el export CSV/JSON y las métricas de fidelización quedan en F5 (L55, issue #198) | inline | — |
 | T9 | S7 | docs (`docs/demo.md` §F4, `docs/pairing.md` con el `setup --create-owner` real) + DoD de F4 verificado end-to-end + cierre de la fase | inline | — |
 
 ## Contrato — pantalla de acceso y handler (T2)
@@ -1722,3 +1722,284 @@ método del doc se ganó el lugar.
 También se corrigió el encabezado de sección que el primer intento de movimiento dejó desalineado: la fila
 volvió a Aceptados porque el ancla que usé (`R3-001 (review-e59b2a3d8572dff8)`) vive en esa misma sección, y
 el conteo lo delató — `Aceptados: declaradas 39, filas 40`. El número fue el que avisó, no la lectura.
+
+**L55 — T8 abierta: el dashboard, con cuatro decisiones que el PRD no cerraba** (2026-12-08)
+
+RF17 pide en una sola frase tickets abiertos/vencidos por tipo, área y SLA, actividad de clientes,
+reincidencia, inactivos, ranking, export y gráficos de tendencia; su prioridad dice «Must (F4 base / F5
+fidelización + export)» y RF12 es dueño aparte de reincidencia, inactivos y ranking con prioridad Should (F5).
+L6 agregó «dashboard operativo + tendencia semanal» sin decir si las métricas de fidelización viajaban con el
+dashboard. El owner cerró las cuatro ambigüedades antes de la primera línea:
+
+1. **Sólo métricas operativas.** Reincidencia, inactivos y ranking quedan con RF12 en F5, que es donde el PRD
+   los prioriza; duplicarlos acá entregaría RF12 dos veces o dejaría documentación muerta.
+2. **Tendencia semanal** = tickets **creados y cerrados** por semana **ISO** cortada **en el huso del negocio**.
+   El corte importa: se guarda en UTC y un ticket creado domingo 22:00 en Buenos Aires es lunes 01:00 UTC, así
+   que un corte en UTC lo pone en la semana siguiente. Hoy no existe ninguna semana en el código y el panel no
+   aplica el huso en ningún lado.
+3. **SLA** = tickets abiertos con `deadline_at` vencido. Es la definición que ya usa la alerta `overdue`: si el
+   dashboard dijera otra cosa, el producto se contradiría a sí mismo. El cumplimiento por `deadline_hours`
+   queda documentado como refinamiento, no inventado.
+4. **Visibilidad**: Owner y Admin con **totales del negocio**, sin heredar el recorte por área del board.
+
+Lo que la evidencia obliga y no es decisión: no hay `dto.TicketQuery` con cotas de fecha, no hay índice sobre
+`state`/`area_id`/`created_at`/`deadline_at`, y el test de techo **no mide ningún agregado** aunque declara
+200 ms sobre 100k tickets — con el advisory `R1-list-count-amplification` abierto por exactamente eso. Por eso
+la sonda de agregados es parte del alcance (S4) y no un extra.
+
+Slices: S1 índice + port + adaptador · S2 caso de uso · S3 pantalla `/reportes` · S4 medición contra el techo.
+
+**L56 — T8 S1: el modelo de lectura del dashboard, y una premisa mía que estaba mal** (2026-12-08)
+
+S1 entrega el modelo de lectura: `domain.DashboardStore` (`internal/domain/reports.go`) con cuatro agregados y sus
+carriers, el adaptador `repository.ReportsRepo`, y la migración 12 con los índices que cada agregado usa.
+
+**La premisa que el código refutó.** Le indiqué al worker que «abierto» era `closed_at IS NULL`. Es falso:
+`internal/repository/tickets.go` define `ticketIsOpen` como la regla derivada de la **configuración**
+—`(t.ticket_type_id, t.state) IN (SELECT ticket_type_id, from_state FROM ticket_transitions)`, un estado sin
+transición saliente es terminal— y `internal/domain/ports.go:472-475` lo dice explícitamente: *«never
+`closed_at IS NULL`: las filas de F1 convertidas por la migración 5 no llevan `closed_at`, así que esa columna
+las leería a todas como abiertas»*. El worker siguió el código y lo reportó en vez de obedecer. La consecuencia
+es la correcta: el dashboard mide «abierto» con **la misma regla que el board y que la alerta de vencidos**, así
+que no puede contradecirlos.
+
+**El corte semanal, que era el contrato del slice.** Los timestamps se guardan en UTC y el negocio tiene huso.
+La solución: SQL acota la ventana con un escaneo de índice por rango y devuelve una sola columna; el bucket se
+resuelve **en Go** comparando instantes contra los lunes locales de la ventana, avanzados con `AddDate` sobre el
+calendario, así que los cambios de horario se mueven con el negocio. Descartadas dos alternativas con su razón:
+`strftime` con offset fijo (rompe con horario de verano; SQLite no trae base de husos) y contar por día UTC y
+re-bucketear (el instante del día equivocado ya está colapsado: domingo 22:00 local es lunes 01:00Z). El test que
+lo pina es `TestReportsWeeklyActivityCutsTheWeekInTheBusinessTimezone`, con `America/Argentina/Buenos_Aires` y el
+caso exacto: un ticket de 2026-03-08 22:00 local (`2026-03-09T01:00:00.000Z`) cuenta en la semana del 2026-03-02.
+
+**Los índices, medidos y no supuestos.** `tickets_open_idx (ticket_type_id, state)`, `tickets_created_idx
+(created_at)` y `tickets_closed_idx (closed_at) WHERE closed_at IS NOT NULL`; cada uno con su plan de
+`EXPLAIN QUERY PLAN` verificado en el esquema final. Un cuarto índice sobre `deadline_at` **se escribió y se
+quitó después de medirlo**: los dos agregados de vencidos ya leen `tickets_open_idx` y filtran el deadline por
+fila, así que era costo de escritura sin lector. Queda anotado en el comentario de la migración.
+
+Costo medido: `BenchmarkWeeklyTicketActivity` sobre 100k tickets y 26 semanas da **73,5 ms por operación**
+contra el presupuesto de 200 ms (~48 ms de pipeline de filas y ~25 ms de parseo canónico estricto).
+
+**Una consecuencia que anoté yo al revisar el slice**: la serie de «cerrados por semana» lee `tickets.closed_at`,
+que estampa una transición terminal. Una fila **terminal sin sello** —las convertidas por la migración 5, o
+cualquiera cerrada fuera de esa transición— no aparece en la serie, mientras que en los agregados por tipo sí
+cuenta como no abierta. Una semana puede mostrar menos cerrados de los que implican los conteos de estado. Está
+documentado en el adaptador y tiene fila propia (`closed-series-ignores-null-closed-at`) con dos salidas
+anotadas: backfill del sello, o derivar la serie de `ticket_events`.
+
+**Backlog atado a T8, reconciliado en este mismo commit** (regla 11): `R1-list-count-amplification` pasa a S4 con
+la sonda del listado-con-conteo incluida; `panel-clients-dependency-optional` a S3; los dos topes de esquema a una
+**migración 13 dedicada** (SQLite exige rebuild de tabla, no se cuela en una migración aditiva); y
+`merge-actor-existence-unverified` se cierra como Fixed porque S4 de T7 tomó el actor del caller resuelto.
+`mark-alert-not-area-scoped` no se dispara acá: el dashboard es de sólo lectura y no marca alertas.
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK, scan de identificadores
+limpio y `go test -race ./...` verde en los once paquetes.
+
+**L57 — T8 S2: el caso de uso del tablero, y una tendencia que miraba para adelante** (2026-12-08)
+
+S2 entrega `usecase.Dashboard` con sus carriers: RBAC Owner/Admin re-assertado en el caso de uso, la zona del
+negocio leída por request, los cuatro agregados armados en un carrier concreto, y **todas las semanas de la
+ventana dibujadas en orden con ceros** — un gráfico que saltea una semana vacía une dos semanas lejanas en una
+barra y miente sobre la tendencia.
+
+**El defecto que trajo, y que era mío.** El worker lo declaró en su lista de riesgos: la ventana abría en la
+semana de `now` y corría **hacia adelante**, así que una tendencia de 13 semanas dibujaba la semana en curso
+más doce semanas futuras en cero. Un gráfico del futuro no es una verdad más chica: no informa nada. Y el
+origen está en la frase que yo acepté como contrato al cerrar S1 —«`From` must be the local Monday of `now`»—:
+tomada literal, obliga a mirar para adelante porque `WeeklyActivityQuery` corre `From + Weeks`.
+
+El arreglo es una línea y un concepto: la ventana **cierra** en la semana de `now` y corre hacia atrás
+(`WeekStart(now, zone).AddDate(0, 0, -7*(weeks-1))`), así la última barra es la semana en curso y las
+anteriores son las que pasaron. Cuatro aserciones del worker pinaban el comportamiento equivocado y se
+corrigieron, el test se renombró (`…AsksForTheWindowOpenedBy…` → `…ClosedBy…`) y se agregó una que fija **la
+última** semana dibujada: el error no puede volver por la puerta de atrás sin romper un test.
+
+**Dos correcciones chicas en el mismo commit.** La frase del rechazo por huso mandaba a `setup --timezone`, que
+quedó vieja cuando T6 puso el huso en el perfil del panel: ahora manda a Configuración › Perfil, que es donde
+está. Y el comentario de `schema_reports_test.go` dice «tres índices», que es lo que la migración 12 crea
+(advisory R3-004 del review de S1, cerrado acá).
+
+**La no-atomicidad, pineada.** La tendencia son dos escaneos independientes, así que un ticket escrito entre
+ambos aparece en una serie y no en la otra de la misma ventana. Está fijado como semántica —cuatro lecturas
+independientes, `Created` puede superar a `Closed` y se renderiza tal cual, nunca se balancea— y no como
+accidente (fila `reports-snapshot-not-atomic`).
+
+**Cómo se probó lo que importa**: el reloj se fija en `2026-03-09T01:00:00Z`, que es domingo 22:00 en Buenos
+Aires y ya lunes 01:00 UTC, así que UTC y el huso del negocio nombran semanas distintas; el test exige que la
+ventana cierre en el lunes local y **no** en el lunes UTC, y que la zona de la consulta sea la cargada. La
+mutación lo confirma: cambiando `WeekStart(now, location)` por `WeekStart(now, time.UTC)` fallan los dos tests
+de ventana.
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK, scan de identificadores
+limpio y `go test -race ./...` verde en los once paquetes.
+
+**L58 — T8 S3: la pantalla del tablero, y las dos excepciones que se cierran** (2026-12-08)
+
+S3 entrega `GET /reportes`: sólo lectura, con `?semanas=N` (default 12), sesión y caller resueltos por el
+panel, y el caso de uso de S2 detrás. Renderiza las tres tablas de conteo —la de áreas con la fila «sin
+área» como propia— la tendencia con **todas** las semanas de la ventana, la zona en que se cortaron y el
+instante de generación. Un rechazo del caso de uso se renderiza como su frase en español con 200 y sin
+tablas, porque un rechazo de rol no es un negocio vacío; cualquier otro fallo es el 500 genérico del panel.
+
+**La CSP decidió el gráfico, y quedó mejor que la alternativa obvia.** `design/system.md` no tiene
+componente de chart, la CSP del panel es `style-src 'self'` —así que no hay estilos inline— y el CSS vive en
+`web/`, fuera de la superficie del slice. Las barras son un `<meter>` nativo con el conteo escrito al lado
+como dato autoritativo: cero JS, cero estilo inline, y el número siempre legible aunque el navegador dibuje
+la barra a su manera.
+
+**Dos excepciones que no se documentaron: se cerraron.**
+
+1. **Las dependencias opcionales del panel.** `Clients` había nacido como «la única» por ocho fixtures
+   ajenos al slice que la parió; `Reports` copió el patrón y la excepción se volvió manera. Las dos son
+   obligatorias ahora: entran al switch all-or-nothing de `NewHandler`, validan sin condicional y montan
+   siempre. Los **16** literales `Dependencies{}` del paquete cablean un doble mínimo, y ningún fixture se
+   debilitó para compilar: todos ya eran de cableado completo. El 500 de un puerto que falla sigue pineado;
+   lo que desapareció es el 404 por superficie sin cablear, y con él los dos tests que lo fijaban —se
+   reemplazaron por dos negativos en `TestNewHandlerRefusesIncompleteWiring`, no se borraron sin más.
+2. **El único `//nolint` del repositorio.** El literal de la ruta `/reportes` es palabra española y
+   `misspell` la marcaba; la supresión vivía al lado del literal. Ahora la excepción vive en un solo lugar,
+   `misspell.ignore-rules` de `.golangci.yml`, como el resto de los falsos positivos del español, y no queda
+   ninguna directiva `nolint` en el árbol. Y no es decoración: sin la palabra en la config, el linter
+   reporta exactamente dos problemas sobre esa ruta.
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `go build` OK, `go test ./internal/web/ ./cmd/server/`
+verde, `go test -race ./internal/web/` verde y `golangci-lint run ./...` con 0 issues.
+
+**L59 — T8 S4–S6: el techo, medido y cumplido (y el rojo que lo hizo posible)** (2026-12-08)
+
+El último tramo de T8 no fue una pantalla: fue una promesa que la fase heredaba sin número. El presupuesto
+declarado desde F1 —**200 ms p95 con 10k clientes y 100k tickets**— cubría resolución, catálogo, listados y una
+transición, pero **ningún agregado**. Y el advisory `R1-list-count-amplification` llevaba fases diciendo lo
+mismo de otra forma: que cada request del board pagaba un segundo `COUNT(*)` y que nadie lo había medido.
+
+**S4 midió, y salió rojo.** Tablero a 12 semanas (el default del panel) **180,2 ms**, entraba. Tablero a 26
+semanas —la ventana documentada— **220,3 ms**: no entraba, con el desglose hecho: los tres conteos 148,9 ms
+(abiertos por tipo 48,3 + vencidos por tipo 57,8 + vencidos por área 42,7) y la tendencia 70,5. El worker **no
+ensanchó el presupuesto**: dejó el probe rojo, aisló la causa y listó tres palancas. El advisory R1 quedó
+cuantificado de paso: listado 139,8 + conteo 46,2 = **189,9 ms**, entra por 10,1.
+
+**S5 (palanca b) rindió la mitad de lo previsto.** Unir los dos agregados de vencidos en un solo escaneo
+`GROUP BY tt.name, COALESCE(a.name,'')` ahorró **22 ms, no 43**: el escaneo compartido sigue pagando por fila la
+membresía del conjunto abierto (`ticketIsOpen`, un `IN` sobre `ticket_transitions`). El tablero a 26 semanas
+quedó en 194,9–201,8 ms sobre diez corridas: **8 verdes, 2 rojas**. Un probe que falla una de cada cinco veces
+es peor que uno rojo, porque el check requerido del CI fallaría en un runner cargado y parecería una regresión.
+
+**S6 (palanca a) lo cerró, y por qué no es un atajo.** La tendencia ya no parsea cada instante: convierte las
+cotas de la ventana a texto canónico **una vez por lectura** y ubica cada fila comparando texto (`sort.Search`).
+El bucketing sigue en Go contra los lunes locales de la ventana, así que el contrato de S1 —domingo 22:00 local
+pertenece a la semana anterior— queda intacto y gana un caso de triangulación nuevo (lunes 00:00 exacto cae en
+la semana **nueva**). Y el argumento de fondo no es de rendimiento: el esquema declara que el formato existe
+para eso —*«Lexicographic order equals chronological order»*— y los instantes sólo los escriben los defaults y
+el adaptador. El parseo estricto, en cambio, costaba una fragilidad que nadie había puesto en la balanza: **una
+sola** fila no canónica tumbaba la pantalla entera con un error.
+
+Ese cambio de contrato es explícito y pineado: una fila fuera de la forma **se omite** —no entra en ninguna
+semana y no es error—, con su test (`TestReportsWeeklyActivitySkipsANonCanonicalInstant`, cuatro instantes
+imposibles) y su frase en `countInstantsPerWeek`. El precio, que queda anotado en el backlog con dueño: la
+omisión es silenciosa, no hay contador de filas omitidas.
+
+**Lo medido, diez corridas por lado:**
+
+| | antes de la palanca (a) | después |
+|---|---|---|
+| Tablero 26 semanas | 195,8 – 211,6 ms · **4/10 verdes** | **174,3 – 177,4 ms · 10/10 verdes**, 22,6 ms de margen |
+| Tablero 12 semanas | 156,4 – 169,1 ms | 146,4 – 147,0 ms |
+| Tendencia sola | 71,5 – 78,0 ms | 49,5 – 53,7 ms (`Benchmark`: 52,8, era 73,5) |
+| Board con conteo (R1) | 189,9 ms | 189,7 ms |
+
+El presupuesto **no se tocó** (`ceilingBudget` sigue en 200 ms), no se agregó ningún índice de esquema, y la
+próxima palanca —un escaneo condicional que una abiertos y vencidos, que comparten predicado— quedó **sin
+tirar**, porque con 22,6 ms de margen ya no hace falta.
+
+Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go build` OK,
+`go test ./internal/repository/ ./internal/application/usecase/ ./internal/web/` verde,
+`go test ./internal/db/ -run Ceiling -count=10 -v` con **110 subtest y 0 fallos**, y `test -race` verde en los
+once paquetes.
+
+**L60 — T8 S7: el board entra en el techo, y el rojo de CI que lo destapó** (2026-12-08)
+
+PR #199 abrió verde en local y **rojo en CI**, en una sola sonda que no era la del tablero: el tablero pasó con
+170,3 ms, y lo que reventó fue **«listado del board con su conteo»** con 204,3 ms contra los 200 declarados. Un
+camino de **F3** que nadie había medido nunca y que la sonda nueva del advisory R1 puso en un número.
+
+La lección de método va primero: en L59 escribí «entra, con 10,1 ms de margen». **Un margen del 5% no es
+evidencia**: en un i9 de 13900H daba 189,9 y en un runner de 2 vCPU 204,3. El techo del tablero, con 22,6 ms,
+sí aguantó el cambio de hardware. De ahí la regla práctica: un presupuesto se declara cumplido cuando el margen
+sobrevive a otro hardware, no cuando el número local queda por debajo.
+
+**La causa ya estaba escrita en el código.** `tickets.go`, junto a `ticketIsOpen`: *«the lever is the statement's
+mixed-direction ORDER BY (which forces the whole candidate set through a temp B-tree before LIMIT)»*. Medido:
+`EXPLAIN QUERY PLAN` mostraba `SCAN t` con el `IN` de la configuración, el `SEARCH tt` del join de tipos y
+`USE TEMP B-TREE FOR ORDER BY` — y el join ocurría **dentro** del ordenamiento, así que cada una de las 66.667
+filas candidatas se materializaba unida para que el sorter eligiera 20.
+
+**El arreglo, en dos fases y sin tocar un predicado.** `selectTickets` es ahora un CTE que decide la página
+leyendo `tickets` sola, más una lectura exterior que trae las filas decididas por clave primaria y les une el
+nombre del tipo, reaplicando el mismo orden con **una sola constante** (`ticketPageOrder`) para que las dos
+mitades no puedan divergir. El temp B-tree no desaparece —la dirección mixta lo exige—; lo que cambió es **qué
+guarda** (dos columnas en vez de la fila unida) y **cuántas filas une** (20 en vez de 66.667). `ticketIsOpen`,
+los filtros del board, la cláusula de visibilidad, `countTickets` y los constructores de argumentos quedaron
+byte-idénticos, así que el orden de los argumentos ligados tampoco se movió.
+
+| | antes | después |
+|---|---|---|
+| listado del negocio | 138,1–145,9 ms | **76,1–76,5 ms** |
+| conteo del encabezado (sentencia intacta) | 45,7–46,1 ms | 46,2–46,4 ms |
+| sonda combinada | 189,9 ms | **120,9–121,5 ms** (78,9 de margen) |
+| tablero 26 semanas (sin tocar) | 174–181 ms | 174–181 ms |
+
+Diez corridas de la sonda: **120/120 subtest verdes**. Con los cocientes CI/local ya medidos (1,056 en listado,
+1,075 en combinada), el mismo runner predice **~130-135 ms**: unos 65-70 ms de margen donde había cero.
+
+**Lo que se preservó y cómo se probó.** Orden renderizado con desempate por `id ASC` (test nuevo con siete
+formas de filtro y páginas de 1 a 4 recorridas hasta pasarse del final, con secuencias escritas a mano; la
+mutación `id DESC` lo pone rojo en 5 de 7 casos, así que pina el orden y no el conjunto); límites y offsets
+(`TestListTicketsPaginationIsTotal` y el caso «el conteo ignora la página»); visibilidad RF8 sin ensanchar; la
+regla de abierto (`ticketIsOpen` intacta, y el fixture incluye un ticket **cerrado** con la actividad más
+reciente que el board no debe mostrar); y que el conteo case con el listado en las siete formas.
+
+**Sin ensanchar nada.** `ceilingBudget` sigue en 200 ms, no hay índice nuevo ni cambio de esquema, y quedan dos
+palancas medidas y **no** tiradas: quitar el join de tipos del conteo ahorraría 7,3 ms pero rompería la simetría
+«mismo predicado» de B4, y un índice descendente sobre `(updated_at DESC, id)` eliminaría el temp B-tree del
+todo —eso es migración 13 y no se midió porque no hace falta.
+
+Gate del slice: `gofmt` y `go vet` limpios, `go build` OK, `go test ./internal/repository/ ./
+internal/application/usecase/ ./internal/web/` verde, `go test -race ./internal/repository/` verde,
+`go test ./internal/db/ -run Ceiling -count=10 -v` con 120/120 subtest y `golangci-lint` 0 issues.
+
+**L61 — T8 S8: el techo se mide en milisegundos de la máquina de referencia** (2026-12-08)
+
+PR #199 falló dos veces en CI por motivos distintos, y ninguna de las dos era el código. La primera fue real y
+se arregló (L60: el board, 204,3 ms). La segunda fue el instrumento: **el mismo commit** dio el tablero a
+**170,3 ms** en una corrida y **231,7 ms** en la siguiente.
+
+Y hay que corregir el relato fácil. Al leer los dos logs comprobé que **no** fue «el runner estaba 60% más
+lento»: por sonda se movieron en **direcciones opuestas**. El listado del negocio *bajó* de 152,5 a 107,0 ms
+mientras el tablero de 12 semanas *subió* de 145,9 a 197,0. Lo que domina es la **varianza por sonda** —orden de
+magnitud por encima del ~25% de suerte de I/O—, no una escala única de máquina. (El worker lo detectó al revisar
+mi tabla, y armó el comentario sobre los valores crudos, no sobre mi resumen: la corrección queda registrada
+porque un lector futuro iba a heredar el error.)
+
+**El esquema: la promesa no cambia, cambia el instrumento.** `ceilingBudget` sigue en **200 ms** y significa
+«200 ms en la máquina de referencia» (i9-13900H). Cada corrida mide primero una **carga de calibración** —un
+escaneo determinista de las 100.000 filas de `tickets` por el mismo driver y el mismo archivo, sin índice que lo
+abarate (`EXPLAIN QUERY PLAN` se afirma como `SCAN tickets`, y el `COUNT(*)` se comprueba en cada muestra)— y
+afirma `medido × (referencia / calibración) ≤ 200 ms`. Las sondas de microsegundos siguen absolutas: están tres o
+cuatro órdenes de magnitud por debajo y normalizarlas sería ruido.
+
+`referenceCalibrationMs = 22.6` con su procedencia escrita (máquina, núcleos, versión de Go, comando y fecha):
+veinte muestras sobre diez corridas dieron mediana 22,574 ms con dispersión del 1,44%, y una segunda tanda
+derivó ~2% entre tandas — un orden de magnitud por debajo del corrimiento de 1,36× que se ve en CI. En la máquina
+de referencia el factor da 0,993–1,007, así que la normalización **no hace nada ahí**, que es lo que debe pasar.
+
+Predicción para los dos runners que fallaron: el tablero de 231,7 ms necesitaba factor ≥ 1,16 y su perfil de
+microsegundos sugiere 1,8–2,1 → **110–129 ms normalizados**; el board de 204,3 ms necesitaba ≥ 1,02 y sugiere
+1,25–1,3 → **157–163 ms**. Los dos habrían pasado.
+
+**Lo que la normalización no arregla, y queda escrito.** Quita la escala de la máquina, no la varianza de cada
+sonda: los dos runs movieron el board un 0,81× y el tablero un 1,36× en sentido contrario, y ningún ancla modela
+eso. Si una mediana **normalizada** cruza los 200 ms, es un hallazgo para reportar con los dos números —nunca un
+motivo para editar `referenceCalibrationMs`. Y el factor de un runner de CI todavía no está medido: la primera
+corrida de este esquema imprime `calibración de esta máquina` en cada sonda, y esa lectura es la medición.

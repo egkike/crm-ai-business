@@ -146,6 +146,7 @@ func buildClientsPanel(t *testing.T, sessions *stubSessions, role auth.Role, cli
 		Workflow: panelWorkflowFakes(),
 		Settings: panelSettingsFakes(),
 		Clients:  clients,
+		Reports:  panelReportsFakes(),
 	})
 }
 
@@ -230,26 +231,10 @@ func TestClientsScreenIsClosedToStaff(t *testing.T) {
 	}
 }
 
-// TestClientsScreenIsNotMountedWithoutItsWiring pins the documented composition rule of
-// Dependencies.Clients: a panel built without the screen answers the panel's own Spanish 404 instead of
-// panicking on a nil port (the fixtures of the other slices build exactly that panel).
-func TestClientsScreenIsNotMountedWithoutItsWiring(t *testing.T) {
-	panel := buildPanel(t, signedIn(t), Assets{})
-
-	for _, path := range []string{pathSettingsClients, pathSettingsClientsMerge} {
-		rec := get(panel, path, "127.0.0.1:3002", boardCookies())
-		if rec.Code != http.StatusNotFound {
-			t.Fatalf("GET %s sin el cableado de clientes = %d, se espera 404", path, rec.Code)
-		}
-		if !strings.Contains(rec.Body.String(), msgNotFound) {
-			t.Fatalf("GET %s no responde la frase en español del 404: %s", path, rec.Body.String())
-		}
-	}
-}
-
-// TestClientsScreenRefusesItsOwnPartialWiring pins the other half of that composition rule: a clients
-// screen that IS wired must be wired completely, one missing port per message, exactly like every other
-// surface of the panel.
+// TestClientsScreenRefusesItsOwnPartialWiring pins the fail-closed composition rule of
+// Dependencies.Clients: the screen is a required surface (a panel without it is refused, see
+// TestNewHandlerRefusesIncompleteWiring), and one that IS wired must be wired completely, one missing
+// port per message, exactly like every other surface of the panel.
 func TestClientsScreenRefusesItsOwnPartialWiring(t *testing.T) {
 	clients, _, _ := clientsFakes()
 
@@ -277,6 +262,7 @@ func TestClientsScreenRefusesItsOwnPartialWiring(t *testing.T) {
 				Workflow: panelWorkflowFakes(),
 				Settings: panelSettingsFakes(),
 				Clients:  wiring,
+				Reports:  panelReportsFakes(),
 			})
 			if err == nil {
 				t.Fatalf("NewHandler() = nil error, se espera el rechazo fail-closed del cableado parcial")

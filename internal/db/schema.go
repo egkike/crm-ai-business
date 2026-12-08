@@ -350,6 +350,32 @@ var migrations = []migration{
 			ddlClientMerges,
 		},
 	},
+	{
+		// Migration 12: the read model of RF17's operational dashboard (F4 T8).
+		//
+		// Three additive indexes, no row to rewrite and nothing to backfill: every
+		// ticket this database already holds stays byte for byte as it was, and the
+		// step only makes the dashboard's reads answerable without a
+		// full table scan.
+		//
+		// Additive is not free, and the cost is the write side: each INSERT of a
+		// ticket now maintains two more B-tree entries plus one only for the rows
+		// its predicate covers. That is the price of not scanning 100k rows per
+		// dashboard, and it is documented per index below.
+		//
+		// A FOURTH index on deadline_at was written first and removed after being
+		// measured: EXPLAIN QUERY PLAN over a populated file (4k tickets, no
+		// ANALYZE — this product never runs it) shows BOTH overdue aggregates
+		// reading tickets_open_idx and filtering the deadline per row, so the extra
+		// index was write cost with no reader. If the aggregate ever needs that
+		// access path, the lever is the statement, not another index.
+		version: 12,
+		statements: []string{
+			ddlTicketsOpenIndex,
+			ddlTicketsCreatedIndex,
+			ddlTicketsClosedIndex,
+		},
+	},
 }
 
 // Timestamps: ISO-8601 UTC with millisecond precision. Lexicographic order
@@ -1563,3 +1589,67 @@ CREATE TABLE login_attempts (
 // reader of sqlite_master can name it.
 const ddlLoginAttemptsIdentifierIndex = `
 CREATE UNIQUE INDEX login_attempts_identifier_uniq ON login_attempts (identifier)`
+
+// --- F4 T8: the dashboard read model (migration 12, RF17) -------------------
+//
+// RF17 asks for an operational dashboard — "tickets abiertos/overdue por tipo,
+// área y SLA" plus the weekly trend — and every one of those numbers is an
+// aggregate over `tickets`, the table every other flow of the product writes.
+// Migration 12 adds exactly the three indexes the dashboard's four tables
+// read, and no more: an index no shipped query uses is write cost with no reader.
+//
+// The dashboard never counts in UTC (see domain.DashboardStore and
+// domain.WeeklyActivity): the instants are stored as UTC text, but the weeks are
+// cut in the business timezone, which is why the two weekly indexes below serve a
+// RANGE scan and the bucketing happens in Go.
+
+// ddlTicketsOpenIndex serves the THREE dashboard aggregates that read open
+// tickets: open by type, overdue by type and overdue by area
+// (internal/repository/reports.go). They all share the predicate
+//
+//	(t.ticket_type_id, t.state) IN
+//	    (SELECT ticket_type_id, from_state FROM ticket_transitions)
+//
+// which is exactly the membership key of (ticket_type_id, state): measured with
+// EXPLAIN QUERY PLAN, the three statements answer with
+//
+//	SEARCH t USING INDEX tickets_open_idx (ticket_type_id=? AND state=?)
+//
+// so the "open" half is an index seek per configured (type, state) pair instead of
+// a table scan — including the two overdue reads, whose deadline comparison is a
+// filter over the rows the seek already selected.
+//
+// It is NOT partial, and that is not an omission: the open rule is a membership
+// over ticket_transitions, a set another table decides at runtime. A partial
+// index's WHERE has to be a boolean over the row itself (SQLite rejects a
+// subquery there), so "only open tickets" cannot be written down in this file.
+// The consequence is one B-tree entry per ticket row, like tickets_activity_idx.
+const ddlTicketsOpenIndex = `
+CREATE INDEX tickets_open_idx ON tickets (ticket_type_id, state)`
+
+// ddlTicketsCreatedIndex serves the "created per week" half of the trend:
+//
+//	SELECT t.created_at FROM tickets t WHERE t.created_at >= ? AND t.created_at < ?
+//
+// A COVERING index — the statement reads no other column, so the range scan never
+// touches the table. It cannot be partial: every ticket has a creation instant, so
+// there is no smaller subset to declare.
+const ddlTicketsCreatedIndex = `
+CREATE INDEX tickets_created_idx ON tickets (created_at)`
+
+// ddlTicketsClosedIndex serves the "closed per week" half of the trend:
+//
+//	SELECT t.closed_at FROM tickets t
+//	WHERE t.closed_at IS NOT NULL AND t.closed_at >= ? AND t.closed_at < ?
+//
+// Partial, and this is the index that earns it most: closed_at is NULL for every
+// open conversation, which is most of the table at any moment (a business closes
+// tickets far slower than it receives them). Covering for the same reason as
+// tickets_created_idx.
+//
+// The column is stamped by the transition write when a ticket reaches a terminal
+// state of its type's config (internal/repository/tickets.go,
+// updateTicketStateGuarded) and is never cleared, so a row that holds it is a
+// conversation that ended.
+const ddlTicketsClosedIndex = `
+CREATE INDEX tickets_closed_idx ON tickets (closed_at) WHERE closed_at IS NOT NULL`

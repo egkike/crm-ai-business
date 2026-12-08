@@ -1536,6 +1536,156 @@ func TestListTicketsPaginationIsTotal(t *testing.T) {
 	}
 }
 
+// TestListTicketsFilteredPagesWalkTheTotalOrder pins the property the page read's
+// two halves have to keep together (F4 T8): the page is DECIDED by the predicate —
+// the closed rule, the board filters and the RF8 view — and RENDERED in the total
+// order, so sliding pages over ANY filter rebuild that filtered order with no gap,
+// no duplicate and no row the predicate excluded, and the header's count equals the
+// same order's length instead of the page size.
+//
+// The fixture is built so a wrong half shows: the newest activity of all belongs to
+// a CLOSED ticket, two open tickets tie at the newest instant (the id decides) and a
+// page boundary falls inside that tie.
+func TestListTicketsFilteredPagesWalkTheTotalOrder(t *testing.T) {
+	board := newBoardFixture(t)
+	ctx := context.Background()
+
+	freshLow := uuid(790)
+	freshHigh := uuid(791)
+	ventasOld := uuid(792)
+	soporteFresh := uuid(793)
+	soporteOld := uuid(794)
+	closedNewest := uuid(795)
+	assignedFresh := uuid(796)
+
+	board.createTicket(t, openTicket{id: freshLow, clientID: board.client})
+	board.createTicket(t, openTicket{id: freshHigh, clientID: board.client})
+	board.createTicket(t, openTicket{id: ventasOld, clientID: board.other, state: stateAttended})
+	board.createTicket(t, openTicket{id: soporteFresh, clientID: board.other})
+	board.createTicket(t, openTicket{id: soporteOld, clientID: board.client, state: stateAttended})
+	board.createTicket(t, openTicket{id: closedNewest, clientID: board.client, state: stateResolved})
+	board.createTicket(t, openTicket{id: assignedFresh, clientID: board.other})
+
+	for _, id := range []string{freshLow, freshHigh, ventasOld, closedNewest, assignedFresh} {
+		board.setArea(t, id, board.ventas)
+	}
+	for _, id := range []string{soporteFresh, soporteOld} {
+		board.setArea(t, id, board.soporte)
+	}
+	board.setAssignee(t, assignedFresh, board.memberA)
+
+	board.setUpdatedAt(t, freshLow, "2026-03-05T09:00:00.000Z")
+	board.setUpdatedAt(t, freshHigh, "2026-03-05T09:00:00.000Z")
+	board.setUpdatedAt(t, ventasOld, "2026-03-01T09:00:00.000Z")
+	board.setUpdatedAt(t, soporteFresh, "2026-03-04T09:00:00.000Z")
+	board.setUpdatedAt(t, soporteOld, "2026-03-02T09:00:00.000Z")
+	board.setUpdatedAt(t, closedNewest, "2026-03-06T09:00:00.000Z")
+	board.setUpdatedAt(t, assignedFresh, "2026-03-03T09:00:00.000Z")
+
+	cases := []struct {
+		name  string
+		query dto.TicketQuery
+		want  []string
+	}{
+		{
+			name:  "abiertos de todo el negocio",
+			query: dto.TicketQuery{},
+			// closedNewest is the most recent activity of the database and still
+			// the FIRST row the open board must not render.
+			want: []string{freshLow, freshHigh, soporteFresh, assignedFresh, soporteOld, ventasOld},
+		},
+		{
+			name:  "con cerrados",
+			query: dto.TicketQuery{IncludeClosed: true},
+			want:  []string{closedNewest, freshLow, freshHigh, soporteFresh, assignedFresh, soporteOld, ventasOld},
+		},
+		{
+			name:  "por área",
+			query: dto.TicketQuery{AreaID: board.ventas},
+			want:  []string{freshLow, freshHigh, assignedFresh, ventasOld},
+		},
+		{
+			name:  "por estado",
+			query: dto.TicketQuery{State: string(stateNew)},
+			want:  []string{freshLow, freshHigh, soporteFresh, assignedFresh},
+		},
+		{
+			name:  "sin asignar",
+			query: dto.TicketQuery{UnassignedOnly: true},
+			want:  []string{freshLow, freshHigh, soporteFresh, soporteOld, ventasOld},
+		},
+		{
+			name:  "por persona",
+			query: dto.TicketQuery{AssignedTo: board.memberA},
+			want:  []string{assignedFresh},
+		},
+		{
+			name:  "la vista del staff",
+			query: dto.TicketQuery{Visibility: dto.TicketVisibility{ViewerID: board.memberA}},
+			want:  []string{freshLow, freshHigh, soporteFresh, assignedFresh, soporteOld, ventasOld},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The case may ask for a narrowed view (the staff one does); every other
+			// case reads the whole business.
+			if tc.query.Visibility == (dto.TicketVisibility{}) {
+				tc.query.Visibility = dto.TicketVisibility{Unrestricted: true}
+			}
+			tc.query.Limit = 100
+			reference, err := board.repo.ListTickets(ctx, tc.query)
+			if err != nil {
+				t.Fatalf("ListTickets(%+v) error inesperado: %v", tc.query, err)
+			}
+			if got := ticketIDs(reference); !sameOrder(got, tc.want) {
+				t.Fatalf("el listado ordenó %v, se esperaba %v", got, tc.want)
+			}
+
+			total, err := board.repo.CountTickets(ctx, tc.query)
+			if err != nil {
+				t.Fatalf("CountTickets(%+v) error inesperado: %v", tc.query, err)
+			}
+			if total != len(tc.want) {
+				t.Fatalf("el encabezado cuenta %d, el mismo predicado ordena %d: %v", total, len(tc.want), tc.want)
+			}
+
+			// Every page size that does NOT divide the set, so the last page is a
+			// partial one and a boundary that falls inside the tie is exercised.
+			for _, size := range []int{1, 2, 3, 4} {
+				seen := make([]string, 0, len(tc.want))
+				for offset := 0; offset <= len(tc.want); offset += size {
+					page := tc.query
+					page.Limit = size
+					page.Offset = offset
+					rows, err := board.repo.ListTickets(ctx, page)
+					if err != nil {
+						t.Fatalf("ListTickets(límite %d, desplazamiento %d) error inesperado: %v", size, offset, err)
+					}
+					seen = append(seen, ticketIDs(rows)...)
+				}
+				if !sameOrder(seen, tc.want) {
+					t.Fatalf("las páginas de %d recorrieron %v, se esperaba %v", size, seen, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// sameOrder reports whether got is exactly want, element by element: the total
+// order is part of the list's contract, so a set comparison is not enough.
+func sameOrder(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // hasString reports whether values contains want.
 func hasString(values []string, want string) bool {
 	for _, value := range values {

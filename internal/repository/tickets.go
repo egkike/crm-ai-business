@@ -58,6 +58,12 @@ SELECT ?, tt.id, ?, ?, ?, ?, ?, ? FROM ticket_types tt WHERE tt.name = ?`
 	// statement's mixed-direction ORDER BY (which forces the whole candidate set
 	// through a temp B-tree before LIMIT), not the rule itself.
 	//
+	// F4 T8 pulled that lever (selectTickets: the page is decided on `tickets`
+	// alone and the type name is joined on the decided page), because the board's
+	// list-with-count at the declared ceiling crossed the 200ms budget on a slower
+	// runner. Measured with this rule untouched: 138-146 ms for the page read
+	// before, 75 ms after. The rule is exactly what it was.
+	//
 	// The sentence is fail-closed in the direction that matters: a type with no
 	// transitions declares no open state, so its tickets read as closed and
 	// accept no activity instead of accepting everything.
@@ -94,16 +100,58 @@ SELECT ?, tt.id, ?, ?, ?, ?, ?, ? FROM ticket_types tt WHERE tt.name = ?`
   AND (? = 1 OR t.assigned_to IS NULL)
   AND (? = '' OR t.assigned_to = ?)`
 
+	// ticketPageOrder is the order the board renders. It is ONE constant because
+	// selectTickets now applies it TWICE — inside the CTE that decides the page
+	// and again on the rows the outer read renders — and two copies of the order
+	// is exactly the drift that would make the second half disagree with the page
+	// the first half chose. selectTicketsByClient keeps the same order for its own
+	// page, so "the list order" has a single definition.
+	ticketPageOrder = `
+ORDER BY t.updated_at DESC, t.id`
+
 	// selectTickets is the single list statement of both views. Its filters are
 	// BOUND, not built: an empty client filter means "every client" and
 	// includeClosed=false means "open conversations only", so one statement serves
 	// the client view and the internal queue without a second dialect of SQL.
+	//
+	// It is one statement with TWO halves, and the split is the scale lever this
+	// file's ticketIsOpen note predicted ("the statement's mixed-direction ORDER BY
+	// ... not the rule itself"). The page is DECIDED by the CTE, which reads
+	// `tickets` alone, and RENDERED by the outer read, which fetches the decided
+	// rows by primary key and joins their type name.
+	//
+	// Why the split: (updated_at DESC, id ASC) is not an index order —
+	// tickets_activity_idx carries both columns ASCENDING — so SQLite sorts the
+	// whole candidate set through a temp B-tree before LIMIT, as it always did.
+	// What the join changed was WHAT the sorter holds: joined before the sort,
+	// every candidate row is materialized with its type name. Measured at the
+	// declared ceiling (100k tickets, two open rows in three, pure-Go driver):
+	// joined-then-sorted 138.1-145.9 ms; deciding the page on `tickets` alone
+	// 75.0-75.5 ms, for the same page of the same rows. The CTE stays a separate
+	// phase (EXPLAIN QUERY PLAN shows it as a CO-ROUTINE that sorts before the join;
+	// a LIMIT is not flattened into the outer query), so the outer read touches
+	// `limit` rows instead of the whole candidate set.
+	//
+	// The outer ORDER BY is not redundant: SQLite promises nothing about the order
+	// of a result it did not sort, and the board's order is part of its contract
+	// (domain, B8). Sorting the decided page is a temp B-tree of `limit` rows.
+	//
+	// The outer join cannot drop a decided row: ticket_type_id is NOT NULL
+	// REFERENCES ticket_types (id) ON DELETE RESTRICT and the adapter refuses to
+	// create a ticket whose type does not exist (CreateTicket's RowsAffected
+	// check), so the join is 1:1 and the page renders exactly the rows it decided.
 	selectTickets = `
-SELECT ` + ticketColumns + ticketSource + `
+WITH page AS (
+SELECT t.id AS id
+FROM tickets t
 WHERE (? = 1 OR ` + ticketIsOpen + `)
-  AND (? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?)` + ticketBoardFilters + `
-ORDER BY t.updated_at DESC, t.id
-LIMIT ? OFFSET ?`
+  AND (? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?)` + ticketBoardFilters + ticketPageOrder + `
+LIMIT ? OFFSET ?
+)
+SELECT ` + ticketColumns + `
+FROM page
+JOIN tickets t ON t.id = page.id
+JOIN ticket_types tt ON tt.id = t.ticket_type_id` + ticketPageOrder
 
 	// countTickets answers the board's header: how many tickets the SAME predicate
 	// of selectTickets matches (B4). It is that WHERE minus the page, built from
@@ -124,8 +172,7 @@ WHERE (? = 1 OR ` + ticketIsOpen + `)
 SELECT ` + ticketColumns + ticketSource + `
 WHERE t.client_id = ?
   AND (? = 1 OR ` + ticketIsOpen + `)
-  AND (? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?)
-ORDER BY t.updated_at DESC, t.id
+  AND (? = 1 OR t.assigned_to IS NULL OR t.assigned_to = ?)` + ticketPageOrder + `
 LIMIT ? OFFSET ?`
 
 	// countTicketsByClient is the count of the client view: the companion of

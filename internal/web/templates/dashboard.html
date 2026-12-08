@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tablero operativo · Panel interno</title>
+  {{if .Stylesheet}}<link rel="stylesheet" href="{{.Stylesheet}}">{{end}}
+</head>
+<body>
+  <main class="board">
+    <header class="board-header">
+      <h1 class="board-title">Tablero operativo</h1>
+      <p class="board-meta">Cómo está el negocio ahora: los tickets abiertos y los vencidos, agrupados por tipo y por área, y la tendencia de las últimas semanas.</p>
+      <p class="card-meta"><a href="/">← Volver al board de tickets</a></p>
+    </header>
+
+    {{if .Reports.Notice}}
+    <!-- La sentencia de la lectura que se rechazó: el rol, la ventana pedida, el huso sin configurar
+         (las tres son del caso de uso) o el valor de «semanas» que no es un número (esa es del
+         panel). Se renderiza tal cual y sin tablas: un rechazo no es un negocio vacío, y una tabla
+         en cero al lado de una negativa diría algo que nadie leyó. -->
+    <div class="form-error" role="alert"><p>{{.Reports.Notice}}</p></div>
+    {{else}}
+    <!-- Lo que hace legible la tendencia: el huso en el que se cortó cada semana —una semana no
+         empieza el mismo instante en dos negocios— y el instante único contra el que se compararon
+         los vencidos. Los dos salen del caso de uso y acá no se convierten. -->
+    <p class="board-meta">
+      Semanas cortadas en <strong>{{.Reports.TimeZone}}</strong> ·
+      lectura del <time datetime="{{.Reports.GeneratedAt}}">{{.Reports.GeneratedAt}}</time> ·
+      últimas {{.Reports.Weeks}} semanas
+    </p>
+
+    <section class="board-tickets" aria-labelledby="open-by-type-title">
+      <h2 class="board-section-title" id="open-by-type-title">Tickets abiertos por tipo</h2>
+      <table class="board-table">
+        <caption>Tickets abiertos hoy, agrupados por tipo, del que más tiene al que menos.</caption>
+        <thead>
+          <tr>
+            <th scope="col">Tipo</th>
+            <th scope="col">Abiertos</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Reports.OpenByType}}
+          <tr>
+            <td>{{.Label}}</td>
+            <td class="board-count">{{.Text}}</td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="2">Todavía no hay tickets abiertos: cuando llegue el primero, aparece en esta tabla.</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </section>
+
+    <section class="board-tickets" aria-labelledby="overdue-by-type-title">
+      <h2 class="board-section-title" id="overdue-by-type-title">Tickets vencidos por tipo</h2>
+      <table class="board-table">
+        <caption>Tickets abiertos cuyo vencimiento ya pasó, agrupados por tipo.</caption>
+        <thead>
+          <tr>
+            <th scope="col">Tipo</th>
+            <th scope="col">Vencidos</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Reports.OverdueByType}}
+          <tr>
+            <td>{{.Label}}</td>
+            <td class="board-count">{{.Text}}</td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="2">Todavía no hay tickets vencidos: ningún ticket abierto pasó su vencimiento.</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </section>
+
+    <section class="board-tickets" aria-labelledby="overdue-by-area-title">
+      <h2 class="board-section-title" id="overdue-by-area-title">Tickets vencidos por área</h2>
+      <table class="board-table">
+        <caption>Tickets abiertos cuyo vencimiento ya pasó, agrupados por área. Los que no están en ninguna cola se leen en la fila «sin área».</caption>
+        <thead>
+          <tr>
+            <th scope="col">Área</th>
+            <th scope="col">Vencidos</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Reports.OverdueByArea}}
+          <tr>
+            <td>{{.Label}}</td>
+            <td class="board-count">{{.Text}}</td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="2">Todavía no hay tickets vencidos: ningún ticket abierto pasó su vencimiento.</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </section>
+
+    <section class="board-tickets" aria-labelledby="trend-title">
+      <h2 class="board-section-title" id="trend-title">Tendencia semanal</h2>
+      <!-- Cómo se dibuja sin JS y sin una gráfica: una fila por semana de la ventana —las semanas
+           vacías también, una barra que saltea una semana une dos semanas lejanas y miente—, cada una
+           con las dos series. La barra es el elemento nativo que mide un valor dentro de un rango, y
+           su tope es la semana más movida de la ventana; los conteos de al lado son el dato, la barra
+           es la comparación (design/system.md: un conteo nunca va solo). No hay estilo en línea: la
+           CSP del panel sólo admite hojas propias (middleware.go), así que el ancho lo pone el
+           navegador a partir de valor y rango. -->
+      <table class="board-table">
+        <caption>Una fila por semana de la ventana, de la más vieja a la semana en curso. La barra compara cada semana con la más movida de la ventana.</caption>
+        <thead>
+          <tr>
+            <th scope="col">Semana</th>
+            <th scope="col">Creados</th>
+            <th scope="col">Cerrados</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Reports.Weekly}}
+          <tr>
+            <td><time datetime="{{.WeekStart}}">semana del {{.WeekStart}}</time></td>
+            <td class="board-count">
+              <meter min="0" max="{{$.Reports.TrendMax}}" value="{{.Created}}" aria-hidden="true"></meter>
+              <span>{{.CreatedText}}</span>
+            </td>
+            <td class="board-count">
+              <meter min="0" max="{{$.Reports.TrendMax}}" value="{{.Closed}}" aria-hidden="true"></meter>
+              <span>{{.ClosedText}}</span>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </section>
+    {{end}}
+  </main>
+</body>
+</html>

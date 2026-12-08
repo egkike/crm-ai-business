@@ -139,6 +139,8 @@ func buildCatalogPanel(t *testing.T, settings *SettingsDependencies, standing dt
 		Board:    board,
 		Workflow: panelWorkflowFakes(),
 		Settings: settings,
+		Clients:  panelClientsFakes(),
+		Reports:  panelReportsFakes(),
 	})
 }
 
@@ -1624,6 +1626,8 @@ func TestNewHandlerRefusesAnIncompleteSettingsSurface(t *testing.T) {
 				Board:    panelBoardFakes(),
 				Workflow: panelWorkflowFakes(),
 				Settings: settings,
+				Clients:  panelClientsFakes(),
+				Reports:  panelReportsFakes(),
 			})
 			if err == nil {
 				t.Fatal("NewHandler() = nil error, se espera el rechazo fail-closed")
@@ -1639,6 +1643,8 @@ func TestNewHandlerRefusesAnIncompleteSettingsSurface(t *testing.T) {
 			Assets:   Assets{},
 			Board:    panelBoardFakes(),
 			Workflow: panelWorkflowFakes(),
+			Clients:  panelClientsFakes(),
+			Reports:  panelReportsFakes(),
 		})
 		if err == nil {
 			t.Fatal("NewHandler() = nil error, se espera el rechazo de un panel sin settings")
