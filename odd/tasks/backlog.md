@@ -23,7 +23,7 @@
 > fila conserva el nombre de un símbolo retirado.
 >
 > **Re-auditoría 2026-12-08 (cierre de F4, T9)**: conteos verificados **contando filas** tras el cierre de la
-> fase —`Abiertos 54`, `Aceptados 39`, `Cerrados 175 = 164 Fixed + 11 Obsolete`— y ninguna fila de las
+> fase —`Abiertos 56`, `Aceptados 39`, `Cerrados 175 = 164 Fixed + 11 Obsolete`— y ninguna fila de las
 > secciones abiertas quedó sin dueño. La corrida del DoD dejó dos filas nuevas
 > (`ticket-detail-unknown-id-200` y `f3-demo-accounts-cannot-log-in`); la corrección documental que la
 > siguió sumó dos más (`panel-does-not-edit-catalog-durations` y `panel-is-go-templates-not-astro`) y cerró
@@ -31,12 +31,22 @@
 > `docs/pairing.md` §4.6, que era SQL inválido contra el DDL canónico y no podía producir una cuenta capaz de
 > entrar al panel.
 >
+> **Advisories del cierre de F4, registrados 2026-12-08 (issue #206)**: el review de la corrección
+> documental (`review-0557389bb137c6d9`, aprobado y quemado) devolvió dos hallazgos no bloqueantes
+> —`R2-doc-1` y `R2-doc-2`, ambos sobre la redacción «Astro embebido», ambos `SUGGESTION`—; entran acá
+> con su dueña y los conteos pasan a `Abiertos 56`. No pudieron ir en el commit que los motivó: el
+> review corre después de ese commit, que es exactamente lo que manda la regla 11.
+>
 > Un «fixed» se cita con archivo:línea o con el test que lo prueba — nunca con un commit sin
 > verificar como ancestro de `main`: cuatro filas afirmaban un fix sobre `bcbff24`, que no está en
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (54)
+## Abiertos (56)
+
+| R2-doc-1 (review-0557389bb137c6d9) | El candidato que corrigió la documentación falsa de F4 documentó en `panel-is-go-templates-not-astro` que la frase «Astro embebido» vive en `README.md`, `AGENTS.md` y `docs/PRD.md` y que corregir un solo archivo crearía una contradicción nueva — y aun así editó `README.md` y `AGENTS.md` sin unificarla. No es un defecto de código: es la contradicción que la propia fila describe, entregada a sabiendas y registrada | **La unidad que unifique la frase en los tres archivos** (la misma dueña de `panel-is-go-templates-not-astro`): decidir el término y aplicarlo en README + AGENTS + PRD en un solo cambio |
+
+| R2-doc-2 (review-0557389bb137c6d9) | La fila «Embedded UI» del mapa de capas (`AGENTS.md:103`) sigue describiendo `go:embed` como «`web/dist`», cuando el embed real es `all:webdist` —una copia del dist— y del dist viajan sólo los estilos: la redacción puede inducir el mismo malentendido que `panel-is-go-templates-not-astro` advierte | **La unidad que unifique el fraseo del panel** (misma dueña): corregir la fila del mapa junto con la frase de los otros archivos, en el mismo cambio |
 
 | panel-does-not-edit-catalog-durations (T9, corrida del DoD) | La demo de F3 prometía que «cuando llegue F4, el formulario del panel escribe las mismas columnas» de duración por clase de cita (`service_min`/`onsite_min`/`delivery_min`). **F4 llegó y no lo hizo**: ninguno de esos tres campos aparece en `internal/web` —ni en plantillas ni en handlers— así que siguen sembrándose por SQL con el DDL canónico, mientras el panel edita otras columnas del catálogo | **La unidad que abra el catálogo a las duraciones**: campo en `/settings/catalogo`, validación en el caso de uso y su test de rechazo. Hoy el único camino es SQL, y la corrección documental de T9 sólo dejó de prometer lo que no existe |
 
