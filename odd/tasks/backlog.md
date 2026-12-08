@@ -15,6 +15,13 @@
 > leyendo el encabezado; ninguna fila de Abiertos/Aceptados quedó sin dueño; `R1-enabled-shadow` pasó a Cerrados porque
 > T7 entregó el aviso que pedía. Las filas nuevas del cierre de T7 citan su lineage o su slice.
 >
+> **Re-auditoría 2026-12-08 (cierre de T8)**: los tres conteos se volvieron a verificar **contando filas**
+> —`Abiertos 50`, `Aceptados 39`, `Cerrados 174 = 163 Fixed + 11 Obsolete`— y ninguna fila de las secciones
+> abiertas quedó sin dueño. La fase dejó filas nuevas (los advisories de S1–S8 del tablero, el techo y su
+> esquema de calibración, y `board-page-join-must-not-drop`) y cerró tres en el mismo ciclo que su slice:
+> `R1-list-count-amplification` con el número medido, y los dos del parseo de `?semanas` con sus tests. Ninguna
+> fila conserva el nombre de un símbolo retirado.
+>
 > Un «fixed» se cita con archivo:línea o con el test que lo prueba — nunca con un commit sin
 > verificar como ancestro de `main`: cuatro filas afirmaban un fix sobre `bcbff24`, que no está en
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
