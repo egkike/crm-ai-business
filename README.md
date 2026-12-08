@@ -12,11 +12,13 @@
 
 <div align="center">
 
-🚧 **Pre-alpha — Phase 1 (`core-mcp`) delivered.** The MCP server runs: identity by
-sender, anonymous client registration, catalog search with agent-oriented knowledge
-(what each item solves, what it does not), tickets with an audited history, and a
-role-gated tool catalog. See [`docs/demo.md`](./docs/demo.md) for the reproducible
-end-to-end script. No installers yet — those land with Phase 6; today you run the
+🚧 **Pre-alpha — F1 to F4 delivered.** One Go binary runs both surfaces: the MCP server
+(identity by sender, anonymous client registration, catalog search with agent-oriented
+knowledge, tickets with an audited history, a configurable workflow engine, bookings on
+bookable staff) and an internal panel on loopback — login with server-side sessions,
+ticket board, workflow editor, business settings and operational reports. Create the Owner
+account with `setup --create-owner`. See [`docs/demo.md`](./docs/demo.md) for the
+reproducible end-to-end scripts. No installers yet — those land with F6; today you run the
 binary from source.
 
 </div>
@@ -72,7 +74,7 @@ interface:
 | F1 · `core-mcp` | Hexagonal Go skeleton + SQLite schema + MCP server + RBAC + client registration + Hermes pairing — demo: a WhatsApp message becomes a ticket the staff answers | **Delivered** |
 | F2 · `workflow-engine` | Configurable ticket types/states/transitions + declarative rules + in-process scheduler + areas/visibility + the internal Telegram bot | **Delivered** |
 | F3 · `bookings` | Bookable staff, schedules, slot search (per staff or per area), three appointment kinds with address and buffer | **Delivered** |
-| F4 · `web-internal` | Embedded Astro panel: login (sessions/argon2id/CSRF), ticket board, workflow editor, business settings, reports | Planned |
+| F4 · `web-internal` | Embedded Astro panel: login (sessions/argon2id/CSRF), ticket board, workflow editor, business settings, reports | **Delivered** |
 | F5 · `loyalty-alerts` | Inactivity reminders, loyalty reports, lead follow-up alerts, CSV export and charts | Planned |
 | F6 · `install-release` | `install.sh` covenant (pinned, SHA256, user-level service, uninstall), Hermes allowlist documentation, release automation | Planned |
 

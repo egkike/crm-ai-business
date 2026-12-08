@@ -101,7 +101,7 @@ layers. Cycles are forbidden.
 | Transport adapters | `internal/mcp` (MCP tools) · `internal/web` (panel HTTP: sessions, CSRF, HTML/JSON) | Tool handlers and typed input structs, wire schemas, error sanitization boundary |
 | Persistence adapters | `internal/repository` (+ `internal/db`) | SQLite adapters implementing domain ports; prepared statements only; canonical DDL + pragmas |
 | Embedded UI | `internal/webassets` (`go:embed` of `web/dist`) | Static panel assets — generated, never hand-edited |
-| Shared edges | `internal/auth`, `internal/validation`, `internal/config`, `internal/scheduler` | Caller resolver + RBAC (`RequireCaller`/`RequireRole`), input validation, app setup, the alert-generation loop |
+| Shared edges | `internal/auth`, `internal/scheduler` | Caller resolver + RBAC (`RequireCaller`/`RequireRole`) and the alert-generation loop. There is no `internal/validation` and no `internal/config` package: input validation lives in the transport input structs and the use cases, and app setup is environment reading in `cmd/server` plus the pragmas and migrations in `internal/db` |
 | Composition root | `cmd/server` | Wiring/DI, RBAC tool map, CLI entrypoints (`crm-ai-business`, `setup --create-owner`). No business rules |
 
 **Boundary contracts:**
@@ -418,8 +418,10 @@ then restore and prove the restore: `bypass_actors` empty, `current_user_can_byp
 `never`, both rules present, squash-only. A relaxation that is not followed by a proved
 restore is an open security defect, not a forgotten step.
 
-**CI workflow:** `ci.yml` (Go pipeline) is deferred to Phase 1 — it joins the required
-checks in the ruleset when the first code lands.
+**CI workflow:** `ci.yml` (the Go pipeline: web build → `go:embed` → fmt/vet/lint/build →
+`go test -race`, plus the forbidden-identifier guard and its self-test) **is a required
+check** of the `main-ci-gate` ruleset, next to the PR gate — verified against the ruleset
+itself, never assumed.
 
 ## Cybersecurity Standards
 

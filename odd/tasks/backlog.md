@@ -23,9 +23,11 @@
 > fila conserva el nombre de un símbolo retirado.
 >
 > **Re-auditoría 2026-12-08 (cierre de F4, T9)**: conteos verificados **contando filas** tras el cierre de la
-> fase —`Abiertos 52`, `Aceptados 39`, `Cerrados 175 = 164 Fixed + 11 Obsolete`— y ninguna fila de las
+> fase —`Abiertos 54`, `Aceptados 39`, `Cerrados 175 = 164 Fixed + 11 Obsolete`— y ninguna fila de las
 > secciones abiertas quedó sin dueño. La corrida del DoD dejó dos filas nuevas
-> (`ticket-detail-unknown-id-200` y `f3-demo-accounts-cannot-log-in`) y cerró una: la receta del Owner en
+> (`ticket-detail-unknown-id-200` y `f3-demo-accounts-cannot-log-in`); la corrección documental que la
+> siguió sumó dos más (`panel-does-not-edit-catalog-durations` y `panel-is-go-templates-not-astro`) y cerró
+> una: la receta del Owner en
 > `docs/pairing.md` §4.6, que era SQL inválido contra el DDL canónico y no podía producir una cuenta capaz de
 > entrar al panel.
 >
@@ -34,7 +36,11 @@
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (52)
+## Abiertos (54)
+
+| panel-does-not-edit-catalog-durations (T9, corrida del DoD) | La demo de F3 prometía que «cuando llegue F4, el formulario del panel escribe las mismas columnas» de duración por clase de cita (`service_min`/`onsite_min`/`delivery_min`). **F4 llegó y no lo hizo**: ninguno de esos tres campos aparece en `internal/web` —ni en plantillas ni en handlers— así que siguen sembrándose por SQL con el DDL canónico, mientras el panel edita otras columnas del catálogo | **La unidad que abra el catálogo a las duraciones**: campo en `/settings/catalogo`, validación en el caso de uso y su test de rechazo. Hoy el único camino es SQL, y la corrección documental de T9 sólo dejó de prometer lo que no existe |
+
+| panel-is-go-templates-not-astro (T9, auditoría documental) | `README.md`, `AGENTS.md` y `docs/PRD.md` describen el panel como «Astro embebido (`go:embed`)». Lo que `go:embed` lleva es la **capa de estilos** generada por `pnpm --dir web build` (`internal/webassets/embed.go` → `//go:embed all:webdist`, con sólo `_astro/*.css` en el dist); el HTML lo renderizan **plantillas Go** (`internal/web/templates/*.html`). Un lector deduce lo contrario: que el panel es una app Astro | **La unidad que toque el PRD o la documentación de arquitectura**: unificar la frase en los tres archivos —el canon dice lo mismo, así que corregir uno solo crearía una contradicción nueva— y decidir el término («panel con estilos Astro embebidos» vs «panel server-rendered con assets embebidos») |
 
 | ticket-detail-unknown-id-200 (T9, corrida del DoD) | `GET /tickets/<uuid inexistente>` responde **200** con el aviso «no existe un ticket con ese identificador» en vez de 404: un monitor, un caché o un proxy no pueden distinguir «no existe» de «existe», así que el contrato HTTP de la pantalla pierde esa semántica. Para una persona la pantalla es correcta; el código de estado no lo es para un cliente automático | **La unidad que vuelva a tocar el detalle del ticket** (`internal/web/board.go`, ruta montada en `internal/web/handler.go:264`): devolver 404 con el mismo cuerpo y pinearlo por el código de estado, no por el texto. Verificado el 2026-12-08 con el binario único sirviendo en `127.0.0.1:3002` |
 
