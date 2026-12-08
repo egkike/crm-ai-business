@@ -1968,3 +1968,38 @@ todo —eso es migración 13 y no se midió porque no hace falta.
 Gate del slice: `gofmt` y `go vet` limpios, `go build` OK, `go test ./internal/repository/ ./
 internal/application/usecase/ ./internal/web/` verde, `go test -race ./internal/repository/` verde,
 `go test ./internal/db/ -run Ceiling -count=10 -v` con 120/120 subtest y `golangci-lint` 0 issues.
+
+**L61 — T8 S8: el techo se mide en milisegundos de la máquina de referencia** (2026-12-08)
+
+PR #199 falló dos veces en CI por motivos distintos, y ninguna de las dos era el código. La primera fue real y
+se arregló (L60: el board, 204,3 ms). La segunda fue el instrumento: **el mismo commit** dio el tablero a
+**170,3 ms** en una corrida y **231,7 ms** en la siguiente.
+
+Y hay que corregir el relato fácil. Al leer los dos logs comprobé que **no** fue «el runner estaba 60% más
+lento»: por sonda se movieron en **direcciones opuestas**. El listado del negocio *bajó* de 152,5 a 107,0 ms
+mientras el tablero de 12 semanas *subió* de 145,9 a 197,0. Lo que domina es la **varianza por sonda** —orden de
+magnitud por encima del ~25% de suerte de I/O—, no una escala única de máquina. (El worker lo detectó al revisar
+mi tabla, y armó el comentario sobre los valores crudos, no sobre mi resumen: la corrección queda registrada
+porque un lector futuro iba a heredar el error.)
+
+**El esquema: la promesa no cambia, cambia el instrumento.** `ceilingBudget` sigue en **200 ms** y significa
+«200 ms en la máquina de referencia» (i9-13900H). Cada corrida mide primero una **carga de calibración** —un
+escaneo determinista de las 100.000 filas de `tickets` por el mismo driver y el mismo archivo, sin índice que lo
+abarate (`EXPLAIN QUERY PLAN` se afirma como `SCAN tickets`, y el `COUNT(*)` se comprueba en cada muestra)— y
+afirma `medido × (referencia / calibración) ≤ 200 ms`. Las sondas de microsegundos siguen absolutas: están tres o
+cuatro órdenes de magnitud por debajo y normalizarlas sería ruido.
+
+`referenceCalibrationMs = 22.6` con su procedencia escrita (máquina, núcleos, versión de Go, comando y fecha):
+veinte muestras sobre diez corridas dieron mediana 22,574 ms con dispersión del 1,44%, y una segunda tanda
+derivó ~2% entre tandas — un orden de magnitud por debajo del corrimiento de 1,36× que se ve en CI. En la máquina
+de referencia el factor da 0,993–1,007, así que la normalización **no hace nada ahí**, que es lo que debe pasar.
+
+Predicción para los dos runners que fallaron: el tablero de 231,7 ms necesitaba factor ≥ 1,16 y su perfil de
+microsegundos sugiere 1,8–2,1 → **110–129 ms normalizados**; el board de 204,3 ms necesitaba ≥ 1,02 y sugiere
+1,25–1,3 → **157–163 ms**. Los dos habrían pasado.
+
+**Lo que la normalización no arregla, y queda escrito.** Quita la escala de la máquina, no la varianza de cada
+sonda: los dos runs movieron el board un 0,81× y el tablero un 1,36× en sentido contrario, y ningún ancla modela
+eso. Si una mediana **normalizada** cruza los 200 ms, es un hallazgo para reportar con los dos números —nunca un
+motivo para editar `referenceCalibrationMs`. Y el factor de un runner de CI todavía no está medido: la primera
+corrida de este esquema imprime `calibración de esta máquina` en cada sonda, y esa lectura es la medición.

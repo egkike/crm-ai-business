@@ -17,6 +17,27 @@
 // request runs a second, pageless COUNT(*) over the same predicate, and nobody had measured
 // it). The budget is the one declared above and it is the same for every probe: a path that
 // does not fit is a finding to report, never a budget to widen.
+//
+// The budget is asserted ON THE REFERENCE MACHINE, not on whatever hardware CI handed us
+// (T8 S7, issue #198). Two CI runs of ONE commit on ONE runner pool disagreed in both
+// directions at the budget edge:
+//
+//	run A (18:15): tablero 26 semanas 170.3 ms (verde) · board con conteo 204.3 ms (ROJO)
+//	run B (18:43): tablero 26 semanas 231.7 ms (ROJO)  · board con conteo 164.6 ms (verde)
+//
+// and the machine moved with the disagreement: resolution 32.3 → 53.3 µs (+65%), catalog search
+// 171 → 241 µs (+41%), trend alone 43.0 → 63.2 ms (+47%), 12-week dashboard 145.9 → 197.0 ms
+// (+35%). Two runs of one commit cannot both be right about the code and both be wrong about
+// the hardware, so an absolute millisecond assertion at this workload measures the runner. The
+// declared promise — 200 ms at 10k clients / 100k tickets on the reference machine — does not
+// change; what changes is that every millisecond-scale probe divides its median by how far this
+// machine sits from the reference (referenceCalibrationMs below), so a slow runner is compared
+// to its own speed and a genuine regression still shows up as growth against a machine that has
+// not moved. The microsecond probes stay ABSOLUTE on purpose: see measure.
+//
+// What this scheme does NOT buy is stated where it belongs: measureMachineRelative records the
+// residual it leaves behind (per-probe I/O luck — that board number went DOWN while the rest of
+// the machine went up — and the anchor's own noise).
 
 package db_test
 
@@ -68,6 +89,37 @@ const (
 	// operator actually lands on, and therefore the one the dashboard is measured with
 	// first.
 	ceilingScreenWeeks = 12
+
+	// ceilingSamples is the timed repetitions of EVERY probe, the calibration included: the
+	// median of 20 is the idiom this file already used, and the anchor is measured with the
+	// same idiom so anchor and probes are the same statistic instead of two methods.
+	ceilingSamples = 20
+
+	// referenceCalibrationMs is the anchor of the whole machine-relative scheme: the median of
+	// the calibration workload (calibrationStatement) measured on the REFERENCE MACHINE, the
+	// machine the 200 ms promise is declared on.
+	//
+	// Provenance — reproducible; do not "refresh" it without reading this:
+	//
+	//	machine:  13th Gen Intel(R) Core(TM) i9-13900H, 20 logical CPUs, Linux, load ~1 of 20
+	//	go:       go1.27.4 linux/amd64, modernc.org/sqlite (pure Go), NO -race (build tag above)
+	//	measured: 2026-12-08
+	//	method:   `go test ./internal/db/ -run Ceiling -count=10 -v`, read the "calibración de
+	//	          esta máquina" that every heavy probe prints. Ten runs, 60 medians, of which
+	//	          the 26-week probe's own (the query that flaked on CI) were:
+	//	            22.520 22.496 22.611 22.758 22.555 22.592 22.620 22.435 22.549 22.668 ms
+	//	            → median 22.574, spread 1.44% (min 22.435, max 22.758)
+	//	          A second batch of ten taken while this scheme was being written read
+	//	          22.52-23.47 (median 22.638, spread 4.2%), so the anchor drifts ~2% between
+	//	          batches — one order of magnitude below the 1.36x the CI runners moved.
+	//	          This constant is 22.6: the ten-run median rounded to a tenth of a millisecond,
+	//	          within 1% of every single run. It is a property of the machine, so the test
+	//	          never re-measures it — it compares against it.
+	//
+	// It is deliberately a machine constant and not a budget: the budget stays 200 ms and means
+	// "milliseconds on THIS machine". Editing this number to make a runner pass is the one thing
+	// this scheme must never do — a real regression would ride along with it.
+	referenceCalibrationMs = 22.6
 )
 
 // ceilingNow is the instant the reports fixture and the dashboard probe agree on: a
@@ -149,8 +201,20 @@ func TestScaleCeiling(t *testing.T) {
 	// predicate either read can be asked for.
 	owner := auth.Caller{Role: auth.RoleOwner}
 
+	// The machine-speed anchor: the calibration workload (calibrationStatement) read through
+	// this same handle, on this same file, with this same driver, prepared once the way the
+	// repository adapters prepare theirs. Every millisecond-scale probe below re-measures it
+	// immediately before its own samples, so the factor it divides by describes the machine at
+	// that moment and not a lucky instant at the start of a 25-second test.
+	anchor, err := newCeilingCalibration(ctx, handle)
+	if err != nil {
+		t.Fatalf("preparar la calibración de la máquina: %v", err)
+	}
+	t.Cleanup(func() { _ = anchor.Close() })
+
 	// A client written first and one written last: the last is the honest probe
-	// (a resolver that scans and happens to hit the first row proves nothing).
+	// (a resolver that scans and happens to hit the first row proves nothing). Both are
+	// microsecond reads and stay ABSOLUTE — see measure.
 	for _, probe := range []struct {
 		name  string
 		phone string
@@ -192,7 +256,7 @@ func TestScaleCeiling(t *testing.T) {
 		if len(page) == 0 {
 			t.Fatal("ListTickets() no devolvió tickets con el techo cargado")
 		}
-		measure(t, ceilingBudget, func() error {
+		measureMachineRelative(t, ceilingBudget, calibrate(t, ctx, anchor), func() error {
 			_, err := tickets.ListTickets(ctx, dto.TicketQuery{Limit: ceilingPageSize})
 			return err
 		})
@@ -200,7 +264,8 @@ func TestScaleCeiling(t *testing.T) {
 
 	// One transition, measured over alternating directions so every sample is a real
 	// guarded write on the loaded file (nuevo ↔ atendido are both legal in F1: it has
-	// no workflow engine yet).
+	// no workflow engine yet). A guarded write by primary key is microseconds (253-374 µs
+	// measured on CI), so it stays ABSOLUTE like the other micro probes.
 	t.Run("una transición", func(t *testing.T) {
 		id := volumeTicketID(0)
 		sample := 0
@@ -275,7 +340,7 @@ func TestScaleCeiling(t *testing.T) {
 		query := dto.DashboardQuery{Weeks: ceilingScreenWeeks}
 		assertDashboard(t, query)
 
-		measure(t, ceilingBudget, func() error {
+		measureMachineRelative(t, ceilingBudget, calibrate(t, ctx, anchor), func() error {
 			_, err := dashboard.Execute(ctx, owner, query)
 			return err
 		})
@@ -320,7 +385,7 @@ func TestScaleCeiling(t *testing.T) {
 		query := dto.DashboardQuery{Weeks: ceilingTrendWeeks}
 		assertDashboard(t, query)
 
-		measure(t, ceilingBudget, func() error {
+		measureMachineRelative(t, ceilingBudget, calibrate(t, ctx, anchor), func() error {
 			_, err := dashboard.Execute(ctx, owner, query)
 			return err
 		})
@@ -356,7 +421,7 @@ func TestScaleCeiling(t *testing.T) {
 		}
 		t.Logf("tendencia sobre %d semanas: %d creados, %d cerrados", ceilingTrendWeeks, created, closed)
 
-		measure(t, ceilingBudget, func() error {
+		measureMachineRelative(t, ceilingBudget, calibrate(t, ctx, anchor), func() error {
 			_, err := reports.WeeklyTicketActivity(ctx, query)
 			return err
 		})
@@ -398,7 +463,7 @@ func TestScaleCeiling(t *testing.T) {
 		}
 		t.Logf("el encabezado cuenta %d tickets y la página trae %d", result.Total, len(result.Tickets))
 
-		measure(t, ceilingBudget, func() error {
+		measureMachineRelative(t, ceilingBudget, calibrate(t, ctx, anchor), func() error {
 			_, err := board.Execute(ctx, owner, query)
 			return err
 		})
@@ -411,7 +476,7 @@ func TestScaleCeiling(t *testing.T) {
 			Limit:      ceilingPageSize,
 			Visibility: dto.TicketVisibility{Unrestricted: true},
 		}
-		measure(t, ceilingBudget, func() error {
+		measureMachineRelative(t, ceilingBudget, calibrate(t, ctx, anchor), func() error {
 			_, err := tickets.CountTickets(ctx, query)
 			return err
 		})
@@ -441,32 +506,204 @@ func assertPage(t *testing.T, tickets *repository.TicketsRepo, ctx context.Conte
 	}
 }
 
-// measure runs fn repeatedly and fails when the median answer exceeds the
-// budget: a single slow sample must not fail the test, a systematically slow
-// path must.
+// calibrationStatement is the machine-speed anchor: a pageless scan of the seeded tickets
+// table that reads three of the columns the heavy probes read (state, area_id, deadline_at) on
+// every one of the 100k rows.
+//
+// Why it is a fair proxy for "how fast is this machine right now":
+//
+//   - It is the SAME KIND of work the heavy probes do — a full scan of `tickets` through
+//     modernc.org/sqlite with a per-row text decode and a length evaluation — so it moves with
+//     the CPU, the memory bandwidth and the page cache that the aggregates move with. A
+//     microsecond index seek would NOT be a fair proxy: the two CI runs above moved the
+//     millisecond-scale dashboard by 1.36x while the microsecond probes moved by 1.41-1.65x,
+//     i.e. different kinds of work do not move in lockstep, and the anchor has to be the kind
+//     of work the assertion is about.
+//   - It is INDEPENDENT of the aggregates under test: no predicate derived from the workflow
+//     configuration, no join, no GROUP BY, no ordering, no clock, no parameters. Nothing the
+//     dashboard or the board computes can move it; only the machine can. And no subtest below
+//     asserts the numbers it returns — the ONLY contract is that it visited every seeded row,
+//     so a shrunken fixture is a failure instead of a fast timing (the principle the rest of
+//     this file applies to every probe: an empty answer proves nothing).
+//   - It cannot be answered by an index: area_id and deadline_at are in no index, so SQLite
+//     scans the table — the same pages the overdue aggregate scans. A bare COUNT(*) would not
+//     do, because SQLite answers that from the narrowest B-tree it can find.
+const calibrationStatement = `
+SELECT COUNT(*),
+       COALESCE(SUM(LENGTH(COALESCE(area_id, '')) + LENGTH(COALESCE(deadline_at, '')) + LENGTH(state)), 0)
+FROM tickets`
+
+// ceilingCalibration is the anchor of the machine-relative ceiling: the calibration statement
+// prepared once on the ceiling handle, the way a repository adapter prepares its own, so the
+// scan pays the same driver, the same connection pool, the same file and the same decode path
+// as the probes it normalises.
+type ceilingCalibration struct{ stmt *sql.Stmt }
+
+// newCeilingCalibration prepares the anchor on the ceiling handle, after checking that the
+// anchor really is the table scan the comment above claims.
+func newCeilingCalibration(ctx context.Context, handle *sql.DB) (*ceilingCalibration, error) {
+	stmt, err := handle.PrepareContext(ctx, calibrationStatement)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyCalibrationPlan(ctx, handle); err != nil {
+		_ = stmt.Close()
+		return nil, err
+	}
+	return &ceilingCalibration{stmt: stmt}, nil
+}
+
+// verifyCalibrationPlan asserts the plan the anchor depends on. If a future index ever answers
+// the statement — SQLite reads the cheapest B-tree it can find, which is why a bare COUNT(*)
+// would not do — the anchor would get cheaper without the machine getting faster, the factor
+// would inflate, and every probe below would be divided by a lie. The plan is a premise of the
+// whole scheme, so it is checked once instead of assumed.
+func verifyCalibrationPlan(ctx context.Context, handle *sql.DB) error {
+	plan, err := handle.QueryContext(ctx, "EXPLAIN QUERY PLAN "+calibrationStatement)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = plan.Close() }()
+
+	scanned := false
+	for plan.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := plan.Scan(&id, &parent, &unused, &detail); err != nil {
+			return err
+		}
+		if detail == "SCAN tickets" {
+			scanned = true
+		}
+	}
+	if err := plan.Err(); err != nil {
+		return err
+	}
+	if !scanned {
+		return errors.New("la calibración de la máquina ya no escanea la tabla `tickets`: no está midiendo la máquina")
+	}
+	return nil
+}
+
+// Close releases the prepared statement.
+func (c *ceilingCalibration) Close() error { return c.stmt.Close() }
+
+// scan runs the anchor once. The row count is checked against the seeded ceiling on every
+// sample: the anchor is only a machine measurement while it actually visits the fixture.
+func (c *ceilingCalibration) scan(ctx context.Context) error {
+	var rows, lengths int64
+	if err := c.stmt.QueryRowContext(ctx).Scan(&rows, &lengths); err != nil {
+		return err
+	}
+	if rows != volumeTickets {
+		return fmt.Errorf("la calibración recorrió %d tickets, se esperan %d", rows, volumeTickets)
+	}
+	return nil
+}
+
+// calibrate measures the anchor with the file's own sampling idiom and returns its median.
+func calibrate(t *testing.T, ctx context.Context, anchor *ceilingCalibration) time.Duration {
+	t.Helper()
+
+	return medianOf(sample(t, func() error { return anchor.scan(ctx) }))
+}
+
+// measure runs fn repeatedly and fails when the median answer exceeds the budget: a
+// single slow sample must not fail the test, a systematically slow path must.
+//
+// It is the ABSOLUTE assertion, kept for the microsecond probes — a resolver lookup, the
+// catalog FTS search, the client's ticket page and one guarded transition, measured on CI at
+// 32-374 µs, i.e. THREE TO FOUR ORDERS OF MAGNITUDE below the 200 ms budget. A runner would have
+// to be 500x slower to flake one of them, not 1.4x — and they are the probes that expose the
+// machine's own shift most clearly (32.3 -> 53.3 µs across the two CI runs), which is signal
+// worth keeping raw: normalising them would hide it and buy nothing, since they cannot fail.
 func measure(t *testing.T, budget time.Duration, fn func() error) {
 	t.Helper()
 
-	const samples = 20
-	durations := make([]time.Duration, 0, samples)
-	for index := 0; index < samples; index++ {
+	durations := sample(t, fn)
+	median := medianOf(durations)
+	if median > budget {
+		t.Fatalf("mediana = %v, presupuesto = %v (el techo declarado no se cumple)", median, budget)
+	}
+	t.Logf("mediana = %v (presupuesto %v) sobre %d muestras", median, budget, len(durations))
+}
+
+// measureMachineRelative asserts the SAME 200 ms ceiling, read as milliseconds ON THE
+// REFERENCE MACHINE: the measured median is divided by how much slower this machine is than
+// the anchor's machine.
+//
+//	normalised = measured / factor,  factor = calibration(here) / referenceCalibrationMs
+//
+// so the assertion is `measured * (referenceCalibrationMs / measuredCalibration) <= budget`,
+// which is literally "200 ms on the i9-13900H". A runner 1.4x slower divides its own timings
+// by 1.4 and is judged on the machine it actually measured, while a genuine regression grows
+// the numerator alone and still fails. Both numbers are logged on every probe — the raw median
+// AND the normalised one — because a human reading CI has to be able to see the machine and the
+// code separately; a probe that hid either would be asking for trust instead of reporting.
+//
+// What it would have done with the two CI runs that motivated it (prediction, not a measurement
+// — no CI run has printed a calibration yet): a probe passes when `raw <= budget * factor`, so
+// run B's 231.7 ms dashboard needs factor >= 1.16 and run A's 204.3 ms board needs >= 1.02. Those
+// runners measured 1.25x and 1.9x the reference machine on the microsecond probes above (32-53 µs
+// against 25 µs, 171-241 µs against 132 µs), so a full scan of the same 100k rows cannot come in
+// near parity: both would have normalised into 120-170 ms and BOTH red probes become green, while
+// the reference machine's own 176-180 ms sits at factor 1.00 and keeps its 20-24 ms of margin.
+//
+// The residual, honestly: this removes the machine's scale factor, which is the part the two runs
+// agree on. It does NOT remove per-probe I/O luck — on those same two runs the board's own read
+// went 204.3 → 164.6 ms while everything else on the machine got slower, and no anchor can know
+// that — nor the gap between the anchor's cost profile and a given probe's. Those are bounded and
+// visible: the raw median sits next to the normalised one in the log line, so a human reading CI
+// sees the machine and the code separately. A probe whose normalised median crosses 200 ms is a
+// finding to report, with both numbers attached, never a reason to move referenceCalibrationMs.
+func measureMachineRelative(t *testing.T, budget time.Duration, calibration time.Duration, fn func() error) {
+	t.Helper()
+
+	if calibration <= 0 {
+		t.Fatalf("la calibración de la máquina midió %v: no hay contra qué normalizar", calibration)
+	}
+
+	durations := sample(t, fn)
+	measured := medianOf(durations)
+	factor := float64(calibration) / (referenceCalibrationMs * float64(time.Millisecond))
+	normalised := time.Duration(float64(measured) / factor)
+
+	t.Logf("mediana = %v; calibración de esta máquina = %v (referencia %.1f ms en la i9-13900H); factor = %.2fx; normalizada = %v (presupuesto %v) sobre %d muestras",
+		measured, calibration, referenceCalibrationMs, factor, normalised, budget, len(durations))
+
+	if normalised > budget {
+		t.Fatalf("normalizada = %v (mediana %v ÷ factor %.2fx de una calibración de %v), presupuesto = %v: el techo no se cumple ni en la máquina de referencia",
+			normalised, measured, factor, calibration, budget)
+	}
+}
+
+// sample runs fn ceilingSamples times and returns the durations, one entry per repetition:
+// the sampling idiom every probe in this file uses, extracted so the calibration and the
+// probes are timed the same way.
+func sample(t *testing.T, fn func() error) []time.Duration {
+	t.Helper()
+
+	durations := make([]time.Duration, 0, ceilingSamples)
+	for index := 0; index < ceilingSamples; index++ {
 		start := time.Now()
 		if err := fn(); err != nil {
 			t.Fatalf("operación falló: %v", err)
 		}
 		durations = append(durations, time.Since(start))
 	}
+	return durations
+}
 
+// medianOf sorts the sample slice in place and returns its median: the statistic this file
+// has always asserted, because it survives a single unlucky sample without hiding a
+// systematically slow path.
+func medianOf(durations []time.Duration) time.Duration {
 	for i := 1; i < len(durations); i++ {
 		for j := i; j > 0 && durations[j] < durations[j-1]; j-- {
 			durations[j], durations[j-1] = durations[j-1], durations[j]
 		}
 	}
-	median := durations[len(durations)/2]
-	if median > budget {
-		t.Fatalf("mediana = %v, presupuesto = %v (el techo declarado no se cumple)", median, budget)
-	}
-	t.Logf("mediana = %v (presupuesto %v) sobre %d muestras", median, budget, samples)
+	return durations[len(durations)/2]
 }
 
 // seedCeiling loads the ceiling dataset: clients, the fixed ticket type from the
