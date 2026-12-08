@@ -365,6 +365,21 @@ func TestScaleCeiling(t *testing.T) {
 	// The board's list-WITH-COUNT (advisory R1-list-count-amplification): every request of the
 	// panel's board runs the page read and then a SECOND, pageless COUNT(*) over the same
 	// predicate. It had never been measured against the declared ceiling; this is that probe.
+	//
+	// It measured RED on CI the first time: 204.3 ms (listing 145.9 + count 43.0, the rest being
+	// the pool and the per-ticket history reads) after 189.7 ms locally — a 10 ms margin that did
+	// not survive the hardware change. It was NOT the dashboard: both of its windows below passed
+	// on that same runner. The cause was the F3 list statement — (updated_at DESC, id ASC) is not
+	// an index order, so SQLite sorts the whole candidate set through a temp B-tree before LIMIT,
+	// and with the type join inside that sort every candidate row is materialized joined. The
+	// lever is the one internal/repository/tickets.go records: the page is decided on `tickets`
+	// alone and the type name joins the decided page. Measured before/after over ten runs each:
+	//
+	//	listing del negocio: 138.1-145.9 ms → 76.1-76.7 ms
+	//	conteo del encabezado: 45.7-46.1 ms → 46.2-46.4 ms (untouched)
+	//	this probe: 189.9-190.0 ms (204.3 on CI) → 120.8-121.6 ms, median 121.1
+	//
+	// The budget was not widened and no schema index was added: the probe asserts the same 200 ms.
 	t.Run("listado del board con su conteo", func(t *testing.T) {
 		query := dto.TicketQuery{Limit: ceilingPageSize}
 

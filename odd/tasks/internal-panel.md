@@ -1917,3 +1917,54 @@ Gate del slice: `gofmt` limpio, `go vet` limpio, `golangci-lint` 0 issues, `go b
 `go test ./internal/repository/ ./internal/application/usecase/ ./internal/web/` verde,
 `go test ./internal/db/ -run Ceiling -count=10 -v` con **110 subtest y 0 fallos**, y `test -race` verde en los
 once paquetes.
+
+**L60 — T8 S7: el board entra en el techo, y el rojo de CI que lo destapó** (2026-12-08)
+
+PR #199 abrió verde en local y **rojo en CI**, en una sola sonda que no era la del tablero: el tablero pasó con
+170,3 ms, y lo que reventó fue **«listado del board con su conteo»** con 204,3 ms contra los 200 declarados. Un
+camino de **F3** que nadie había medido nunca y que la sonda nueva del advisory R1 puso en un número.
+
+La lección de método va primero: en L59 escribí «entra, con 10,1 ms de margen». **Un margen del 5% no es
+evidencia**: en un i9 de 13900H daba 189,9 y en un runner de 2 vCPU 204,3. El techo del tablero, con 22,6 ms,
+sí aguantó el cambio de hardware. De ahí la regla práctica: un presupuesto se declara cumplido cuando el margen
+sobrevive a otro hardware, no cuando el número local queda por debajo.
+
+**La causa ya estaba escrita en el código.** `tickets.go`, junto a `ticketIsOpen`: *«the lever is the statement's
+mixed-direction ORDER BY (which forces the whole candidate set through a temp B-tree before LIMIT)»*. Medido:
+`EXPLAIN QUERY PLAN` mostraba `SCAN t` con el `IN` de la configuración, el `SEARCH tt` del join de tipos y
+`USE TEMP B-TREE FOR ORDER BY` — y el join ocurría **dentro** del ordenamiento, así que cada una de las 66.667
+filas candidatas se materializaba unida para que el sorter eligiera 20.
+
+**El arreglo, en dos fases y sin tocar un predicado.** `selectTickets` es ahora un CTE que decide la página
+leyendo `tickets` sola, más una lectura exterior que trae las filas decididas por clave primaria y les une el
+nombre del tipo, reaplicando el mismo orden con **una sola constante** (`ticketPageOrder`) para que las dos
+mitades no puedan divergir. El temp B-tree no desaparece —la dirección mixta lo exige—; lo que cambió es **qué
+guarda** (dos columnas en vez de la fila unida) y **cuántas filas une** (20 en vez de 66.667). `ticketIsOpen`,
+los filtros del board, la cláusula de visibilidad, `countTickets` y los constructores de argumentos quedaron
+byte-idénticos, así que el orden de los argumentos ligados tampoco se movió.
+
+| | antes | después |
+|---|---|---|
+| listado del negocio | 138,1–145,9 ms | **76,1–76,5 ms** |
+| conteo del encabezado (sentencia intacta) | 45,7–46,1 ms | 46,2–46,4 ms |
+| sonda combinada | 189,9 ms | **120,9–121,5 ms** (78,9 de margen) |
+| tablero 26 semanas (sin tocar) | 174–181 ms | 174–181 ms |
+
+Diez corridas de la sonda: **120/120 subtest verdes**. Con los cocientes CI/local ya medidos (1,056 en listado,
+1,075 en combinada), el mismo runner predice **~130-135 ms**: unos 65-70 ms de margen donde había cero.
+
+**Lo que se preservó y cómo se probó.** Orden renderizado con desempate por `id ASC` (test nuevo con siete
+formas de filtro y páginas de 1 a 4 recorridas hasta pasarse del final, con secuencias escritas a mano; la
+mutación `id DESC` lo pone rojo en 5 de 7 casos, así que pina el orden y no el conjunto); límites y offsets
+(`TestListTicketsPaginationIsTotal` y el caso «el conteo ignora la página»); visibilidad RF8 sin ensanchar; la
+regla de abierto (`ticketIsOpen` intacta, y el fixture incluye un ticket **cerrado** con la actividad más
+reciente que el board no debe mostrar); y que el conteo case con el listado en las siete formas.
+
+**Sin ensanchar nada.** `ceilingBudget` sigue en 200 ms, no hay índice nuevo ni cambio de esquema, y quedan dos
+palancas medidas y **no** tiradas: quitar el join de tipos del conteo ahorraría 7,3 ms pero rompería la simetría
+«mismo predicado» de B4, y un índice descendente sobre `(updated_at DESC, id)` eliminaría el temp B-tree del
+todo —eso es migración 13 y no se midió porque no hace falta.
+
+Gate del slice: `gofmt` y `go vet` limpios, `go build` OK, `go test ./internal/repository/ ./
+internal/application/usecase/ ./internal/web/` verde, `go test -race ./internal/repository/` verde,
+`go test ./internal/db/ -run Ceiling -count=10 -v` con 120/120 subtest y `golangci-lint` 0 issues.
