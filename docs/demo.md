@@ -893,3 +893,263 @@ sostiene el test que se cita, no la corrida.
   el camino **por área**: el caso de uso documenta que, cuando el caller nombra el
   `staff_id`, la elección es suya y el horario se acepta si está libre. La demo no reemplaza
   la suite: `go test -race ./...` es la barra.
+
+---
+
+## Demo F4 — el panel interno desde el binario único
+
+> La fase 4 abre RF18: el panel interno que hasta acá no existía. El mismo binario que
+> sirve `/mcp` en `127.0.0.1:3001` sirve el panel en `127.0.0.1:3002` — sin runtime de Node
+> en producción, con los assets del proyecto Astro embebidos en el ejecutable. Este guion
+> recorre lo que el operador hace con un **navegador**: entrar con la cuenta Owner que creó
+> el bootstrap, configurar el negocio desde el panel y leer el tablero de tickets, las
+> pantallas de configuración y el tablero operativo. Las demos de F1, F2 y F3 siguen siendo
+> las suyas.
+>
+> La preparación base es la de §0 de F1 (base temporal con `mktemp`, `go build` y el helper
+> `mcp()`), más el bootstrap del producto, que ahora es un comando: dos invocaciones de
+> `setup`. **Esta demo necesita un navegador**: el panel se maneja con sesión y token CSRF,
+> y el repo no versiona ningún cliente HTTP de panel — los tests del paquete usan
+> `httptest`, que no es un driver para una corrida manual.
+>
+> A diferencia de F2 §8, acá no hay captura de tráfico ni conversación de chat: lo que sigue
+> es el recorrido del operador, tal como respondieron las pantallas en la corrida del
+> 2026-12-08.
+
+### 0. Preparación: la cuenta Owner y la zona del negocio
+
+El bootstrap son **dos pasos**, no uno: la cuenta Owner y la zona horaria del negocio. El
+subcomando tiene tres formas y cada una se ejecuta sola:
+
+```bash
+./crm-ai-business setup --help
+```
+
+Salida real (exit 0):
+
+```text
+Uso: crm-ai-business setup --timezone=<IANA> [--business-name=<nombre>]
+     crm-ai-business setup --create-owner --phone=<teléfono> --email=<email>
+                           [--display-name=<nombre>] --password-stdin
+     crm-ai-business setup --clear-login-attempts=<identificador>
+```
+
+La base es la de §0 de F1 (el archivo temporal de `mktemp`) y la primera invocación crea la
+cuenta con la que se entra al panel:
+
+```bash
+printf 'demo-owner-2026-ok\n' | ./crm-ai-business setup --create-owner \
+  --phone=+5491100000001 --email=owner@demo.local --display-name="Duenio Demo" --password-stdin
+```
+
+Salida real (exit 0):
+
+```text
+crm-ai-business setup: cuenta Owner creada: owner@demo.local (owner, activa)
+```
+
+La contraseña entra **sólo** por la entrada estándar: como argumento queda en el historial
+del shell y a la vista de cualquier proceso de la máquina. Sin `--password-stdin` el
+comando no la lee y no escribe nada:
+
+```text
+crm-ai-business: setup: --create-owner lee la contraseña de la entrada estándar; agregá --password-stdin y escribila por stdin (una contraseña como argumento queda en el historial del shell y a la vista de cualquier proceso de la máquina). No se escribió nada
+```
+
+Y crea **la primera** cuenta Owner y nada más — repetir la creación se rechaza:
+
+```text
+crm-ai-business: setup: ya existe una cuenta Owner: el bootstrap del producto crea solo la primera. No se escribió nada.
+```
+
+El teléfono es la identidad con la que los canales resuelven al dueño, así que se valida
+antes de escribir: sólo dígitos, con un `+` opcional adelante y entre 8 y 15 dígitos.
+
+```text
+crm-ai-business: setup: el teléfono del Owner debe ser solo dígitos, con un '+' opcional adelante y entre 8 y 15 dígitos: es la identidad con la que los canales lo resuelven, y se guarda tal cual.
+```
+
+La segunda invocación es la zona horaria del negocio. **`--create-owner` y `--timezone` no
+se combinan en una invocación: son dos pasos**, y en este orden.
+
+```bash
+./crm-ai-business setup --timezone=America/Argentina/Buenos_Aires --business-name="Taller Demo"
+```
+
+Salida real (exit 0):
+
+```text
+crm-ai-business setup: zona horaria del negocio guardada: America/Argentina/Buenos_Aires
+```
+
+Un nombre que el binario no puede cargar se rechaza sin escribir nada:
+
+```bash
+./crm-ai-business setup --timezone=Marte/Olympus
+```
+
+```text
+crm-ai-business: setup: "Marte/Olympus" no es un nombre de zona horaria IANA (por ejemplo America/Argentina/Buenos_Aires); no se escribió nada
+```
+
+Todos los rechazos de arriba salen con **exit 1** y ninguno escribe nada: el comando valida
+la invocación entera antes de tocar el archivo de la base. Salen por el log del binario, así
+que en tu terminal llevan fecha y hora adelante (`… crm-ai-business: setup: …`); acá se
+transcribe el mensaje, que es la parte que importa.
+
+Con los dos pasos hechos arranca **un solo** binario con las dos superficies:
+
+```bash
+MCP_DB_PATH="$MCP_DB_PATH" MCP_PORT=3001 PANEL_PORT=3002 ./crm-ai-business &
+```
+
+Quedan escuchando `127.0.0.1:3001` (MCP, el de §0 de F1 y el de las demos de F2 y F3) y
+`127.0.0.1:3002` (panel), los dos en loopback y servidos por el mismo proceso.
+
+### 1. La entrada: el correo del Owner y una sesión
+
+En el navegador, contra el puerto del panel, la ruta `GET /login` — título de pestaña
+`Acceso · Panel interno`:
+
+- h1 «Panel interno», con el texto «Tickets, agenda, catálogo y reportes del negocio.» y
+  «Sólo accesible desde este servidor.»
+- h2 «Entrá al panel», con la instrucción «Usá el correo con el que te dio de alta el
+  Owner.»
+- los campos **Correo** y **Contraseña**, y el botón **Entrar**.
+- la nota «La sesión se cierra sola a los 30 minutos sin actividad.»
+
+Entrá con `owner@demo.local` —el correo de la cuenta que creó el paso 0— y la contraseña
+que escribiste por la entrada estándar. Las pantallas de configuración son formularios: cada
+uno viaja con el token CSRF de la sesión, y el servidor lo verifica antes de tocar la base.
+Ninguna de las pantallas de abajo se abre sin esa sesión.
+
+### 2. El tablero de tickets es la raíz
+
+Tras entrar, `GET /` es el tablero (título `Tickets · Panel interno`):
+
+- navegación con «Clientes: fusionar dos fichas duplicadas» y «Tablero operativo: abiertos,
+  vencidos y tendencia semanal»;
+- filtros **Estado**, **Área** y **Asignado**, la casilla **Incluir cerrados** y el botón
+  **Filtrar**;
+- el contador «0 tickets en esta vista · página 1»;
+- las columnas «Estado · Área · Asignado · Vence · Actualizado · Acciones»;
+- el estado vacío «No hay tickets en esta vista con los filtros aplicados.»
+
+La base de la demo está recién creada, así que el tablero arranca en cero: lo que este paso
+prueba es el tablero tal como lo ve el operador el primer día, no una lista con datos.
+
+### 3. El perfil del negocio, guardado por secciones
+
+`/settings/perfil` es la pantalla donde el negocio se describe a sí mismo, en tres
+secciones:
+
+- **Datos y canales**: Nombre del negocio —ya venía con «Taller Demo», el que escribió el
+  setup—, Teléfono, Email, Sitio web, Tienda online, Descripción y Redes sociales; botón
+  «Guardar datos y canales».
+- **Dirección**: Dirección, Latitud, Longitud y Enlace del mapa; botón «Guardar dirección».
+- **Fidelización**: Recordatorio de inactividad; botón «Guardar umbral».
+
+Al guardar, el aviso es exactamente:
+
+```text
+listo, la operación se completó.
+```
+
+Y la pantalla declara su contrato: «Se guarda por secciones: si una se rechaza, las otras
+quedan como estaban.» O sea: el guardado es por sección, y una sección rechazada no arrastra
+a las que ya estaban bien.
+
+### 4. Las demás pantallas de configuración
+
+Todas responden **200** con la sesión abierta, y cada una se anuncia con su título:
+
+| Ruta | Título | Qué se configura ahí |
+|---|---|---|
+| `/workflows` | Workflows | la config de tipos, estados y transiciones que en F2 se guardaba con `save_workflow_config` |
+| `/settings/catalogo` | Catálogo | los ítems del catálogo que F1 cargaba por herramienta o por SQL |
+| `/settings/areas` | Áreas | las áreas y su staff, el `create_area`/`assign_area_staff` de F2 §2 |
+| `/settings/staff` | Cuentas del equipo | las cuentas internas del equipo |
+| `/settings/horarios` | Horarios del staff | el horario semanal y las excepciones de F3 §2 y §7 |
+| `/settings/clientes` | Clientes | las fichas de clientes y su fusión |
+| `/tickets/<id>` | Ticket | el detalle de un ticket |
+
+Lo que esta corrida registró de esas pantallas es la ruta, el 200 autenticado y el título: el
+contenido de cada editor no se transcribió acá, así que este guion no lo narra (ver «Notas de
+honestidad»).
+
+### 5. El tablero operativo de reportes
+
+`/reportes` (título `Tablero operativo · Panel interno`) es la lectura de negocio:
+
+- «Cómo está el negocio ahora: los tickets abiertos y los vencidos, agrupados por tipo y por
+  área, y la tendencia de las últimas semanas.»
+- el enlace «← Volver al board de tickets».
+- la línea de contexto real: «Semanas cortadas en America/Argentina/Buenos_Aires · lectura del
+  2026-12-08T21:01:47.359Z · últimas 12 semanas». La zona es la que guardó el segundo
+  `setup`: el corte de semanas usa la zona del negocio.
+- tres tablas: **Tickets abiertos por tipo**, **Tickets vencidos por tipo** y **Tickets
+  vencidos por área**.
+
+Sobre la base de la demo, las tres tablas muestran su estado vacío:
+
+```text
+Todavía no hay tickets abiertos: cuando llegue el primero, aparece en esta tabla.
+Todavía no hay tickets vencidos: ningún ticket abierto pasó su vencimiento.
+```
+
+### 6. El borde: un ticket que no existe
+
+El detalle no se rompe con un identificador que no está:
+
+```text
+GET /tickets/00000000-0000-4000-8000-000000000000
+→ 200, «Volver al board» y «no existe un ticket con ese identificador.»
+```
+
+La pantalla responde, nombra el hecho y no filtra internos: es la misma regla de
+sanitización que rige en los tools.
+
+### 7. Lo que esta demo prueba
+
+| # | Afirmación de RF18 (panel interno) | Dónde se ve | Ruta |
+|---|---|---|---|
+| 1 | el panel lo sirve el binario único, en loopback y junto al MCP | paso 0 | `127.0.0.1:3002` |
+| 2 | la cuenta Owner la crea el bootstrap, con la contraseña por stdin | paso 0 | `setup --create-owner` |
+| 3 | un segundo Owner, una contraseña por argumento, un teléfono inválido o una zona inválida se rechazan sin escribir | paso 0 | `setup` (exit 1) |
+| 4 | la zona del negocio se configura con un segundo paso, no combinado | paso 0 | `setup --timezone` |
+| 5 | se entra con el correo del Owner y una sesión que vence por inactividad | paso 1 | `GET /login` |
+| 6 | el tablero de tickets es la raíz, con filtros por estado, área y asignado | paso 2 | `GET /` |
+| 7 | el perfil del negocio se edita desde el panel, sección por sección, y el nombre del setup ya está puesto | paso 3 | `/settings/perfil` |
+| 8 | un rechazo en una sección no deja a las otras a medio guardar | paso 3 | `/settings/perfil` |
+| 9 | workflows, catálogo, áreas, cuentas, horarios y clientes son pantallas autenticadas | paso 4 | `/workflows`, `/settings/catalogo`, `/settings/areas`, `/settings/staff`, `/settings/horarios`, `/settings/clientes` |
+| 10 | el tablero operativo agrupa abiertos y vencidos por tipo y por área y corta las semanas en la zona del negocio | paso 5 | `/reportes` |
+| 11 | un ticket inexistente responde con su sentencia, sin filtrar internos | paso 6 | `/tickets/<id>` |
+
+La tabla nombra la ruta de cada afirmación, no un test por criterio: la corrida de F4 fue
+manual y esta vez no hay una verificación independiente que citar. La barra sigue siendo la
+de siempre: `go test -race ./...`.
+
+### Notas de honestidad (F4)
+
+- **El panel se maneja con navegador porque el repo no tiene driver.** No hay ningún cliente
+  HTTP de panel versionado: los tests de `internal/web` usan `httptest` en proceso, que
+  sirve para pinear respuestas, no para que alguien recorra el panel. Por eso este guion
+  narra lo que el operador vio en pantalla y no trae un script reproducible como F3.
+- **La base es un archivo temporal de `mktemp`.** La corrida no toca datos de nadie: la
+  cuenta Owner, el perfil y la zona viven en ese archivo y desaparecen con él.
+- **`web/dist` es artefacto, nunca fuente.** Se genera con `pnpm --dir web build` y se embebe
+  en el binario con `go:embed`; `.gitignore:16` lo ignora, así que no se commitea. Lo
+  versionado es el placeholder que permite compilar el paquete antes del primer build.
+- **Los reportes se leyeron sobre un negocio sin tickets.** Lo que la corrida prueba son los
+  estados vacíos de las tres tablas —incluida la línea de contexto con la zona y el corte de
+  12 semanas—, no una tabla con datos. Un negocio con tickets, vencidos y varios tipos no se
+  observó acá.
+- **De los editores se registró la ruta, el 200 y el título.** El contenido de
+  `/workflows`, `/settings/catalogo`, `/settings/areas`, `/settings/staff` y
+  `/settings/horarios` no se transcribió: no se inventa su forma.
+- **F4 no tuvo corrida de chat.** El panel es la superficie del equipo; el canal de clientes
+  sigue siendo el de F1–F3 y su verificación es la de esas demos.
+- **Los datos de la corrida son genéricos**: `+5491100000001`, `owner@demo.local`,
+  `demo-owner-2026-ok`. Ninguno es una identidad real, y ninguno va a la base de un cliente.
+- La demo no reemplaza la suite: `go test -race ./...` es la barra; este guion es la
+  narración de lo que el panel ya hace.

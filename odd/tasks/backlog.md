@@ -22,12 +22,23 @@
 > `R1-list-count-amplification` con el número medido, y los dos del parseo de `?semanas` con sus tests. Ninguna
 > fila conserva el nombre de un símbolo retirado.
 >
+> **Re-auditoría 2026-12-08 (cierre de F4, T9)**: conteos verificados **contando filas** tras el cierre de la
+> fase —`Abiertos 52`, `Aceptados 39`, `Cerrados 175 = 164 Fixed + 11 Obsolete`— y ninguna fila de las
+> secciones abiertas quedó sin dueño. La corrida del DoD dejó dos filas nuevas
+> (`ticket-detail-unknown-id-200` y `f3-demo-accounts-cannot-log-in`) y cerró una: la receta del Owner en
+> `docs/pairing.md` §4.6, que era SQL inválido contra el DDL canónico y no podía producir una cuenta capaz de
+> entrar al panel.
+>
 > Un «fixed» se cita con archivo:línea o con el test que lo prueba — nunca con un commit sin
 > verificar como ancestro de `main`: cuatro filas afirmaban un fix sobre `bcbff24`, que no está en
 > `main`. Y el id suelto no identifica nada: `R3-001` aparece en doce lineages distintas, sólo
 > `id + lineage` es único.
 
-## Abiertos (50)
+## Abiertos (52)
+
+| ticket-detail-unknown-id-200 (T9, corrida del DoD) | `GET /tickets/<uuid inexistente>` responde **200** con el aviso «no existe un ticket con ese identificador» en vez de 404: un monitor, un caché o un proxy no pueden distinguir «no existe» de «existe», así que el contrato HTTP de la pantalla pierde esa semántica. Para una persona la pantalla es correcta; el código de estado no lo es para un cliente automático | **La unidad que vuelva a tocar el detalle del ticket** (`internal/web/board.go`, ruta montada en `internal/web/handler.go:264`): devolver 404 con el mismo cuerpo y pinearlo por el código de estado, no por el texto. Verificado el 2026-12-08 con el binario único sirviendo en `127.0.0.1:3002` |
+
+| f3-demo-accounts-cannot-log-in (T9, corrida del DoD) | El seed de cuentas de la demo F3 (`docs/demo.md:419-421`) inserta en `accounts` **sin `password_hash`**, que el login del panel exige (`internal/db/schema.go:410`): esas cuentas sirven para el canal y para el board por MCP, pero **no pueden entrar al panel**. No rompe F3 —esa demo no usa el panel— pero invita al error a quien encadene F3 con F4 y crea que ya tiene un login | **La unidad que vuelva a tocar §F3 de `docs/demo.md`**: aclarar ahí que la demo del panel crea su propio Owner con `setup --create-owner` (hoy lo dice §F4), o sembrar el hash si prefiere que la cuenta sea la misma. Documentado, no supuesto: la corrida del DoD usó el Owner del bootstrap, no el seed de F3 |
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
@@ -126,12 +137,13 @@
 | R3-001 (review-3bedea9422c35a63) | `NewRegisterClientWithAddress` refuses any store without `ClientPlaceRegistrar`, so compositions the baseline accepted now fail at construction | **Deliberate (accepted)** — fail-fast for the atomicity contract; the production adapter implements it and the refusal is pinned by its own test |
 | loss-log-uses-stdlib-log (review-d1c4caf768bf04aa R3-001) | **Aceptado (verificado 2026-11-29)** — el servicio no tiene logger estructurado (no hay slog/zap; `log.Printf` es la convención); la condición del advisory («si el servicio usa uno») es falsa. Se revisita cuando exista una fachada de logging |
 
-## Cerrados (174)
+## Cerrados (175)
 
-### Fixed (163)
+### Fixed (164)
 
 | ID | Evidencia |
 |---|---|
+| pairing-owner-seed-sql-unusable (T9, corrida del DoD) | `docs/pairing.md` §4.6 sembraba la cuenta del dueño con un `INSERT` en `accounts` que nombraba una columna **`name` inexistente** (el DDL canónico usa `display_name`, `internal/db/schema.go:406-416`) y **omitía `password_hash`**, obligatorio para el login del panel (`internal/db/schema.go:410`). No era una receta vieja: era una receta que no puede producir una cuenta capaz de entrar. | **Fixed (T9, 2026-12-08)** — §4.6 reescrita con el bootstrap real `setup --create-owner --password-stdin` (uso, rechazos literales, salida exacta, un solo Owner), la segunda invocación para la zona horaria del negocio y el desbloqueo del operador `setup --clear-login-attempts=<identificador>` que el feature doc difería a T9. Verificado end-to-end en la corrida del DoD: la cuenta que creó el comando entró al panel en `127.0.0.1:3002` |
 | R1-list-count-amplification (review-3338ff7497f36f9a) | Cada listado del board pagaba un segundo `COUNT(*)` sobre el mismo predicado y nadie lo había medido. | **Fixed (T8 S4, 2026-12-08)** — medido contra el techo declarado: listado solo 139,8 ms, conteo del encabezado 46,2 ms aislado, request completo **189,9 ms** contra 200. Entra, con 10,1 ms de margen: la amplificación existe y ahora está cuantificada en vez de supuesta. Sonda permanente en `volume_test.go` |
 | reports-weeks-whitespace-defaults (review-9ba21fb1aadfe178) | `?semanas=%20` caía al default en vez de rechazarse. | **Fixed (T8 S4, 2026-12-08)** — la decisión de vacío se toma sobre el valor **crudo**; el recorte sólo alimenta el parseo. Un valor de sólo espacios se rechaza como ilegible, y `?semanas=%204%20` sigue siendo 4 (caso de triangulación que un «rechazá cualquier espacio» habría roto) |
 | reports-negative-weeks-transport-unproved (review-9ba21fb1aadfe178) | El entero negativo viajaba al caso de uso sin prueba en la capa de transporte. | **Fixed (T8 S4, 2026-12-08)** — pineado como caracterización: el transporte lo deja pasar por diseño (el tope es la frase del caso de uso) y el subtest dice qué capa rechaza. Se declara que no era RED-able y no se inventó evidencia de ciclo |
