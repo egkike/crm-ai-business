@@ -137,8 +137,9 @@ ticket nuevo. Un ticket cerrado rechaza la nota con un mensaje semántico.
 
 - El canal **e-mail** no está incluido: sigue **pendiente de verificación** contra el
   gateway real (ver `docs/pairing.md` §3).
-- El alta de catálogo por panel llega en F4; en F1 el equipo la hace por herramientas
-  MCP (`owner`/`admin`) o, en la demo, por SQL con el DDL canónico.
+- El alta de catálogo se hace hoy desde el panel interno (F4); esta demo corre por MCP, así
+  que acá el equipo la hace por herramientas `owner`/`admin` o, en la demo, por SQL con el
+  DDL canónico.
 - Este guion no reemplaza la suite: es la narración de lo que la suite ya pinea.
 
 ---
@@ -407,8 +408,9 @@ nombre queda como está. La zona es **dato del negocio** (RF10), no del desplieg
 viaja en una variable de entorno.
 
 Lo que todavía **no tiene panel ni tool** se siembra por SQL con el DDL canónico, igual
-que las cuentas de F2 §0. El panel interno es F4 y no existe; las duraciones por clase de
-cita (`service_min`/`onsite_min`/`delivery_min`) todavía no tienen herramienta:
+que las cuentas de F2 §0. El panel interno existe desde F4, pero **no expone** las
+duraciones por clase de cita (`service_min`/`onsite_min`/`delivery_min`): siguen sin tool y
+sin campo en el panel, así que esta siembra es el único camino:
 
 ```bash
 sqlite3 "$MCP_DB_PATH" <<'SQL'
@@ -875,11 +877,13 @@ sostiene el test que se cita, no la corrida.
   cliente y `create_booking` completa `address` y coordenadas en `domicilio`/`delivery`
   cuando el request no las trae (§7). Antes de T7 la brecha estaba declarada como tal: la
   dirección viajaba **siempre** como argumento.
-- **El panel interno es F4: nada de esta demo es «desde el panel».** Las duraciones por
-  clase de cita (`service_min`/`onsite_min`/`delivery_min`) no tienen tool ni panel
-  todavía: se siembran por SQL con el DDL canónico, exactamente como las cuentas de F2 §0
-  (§0 de este guion). Cuando llegue F4, el formulario del panel escribe las mismas columnas
-  y la siembra por SQL queda sólo como bootstrap.
+- **Esta demo es de F3 y nada de ella es «desde el panel».** El panel interno existe desde
+  F4, pero las duraciones por clase de cita (`service_min`/`onsite_min`/`delivery_min`)
+  siguen sin tool **y sin campo en el panel**: se siembran por SQL con el DDL canónico,
+  exactamente como las cuentas de F2 §0 (§0 de este guion). La promesa de este párrafo —que
+  el formulario del panel escribiría esas columnas— **no se cumplió en F4**: el hueco queda
+  anotado en el backlog como `panel-does-not-edit-catalog-durations`, no resuelto por esta
+  corrección del texto.
 - **«Confirmá la dirección en texto» es comportamiento de Hermes, no de este repo.** Lo que
   la CRM hace con la ubicación es congelarla en la fila (`bookings.address`, `lat`, `lng`) y
   devolverla en cada lectura; la frase que confirma con el cliente la emite el agente. La

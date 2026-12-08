@@ -118,9 +118,9 @@ nunca son claves foráneas.)*
 | T4 | S2 | board de tickets filtrable por área/estado/asignado según visibilidad, con las acciones transicionar, comentar, tomar y asignar bajo la matriz de roles de L4 | inline | **cerrada** — S1 `c4c420e`, S2 `1350f25`, S3 `c3c04ce`, S4 `a09aee8`, S5 `9badeca`, S6a `4b89d98`, S6b `397ea37`, cierre L31 (#184), squash `8d739cc` (#185) |
 | T5 | S3 | editor de workflows: tipos/estados/transiciones/reglas con la validación íntegra de RF6 antes de guardar, reusando `usecase.WorkflowAdmin` | inline | **cerrada** — squash `84a1da7` (#189); slices y receipts en L35 |
 | T6 | S4 | settings del negocio: perfil y canales, catálogo, staff (roles, `is_bookable`, horarios), áreas y umbral de fidelización; incluye la retry-safety de `CreateArea` (backlog `R4-002`, `odd/tasks/backlog.md:47`) | inline | **cerrada** — squash `9ee49d5` (#191); nueve receipts y hallazgos en L36–L45 |
-| T7 | S8 | `merge_clients` desde el panel (Owner/Admin) con re-point transaccional de FKs, más el aviso de transferencia de identificadores que pide el advisory aceptado `R1-enabled-shadow` (`odd/tasks/backlog.md:39`) | inline | — |
-| T8 | S5 | reportes base de F4: dashboard operativo (abiertos y vencidos por tipo y área) y tendencia semanal (creados y cerrados por semana ISO en el huso del negocio), con la sonda del techo; el export CSV/JSON y las métricas de fidelización quedan en F5 (L55, issue #198) | inline | — |
-| T9 | S7 | docs (`docs/demo.md` §F4, `docs/pairing.md` con el `setup --create-owner` real) + DoD de F4 verificado end-to-end + cierre de la fase | inline | — |
+| T7 | S8 | `merge_clients` desde el panel (Owner/Admin) con re-point transaccional de FKs, más el aviso de transferencia de identificadores que pide el advisory aceptado `R1-enabled-shadow` (`odd/tasks/backlog.md:39`) | inline | **cerrada** — squash `7602101` (#195) |
+| T8 | S5 | reportes base de F4: dashboard operativo (abiertos y vencidos por tipo y área) y tendencia semanal (creados y cerrados por semana ISO en el huso del negocio), con la sonda del techo; el export CSV/JSON y las métricas de fidelización quedan en F5 (L55, issue #198) | inline | **cerrada** — squash `3a59859` (#199); detalles en L55–L61 |
+| T9 | S7 | docs (`docs/demo.md` §F4, `docs/pairing.md` con el `setup --create-owner` real) + DoD de F4 verificado end-to-end + cierre de la fase | inline | **cerrada** — squash `3097f84` (#203); detalles en L62 |
 
 ## Contrato — pantalla de acceso y handler (T2)
 
