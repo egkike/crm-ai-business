@@ -132,6 +132,10 @@ type reportsGroup struct {
 	// Label is the type or the area name verbatim, or reportsNoAreaLabel for the no-queue bucket.
 	Label string
 
+	// Count is the count as the port answered it, and the value the export of T4 writes: the number
+	// without its phrase, because a file is read by a spreadsheet and not by a person.
+	Count int
+
 	// Text is the count as the document reads it ("12 tickets abiertos"), never a bare number
 	// (design/system.md: a count carries its label).
 	Text string
@@ -274,6 +278,7 @@ func reportsGroups(groups []dto.DashboardGroup, one, many string) []reportsGroup
 		}
 		rows = append(rows, reportsGroup{
 			Label: label,
+			Count: group.Count,
 			Text:  reportsCountText(group.Count, one, many),
 		})
 	}

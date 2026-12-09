@@ -30,6 +30,10 @@
 
     <section class="board-tickets" aria-labelledby="recurring-title">
       <h2 class="board-section-title" id="recurring-title">Clientes recurrentes</h2>
+      <!-- El export de T4: el archivo de ESTA tabla, en los dos formatos. Los enlaces son literales
+           porque el slug es de la lista blanca del handler (export.go), y este reporte no lleva
+           ventana en el URL: su período es una constante del caso de uso. -->
+      <p class="card-meta">Exportar: <a href="/reportes/export?reporte=reincidentes&amp;formato=csv">CSV</a> · <a href="/reportes/export?reporte=reincidentes&amp;formato=json">JSON</a></p>
       <table class="board-table">
         <caption>Clientes con al menos dos contactos o dos turnos en la ventana, del que más turnos tiene al que menos.
           <strong>Tickets</strong> mide todo contacto (una consulta también es un ticket); <strong>turnos</strong> mide el uso del servicio.</caption>
@@ -67,6 +71,7 @@
 
     <section class="board-tickets" aria-labelledby="inactive-title">
       <h2 class="board-section-title" id="inactive-title">Clientes inactivos</h2>
+      <p class="card-meta">Exportar: <a href="/reportes/export?reporte=inactivos&amp;formato=csv">CSV</a> · <a href="/reportes/export?reporte=inactivos&amp;formato=json">JSON</a></p>
       <table class="board-table">
         <caption>Clientes sin actividad por más días que el umbral configurado en el perfil del negocio, del más antiguo al más reciente.
           El cliente se nombra por su identificador interno: la inactividad se deriva del historial completo y no de una fila de cliente.</caption>
@@ -99,6 +104,7 @@
 
     <section class="board-tickets" aria-labelledby="ranking-title">
       <h2 class="board-section-title" id="ranking-title">Ranking de consumo</h2>
+      <p class="card-meta">Exportar: <a href="/reportes/export?reporte=ranking&amp;formato=csv">CSV</a> · <a href="/reportes/export?reporte=ranking&amp;formato=json">JSON</a></p>
       <table class="board-table">
         <caption>Los clientes que más consumieron en la ventana, ordenados por turnos, después por tickets.
           <strong>Tickets</strong> mide todo contacto (una consulta también es un ticket); <strong>turnos</strong> mide el uso del servicio.</caption>
