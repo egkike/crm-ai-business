@@ -234,3 +234,120 @@ func TestSaveWorkflowConfigIsAtomic(t *testing.T) {
 		})
 	}
 }
+
+// createCollisionConfigs is the pair the collision tests use: two VALID configurations of the same
+// new type, where the second one would DROP a state and its transition. Sending the second one to a
+// type that already holds the first is exactly the damage the collision barrier exists to prevent —
+// a pipeline replaced by somebody who only meant to define a new type.
+func createCollisionConfigs(t *testing.T) (first, second domain.WorkflowConfig) {
+	t.Helper()
+
+	first = domain.WorkflowConfig{
+		TypeName:     "postventa",
+		InitialState: "abierto",
+		States:       []domain.StateConfig{{Name: "abierto"}, {Name: "cerrado"}},
+		Transitions: []domain.TransitionConfig{
+			{From: "abierto", To: "cerrado", MinRole: domain.TransitionRoleStaff},
+		},
+	}
+	second = domain.WorkflowConfig{
+		TypeName:     "postventa",
+		InitialState: "abierto",
+		States:       []domain.StateConfig{{Name: "abierto"}},
+	}
+	for name, cfg := range map[string]domain.WorkflowConfig{"primera": first, "segunda": second} {
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("la config %s del test no valida: %v", name, err)
+		}
+	}
+	return first, second
+}
+
+// TestCreateConfigCreatesATypeNoRowCarries pins the create-only write's happy path: the type did not
+// exist, so it is created with its whole workflow and answers created=true.
+func TestCreateConfigCreatesATypeNoRowCarries(t *testing.T) {
+	handle := openDB(t)
+	repo := newWorkflowConfigOf(t, handle)
+	first, _ := createCollisionConfigs(t)
+
+	created, err := repo.CreateConfig(context.Background(), first)
+	if err != nil {
+		t.Fatalf("CreateConfig() error inesperado: %v", err)
+	}
+	if !created {
+		t.Fatal("CreateConfig() created=false para un tipo que no existía")
+	}
+	if got := mustLoadConfig(t, repo, first.TypeName); !reflect.DeepEqual(got, first) {
+		t.Fatalf("config leída = %+v\nse esperaba %+v", got, first)
+	}
+}
+
+// TestCreateConfigRefusesATypeCreatedBetweenTheReadAndTheWrite pins the collision barrier where it
+// can actually hold: the WRITE.
+//
+// The steps are the panel's, in order and deterministically — the closest approximation to the race
+// that a single-threaded test can stage (the "other" write is performed between the read and this
+// one, instead of concurrently with it):
+//
+//  1. the discovery read a pre-write barrier trusts: the type is not configured yet;
+//  2. another tab (a second browser, a Hermes call) creates the same type in between;
+//  3. this request's create arrives with the same name and a configuration that would drop a state.
+//
+// The answer must be created=false with no error — a refusal, not a failure — and the pipeline the
+// other tab defined must still be there, intact. The barrier is the INSERT itself: ticket_types.name
+// is UNIQUE, so nothing between the read and the write can be silently replaced.
+func TestCreateConfigRefusesATypeCreatedBetweenTheReadAndTheWrite(t *testing.T) {
+	handle := openDB(t)
+	repo := newWorkflowConfigOf(t, handle)
+	ctx := context.Background()
+	first, second := createCollisionConfigs(t)
+
+	// 1. The read the pre-write barrier takes: no such type.
+	if _, found, err := repo.LoadConfig(ctx, first.TypeName); err != nil || found {
+		t.Fatalf("LoadConfig() antes del alta = found %v, error %v; se esperaba ausente", found, err)
+	}
+
+	// 2. The type gets created between the read and the write.
+	if created, err := repo.CreateConfig(ctx, first); err != nil || !created {
+		t.Fatalf("el alta intermedia = created %v, error %v; se esperaba creada", created, err)
+	}
+
+	// 3. The create that arrives late.
+	created, err := repo.CreateConfig(ctx, second)
+	if err != nil {
+		t.Fatalf("CreateConfig() de un tipo ya creado error inesperado: %v", err)
+	}
+	if created {
+		t.Fatal("CreateConfig() created=true para un tipo que ya existía: el rechazo volvió como alta")
+	}
+	if got := mustLoadConfig(t, repo, first.TypeName); !reflect.DeepEqual(got, first) {
+		t.Fatalf("la config del tipo existente quedó pisada:\nleída = %+v\nse esperaba = %+v", got, first)
+	}
+	if got := queryScalar(t, handle, `SELECT COUNT(*) FROM ticket_types WHERE name = ?`, first.TypeName); got != "1" {
+		t.Fatalf("filas del tipo = %s, se espera una sola", got)
+	}
+}
+
+// TestUpsertConfigReplacesWhatTheCreateRefuses is the DISCRIMINATING half of the pair above: the
+// create-or-replace write does replace a type created in between, which is why the barrier could not
+// stay a read before it. The two writes are not the same one renamed.
+func TestUpsertConfigReplacesWhatTheCreateRefuses(t *testing.T) {
+	repo := newWorkflowConfigOf(t, openDB(t))
+	ctx := context.Background()
+	first, second := createCollisionConfigs(t)
+
+	if created, err := repo.CreateConfig(ctx, first); err != nil || !created {
+		t.Fatalf("el alta = created %v, error %v; se esperaba creada", created, err)
+	}
+	created, err := repo.UpsertConfig(ctx, second)
+	if err != nil {
+		t.Fatalf("UpsertConfig() error inesperado: %v", err)
+	}
+	if created {
+		t.Fatal("UpsertConfig() created=true sobre un tipo existente")
+	}
+	got := mustLoadConfig(t, repo, second.TypeName)
+	if len(got.States) != len(second.States) || got.States[0].Name != second.States[0].Name || len(got.Transitions) != 0 {
+		t.Fatalf("UpsertConfig() no reemplazó la config:\nleída = %+v\nse esperaba = %+v", got, second)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/egkike/crm-ai-business/internal/domain"
 )
@@ -54,9 +55,10 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`
 INSERT INTO ticket_transitions (id, ticket_type_id, from_state, to_state, position, min_role, round_robin)
 VALUES (?, ?, ?, ?, ?, ?, ?)`
 
-	// insertTicketTypeConfig creates the type row of a config nobody configured yet
-	// (the Owner's create-or-replace save). name is UNIQUE, so a concurrent second
-	// create fails instead of producing two types of one name.
+	// insertTicketTypeConfig creates the type row of a config nobody configured yet.
+	// name is UNIQUE, and that constraint is a BARRIER and not a footnote: it is what makes
+	// the create-only write (CreateConfig) fail when the name was taken between the read and
+	// this INSERT, instead of replacing the pipeline somebody else just defined.
 	insertTicketTypeConfig = `
 INSERT INTO ticket_types (id, name, default_area_id, initial_state) VALUES (?, ?, ?, ?)`
 
@@ -260,6 +262,10 @@ func (r *WorkflowConfigRepo) SaveConfig(ctx context.Context, cfg domain.Workflow
 // configuration), in ONE transaction, so the create-or-replace keeps the aggregate
 // boundary SaveConfig states: all of the config or none of it.
 //
+// It is the admin save as create-or-replace, on purpose. A caller that must NOT replace an existing
+// type uses CreateConfig instead: the two writes differ in their BARRIER, not in the shape of what
+// they store.
+//
 // The type row is inserted first because the states and transitions reference it;
 // its id comes from the same helper the configuration rows use, because no caller
 // ever addresses a ticket type by id (types are keyed by name).
@@ -299,6 +305,70 @@ func (r *WorkflowConfigRepo) UpsertConfig(ctx context.Context, cfg domain.Workfl
 		return false, fmt.Errorf("repositorio del workflow: confirmar el guardado: %w", err)
 	}
 	return created, nil
+}
+
+// CreateConfig creates the ticket type cfg.TypeName together with its whole workflow, and answers
+// created=false — having written NOTHING — when a row already carries that name.
+//
+// This is the write behind the panel's NEW type form (RF6's ticket-type creation). Its barrier is
+// the INSERT itself. The create-or-replace write above has to resolve the type row first, so a type
+// created between that read and the write was silently replaced — the read-then-act race of backlog
+// row R1-create-collision-toctou, which no read the caller takes beforehand can close. Here there is
+// nothing to be stale: ticket_types.name is UNIQUE, so the INSERT either creates the type or fails,
+// and a failed INSERT rolls the whole transaction back — no type row, no states, no transitions.
+//
+// A name conflict is created=false with a nil error: it is the caller's business answer (the Owner
+// meant to define a new type and one already has that name), never a store failure.
+func (r *WorkflowConfigRepo) CreateConfig(ctx context.Context, cfg domain.WorkflowConfig) (bool, error) {
+	if cfg.TypeName == "" {
+		return false, errors.New("repositorio del workflow: no se puede crear un tipo sin nombre")
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("repositorio del workflow: abrir el alta: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	typeID, err := newConfigRowID()
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, insertTicketTypeConfig,
+		typeID, cfg.TypeName, nullText(cfg.DefaultAreaID), nullText(cfg.InitialState),
+	); err != nil {
+		if typeNameConflict(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("repositorio del workflow: crear el tipo %q: %w", cfg.TypeName, err)
+	}
+
+	if err := r.writeConfig(ctx, tx, typeID, cfg); err != nil {
+		return false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("repositorio del workflow: confirmar el alta: %w", err)
+	}
+	return true, nil
+}
+
+// typeNameConflict reports whether err is the UNIQUE violation of ticket_types.name, the one
+// conflict the pure INSERT of a new type can carry a business meaning for.
+//
+// Both halves of SQLite's phrasing are required, the way mapOwnerConstraint needs them: the
+// statement prefix first, because a bare column token is not evidence of a collision, and then the
+// column or the index that names it. A primary-key collision (the generated id) is NOT this case
+// and stays an internal error.
+func typeNameConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+	if !strings.Contains(text, sqliteUniqueMessage) {
+		return false
+	}
+	return strings.Contains(text, "ticket_types.name")
 }
 
 // writeConfig writes the type-level half of a config and then replaces its states

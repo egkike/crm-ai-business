@@ -90,6 +90,22 @@ func (f *fakeAdminWorkflows) UpsertConfig(_ context.Context, cfg domain.Workflow
 	return !existed, nil
 }
 
+// CreateConfig is the create-only write the administration port demands
+// (domain.WorkflowConfigAdminStore): a name already held answers created=false and changes nothing,
+// the way the adapter's pure INSERT on the UNIQUE name does. No tool of this surface creates a type
+// today, so nothing here calls it — but the double must answer the PORT the use cases are built on,
+// and the port is what makes that a compile-time requirement instead of a run-time assertion.
+func (f *fakeAdminWorkflows) CreateConfig(_ context.Context, cfg domain.WorkflowConfig) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, existed := f.configs[cfg.TypeName]; existed {
+		return false, nil
+	}
+	f.configs[cfg.TypeName] = cfg
+	f.upserts++
+	return true, nil
+}
+
 func (f *fakeAdminWorkflows) ListConfigs(context.Context) ([]domain.WorkflowConfig, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -69,6 +69,23 @@ type WorkflowConfigAdminStore interface {
 	// and the Owner's save may invent one.
 	UpsertConfig(ctx context.Context, cfg WorkflowConfig) (created bool, err error)
 
+	// CreateConfig creates the ticket type cfg.TypeName together with its whole
+	// workflow in ONE transaction, and answers created=false — writing NOTHING —
+	// when a row already carries that name.
+	//
+	// It is the create-ONLY write of the panel's NEW type form, and its whole point
+	// is the barrier: the name a caller must not replace is decided by the write, not
+	// by a read the caller takes beforehand. UpsertConfig has to resolve the type row
+	// first, so a type created between that read and the write is silently replaced
+	// (backlog row R1-create-collision-toctou); here there is nothing to be stale, and
+	// ticket_types.name is UNIQUE, so the INSERT either creates the type or fails.
+	//
+	// It belongs to THIS port rather than to a capability the application layer
+	// asserts at run time, because that is what makes the composition root prove an
+	// adapter has the write: a store that does not answer it fails to compile where
+	// it is wired, instead of answering a 500 on the first create.
+	CreateConfig(ctx context.Context, cfg WorkflowConfig) (created bool, err error)
+
 	// ListConfigs returns the workflow of every ticket type, ordered by type name.
 	// It is the read behind the type-discovery tool: the agent has to know which
 	// types the business configured before it can address one.

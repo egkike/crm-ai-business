@@ -63,6 +63,18 @@ func requireWorkflowReader(caller auth.Caller) error {
 		"tu rol no permite consultar la configuración de workflows del negocio.")
 }
 
+// CodeWorkflowTypeExists rejects a create whose name a ticket type already carries. It is born here,
+// beside the write that raises it, for the same reason the alert classes are: it is not a rejected
+// DOMAIN invariant of a configuration (the config itself is valid) but the collision of a CREATE —
+// the question of whether this name is free belongs to the store that owns the UNIQUE constraint.
+const CodeWorkflowTypeExists ErrorCode = "workflow_type_exists"
+
+// WorkflowTypeExistsSentenceFormat is the collision rejection of the NEW type form, as a format over
+// the type name. The panel formats this same text for the read it takes BEFORE the form opens, so a
+// person reads one sentence for one condition: this is the owner of the wording, and the panel's own
+// constant is the same text named once.
+const WorkflowTypeExistsSentenceFormat = "el tipo de ticket '%s' ya existe: abrilo desde el selector para editarlo, o elegí otro nombre para el tipo nuevo."
+
 // SaveWorkflowConfig is the RF6 configuration use case behind save_workflow_config.
 type SaveWorkflowConfig struct {
 	workflows domain.WorkflowConfigAdminStore
@@ -91,13 +103,64 @@ func NewSaveWorkflowConfig(
 	return &SaveWorkflowConfig{workflows: workflows, occupancy: occupancy, areas: areas}, nil
 }
 
-// Execute validates the whole config, resolves its default area and stores it.
+// Execute validates the whole config, resolves its default area and stores it — the
+// create-or-replace save of the MCP tools and of the panel's EDIT mode.
 //
 // The answer is the config the database holds (read back after the write), never an
 // echo of the input: what the Owner sees is what the engine will execute.
 func (uc *SaveWorkflowConfig) Execute(ctx context.Context, caller auth.Caller, input dto.WorkflowConfigInput) (dto.WorkflowConfigResult, error) {
-	if err := requireWorkflowOwner(caller); err != nil {
+	config, areaName, err := uc.prepare(ctx, caller, input)
+	if err != nil {
 		return dto.WorkflowConfigResult{}, err
+	}
+
+	created, err := uc.workflows.UpsertConfig(ctx, config)
+	if err != nil {
+		return dto.WorkflowConfigResult{}, fmt.Errorf("workflows: guardar la configuración del tipo %q: %w", config.TypeName, err)
+	}
+	return uc.stored(ctx, config, areaName, created)
+}
+
+// Create is the panel's NEW type save (S6): the same configuration, validated and resolved exactly
+// like an edit, written by the create-ONLY write instead of the create-or-replace one.
+//
+// This is where the collision barrier lives now (backlog row R1-create-collision-toctou). The panel
+// still refuses a name it can SEE already configured, because that answer belongs at the step where
+// the person typed the name; but a read the caller takes before saving cannot be the barrier, since a
+// type created between that read and the write would arrive here and be silently REPLACED — a whole
+// pipeline gone, by somebody who only meant to define a new type. The definitive barrier is the
+// UNIQUE name the store's INSERT hits, and its answer is the refusal below.
+//
+// Nothing is written when it refuses: the store's transaction rolls back, so the type, its states and
+// its transitions that somebody else defined are intact.
+//
+// The write is part of the administration PORT (domain.WorkflowConfigAdminStore.CreateConfig), not a
+// capability this use case asserts: a store that does not answer it does not compile where it is
+// wired, which is what turns "the adapter lost the create-only write" into a build failure instead of
+// a 500 on the first create.
+func (uc *SaveWorkflowConfig) Create(ctx context.Context, caller auth.Caller, input dto.WorkflowConfigInput) (dto.WorkflowConfigResult, error) {
+	config, areaName, err := uc.prepare(ctx, caller, input)
+	if err != nil {
+		return dto.WorkflowConfigResult{}, err
+	}
+
+	created, err := uc.workflows.CreateConfig(ctx, config)
+	if err != nil {
+		return dto.WorkflowConfigResult{}, fmt.Errorf("workflows: crear el tipo %q: %w", config.TypeName, err)
+	}
+	if !created {
+		return dto.WorkflowConfigResult{}, newSemanticError(CodeWorkflowTypeExists,
+			fmt.Sprintf(WorkflowTypeExistsSentenceFormat, config.TypeName))
+	}
+	return uc.stored(ctx, config, areaName, created)
+}
+
+// prepare is the part both writes share, in the order the criteria demand: the Owner
+// gate, the whole-config validation, the area resolution and the in-use-state rule.
+// It reads and writes nothing.
+func (uc *SaveWorkflowConfig) prepare(ctx context.Context, caller auth.Caller, input dto.WorkflowConfigInput) (domain.WorkflowConfig, string, error) {
+	if err := requireWorkflowOwner(caller); err != nil {
+		return domain.WorkflowConfig{}, "", err
 	}
 
 	config := workflowConfigFromInput(input)
@@ -107,26 +170,26 @@ func (uc *SaveWorkflowConfig) Execute(ctx context.Context, caller auth.Caller, i
 	// offending part; nothing has been written, so "nada queda parcialmente
 	// escrito" holds by construction.
 	if err := config.Validate(); err != nil {
-		return dto.WorkflowConfigResult{}, err
+		return domain.WorkflowConfig{}, "", err
 	}
 
 	// Step 3: the declaration names an area; the row is the application's problem.
 	areaID, areaName, err := resolveDefaultArea(ctx, uc.areas, strings.TrimSpace(input.DefaultAreaName))
 	if err != nil {
-		return dto.WorkflowConfigResult{}, err
+		return domain.WorkflowConfig{}, "", err
 	}
 	config.DefaultAreaID = areaID
 
 	// Step 4: rider R4-001.
 	if err := rejectStatesInUseDropped(ctx, uc.occupancy, config); err != nil {
-		return dto.WorkflowConfigResult{}, err
+		return domain.WorkflowConfig{}, "", err
 	}
+	return config, areaName, nil
+}
 
-	created, err := uc.workflows.UpsertConfig(ctx, config)
-	if err != nil {
-		return dto.WorkflowConfigResult{}, fmt.Errorf("workflows: guardar la configuración del tipo %q: %w", config.TypeName, err)
-	}
-
+// stored reads the configuration back and builds the answer. The result is what the database holds,
+// never an echo of the input: what the Owner sees is what the engine will execute.
+func (uc *SaveWorkflowConfig) stored(ctx context.Context, config domain.WorkflowConfig, areaName string, created bool) (dto.WorkflowConfigResult, error) {
 	stored, found, err := uc.workflows.LoadConfig(ctx, config.TypeName)
 	if err != nil {
 		return dto.WorkflowConfigResult{}, fmt.Errorf("workflows: leer la configuración guardada: %w", err)

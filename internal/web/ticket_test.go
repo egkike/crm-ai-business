@@ -253,52 +253,87 @@ func TestTicketDetailOffersAssignOnlyToTheOwnerAndTheAdmin(t *testing.T) {
 	}
 }
 
-// TestTicketDetailOfAnInvisibleTicketAnswersTheUseCaseSentence pins B2 at the document: the read
-// decides visibility, so a ticket this caller cannot see answers the use case's own sentence with
-// the status of a page that was found — no 500, no ticket facts, and nothing that would tell it
-// apart from a ticket that does not exist. A broken store is the ONLY 500.
-func TestTicketDetailOfAnInvisibleTicketAnswersTheUseCaseSentence(t *testing.T) {
-	const ticket = "11111111-1111-4111-8111-111111111111"
-	const sentence = "no existe un ticket con ese identificador."
+// TestTicketDetailOfAMissingOrInvisibleTicketAnswers404 pins the pair that makes the status mean
+// something, and the pair that keeps it from meaning TOO much:
+//
+//   - a ticket that does not exist is a 404, so a monitor, a cache or a proxy can tell "there is
+//     no such document" from "here it is" (the status this screen was missing);
+//   - a ticket that EXISTS but this caller cannot see answers byte for byte the same thing — same
+//     status, same body — because the use case resolves both with the listing's visibility rule
+//     (B2). A different status for the invisible one would turn the code into an existence oracle,
+//     which is exactly what the indistinguishability rule forbids.
+//
+// The pin is the STATUS CODE, never the sentence: the sentence is the use case's and may be
+// reworded without touching this contract. A broken store is the ONLY 500, and it is a third,
+// different answer on purpose.
+func TestTicketDetailOfAMissingOrInvisibleTicketAnswers404(t *testing.T) {
+	const (
+		sentence  = "no existe un ticket con ese identificador."
+		missing   = "22222222-2222-4222-8222-222222222222" // ninguna fila lo lleva
+		invisible = "11111111-1111-4111-8111-111111111111" // existe, fuera de la vista del caller
+	)
 
-	t.Run("invisible o inexistente", func(t *testing.T) {
-		board := panelBoardFakes()
-		board.Detail = &stubBoardDetail{err: rejection(sentence)}
-		panel := buildBoardPanel(t, signedIn(t), board)
+	cases := []struct {
+		name   string
+		ticket string
+	}{
+		{name: "no existe", ticket: missing},
+		{name: "existe y no se ve", ticket: invisible},
+	}
 
-		rec := get(panel, "/tickets/"+ticket, "127.0.0.1:3002", boardCookies())
+	bodies := make(map[string]string, len(cases))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			board := panelBoardFakes()
+			// The use case answers ONE rejection for both cases: that is the rule the panel
+			// inherits, and the double carries it verbatim.
+			board.Detail = &stubBoardDetail{err: rejection(sentence)}
+			panel := buildBoardPanel(t, signedIn(t), board)
 
-		if rec.Code != http.StatusOK {
-			t.Fatalf("el detalle de un ticket invisible = %d, se espera 200 (la sentencia del caso de uso)", rec.Code)
-		}
-		body := rec.Body.String()
-		if count := strings.Count(body, sentence); count != 1 {
-			t.Fatalf("la sentencia del caso de uso aparece %d veces, se espera una; el cuerpo es\n%s", count, body)
-		}
-		// Nothing about the ticket is rendered: no facts, no forms, no identifier.
-		for _, unwanted := range []string{ticket, `name="state"`, "/tomar", "/asignar"} {
-			if strings.Contains(body, unwanted) {
-				t.Fatalf("el detalle de un ticket invisible contiene %q, y no debería revelar nada; el cuerpo es\n%s", unwanted, body)
+			rec := get(panel, "/tickets/"+tc.ticket, "127.0.0.1:3002", boardCookies())
+
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("el detalle de un ticket que no se puede mostrar = %d, se espera 404", rec.Code)
 			}
-		}
-	})
+			body := rec.Body.String()
+			// Nothing about the ticket is rendered: no facts, no forms, no identifier.
+			for _, unwanted := range []string{tc.ticket, `name="state"`, "/tomar", "/asignar"} {
+				if strings.Contains(body, unwanted) {
+					t.Fatalf("el detalle de un ticket que no se puede mostrar contiene %q, y no debería revelar nada; el cuerpo es\n%s", unwanted, body)
+				}
+			}
+			bodies[tc.name] = body
+		})
+	}
 
-	t.Run("almacén roto", func(t *testing.T) {
-		board := panelBoardFakes()
-		board.Detail = &stubBoardDetail{err: errStubStore}
-		panel := buildBoardPanel(t, signedIn(t), board)
+	// The pair, and the whole point of the row: the two answers are the SAME answer. The CSRF
+	// token is the session's, so the suite's cookies make both documents byte-identical.
+	if got, want := bodies["no existe"], bodies["existe y no se ve"]; got != want {
+		t.Fatalf("el 404 de un ticket inexistente y el de uno invisible difieren:\nno existe:\n%s\ninvisible:\n%s", got, want)
+	}
+}
 
-		rec := get(panel, "/tickets/"+ticket, "127.0.0.1:3002", boardCookies())
+// TestTicketDetailOfABrokenStoreAnswers500 pins the ONLY third answer: a store that cannot answer
+// is the panel's generic 500, never a 404 and never the sentence of a missing ticket — the two are
+// never merged, in either direction.
+func TestTicketDetailOfABrokenStoreAnswers500(t *testing.T) {
+	const (
+		ticket   = "11111111-1111-4111-8111-111111111111"
+		sentence = "no existe un ticket con ese identificador."
+	)
 
-		// A store failure is NOT a missing ticket: it is the panel's generic 500, and it must be
-		// a different status from the invisible one — the two are never merged.
-		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("el detalle con el almacén roto = %d, se espera 500", rec.Code)
-		}
-		if strings.Contains(rec.Body.String(), sentence) {
-			t.Fatalf("el 500 repite la sentencia de un ticket inexistente; el cuerpo es\n%s", rec.Body.String())
-		}
-	})
+	board := panelBoardFakes()
+	board.Detail = &stubBoardDetail{err: errStubStore}
+	panel := buildBoardPanel(t, signedIn(t), board)
+
+	rec := get(panel, "/tickets/"+ticket, "127.0.0.1:3002", boardCookies())
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("el detalle con el almacén roto = %d, se espera 500", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), sentence) {
+		t.Fatalf("el 500 repite la sentencia de un ticket inexistente; el cuerpo es\n%s", rec.Body.String())
+	}
 }
 
 // TestTicketDetailRequiresASession pins B1's first column for the new document: without a session

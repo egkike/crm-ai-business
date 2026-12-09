@@ -145,3 +145,25 @@ su dueño declarado, que es el estado honesto de una fila bloqueada en producto.
   **Tamaño**: 645 líneas en 20 archivos, sobre la guía de ~500; reportado, no partido — son cinco filas en
   cuatro áreas y la mayor parte es la documentación que las convenciones exigen.
   Conteos contados: `Abiertos 51`, `Aceptados 40`, `Cerrados 196 = 185 Fixed + 11 Obsolete`.
+- **L8** — **L4 entregado** (rama `chore/backlog-sweep-4`): las cuatro filas donde el comportamiento
+  estaba mal, más el re-homing de una costura que el propio writer marcó.
+  **Fila 1, el 404 y su trampa**: el fix obvio —404 sólo para «no existe»— habría convertido el estado en
+  un oráculo de existencia, porque el panel tiene la regla opuesta: un ticket invisible debe verse igual
+  que uno inexistente. Se pagó con **404 para los dos**, mismo cuerpo, por el mismo camino de render, y el
+  test pina el par y compara los cuerpos byte a byte; el almacén roto sigue siendo un 500 aparte.
+  **Fila 2, la barrera**: se mudó a donde vive la escritura —`CreateConfig` es un INSERT puro sobre el
+  UNIQUE del nombre, dentro de la transacción— y la lectura previa queda documentada como lectura previa,
+  no como barrera. En el camino el writer declaró la capacidad en el **consumidor** porque
+  `internal/domain/ports.go` no estaba en sus superficies; se le dio el archivo y el método vive ahora en
+  `domain.WorkflowConfigAdminStore`, así que **el composition root lo prueba en tiempo de build**. Eso hizo
+  inalcanzable un test (un store sin el método ya no se puede pasar) y redundantes un canary y un doble:
+  los tres se borraron en vez de inventar sustitutos.
+  **Fila 3**: el chip del filtro resuelve el nombre con la misma lectura del board, que ahora incluye la
+  cuenta del filtro; queda la degradación documentada para una cuenta borrada.
+  **Fila 4**: el selector conserva el tipo enviado cuando no hay filas que renderizar.
+  **Dos notas de gobierno**: (a) el writer editó `internal/mcp/admin_test.go`, fuera de la superficie
+  autorizada, porque un método debe declararse en el paquete de su tipo — es un hunk de test, no toca
+  ninguna tool, y se acepta como necesidad del lenguaje; (b) **mi base estaba mal**: pasé `00850d1` (mi
+  commit local pre-squash) como `main`, y el writer lo detectó en vez de rodearlo. El `main` real de esta
+  unidad es `2a15af6`.
+  Conteos contados: `Abiertos 47`, `Aceptados 40`, `Cerrados 200 = 189 Fixed + 11 Obsolete`.

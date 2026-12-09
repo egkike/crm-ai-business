@@ -376,7 +376,12 @@ type boardChip struct {
 }
 
 // chips enumerates the active filters, in the order B3 declares them.
-func (f boardFilters) chips(areaNames map[string]string, viewerID string) []boardChip {
+//
+// areaNames and assigneeNames are what turns a filter's ID into what a person reads: both columns
+// are names on this page, and a chip is part of the page. An id neither read answered keeps the id
+// the filter already carried — the same honest degradation the columns apply to an account or an
+// area that no longer has a row.
+func (f boardFilters) chips(areaNames map[string]string, assigneeNames map[string]string, viewerID string) []boardChip {
 	chips := make([]boardChip, 0, 4)
 
 	without := func(mutate func(*boardFilters)) string {
@@ -397,19 +402,33 @@ func (f boardFilters) chips(areaNames map[string]string, viewerID string) []boar
 		chips = append(chips, boardChip{Label: "estado " + f.State, RemoveURL: without(func(b *boardFilters) { b.State = "" })})
 	}
 	if f.Assignee != "" {
-		label := "asignado a " + f.Assignee
-		switch f.Assignee {
-		case assigneeNone:
-			label = "sin asignar"
-		case viewerID:
-			label = "asignados a mí"
-		}
-		chips = append(chips, boardChip{Label: label, RemoveURL: without(func(b *boardFilters) { b.Assignee = "" })})
+		chips = append(chips, boardChip{
+			Label:     assigneeChipLabel(f.Assignee, assigneeNames, viewerID),
+			RemoveURL: without(func(b *boardFilters) { b.Assignee = "" }),
+		})
 	}
 	if f.IncludeClosed {
 		chips = append(chips, boardChip{Label: "incluye cerrados", RemoveURL: without(func(b *boardFilters) { b.IncludeClosed = false })})
 	}
 	return chips
+}
+
+// assigneeChipLabel is the assignee filter as a person reads it. The two IDENTIFIERS of the
+// unassigned pool and of the caller's own queue are not accounts and keep their own copy; any
+// other value is an account id, and the chip shows the person that account is. An id the name read
+// does not answer stays as the id — the same degradation the assignee column makes, and never a
+// blank chip that would hide which filter is active.
+func assigneeChipLabel(assignee string, assigneeNames map[string]string, viewerID string) string {
+	switch assignee {
+	case assigneeNone:
+		return "sin asignar"
+	case viewerID:
+		return "asignados a mí"
+	}
+	if name := assigneeNames[assignee]; name != "" {
+		return "asignado a " + name
+	}
+	return "asignado a " + assignee
 }
 
 // --- the view --------------------------------------------------------------
@@ -664,7 +683,22 @@ func (h *Handler) readBoard(ctx context.Context, caller auth.Caller, filters boa
 	// The assignee column is a NAME (the id only when the read answers no such account): a board that
 	// rendered UUIDs because this read failed would be showing a different board, exactly as the area
 	// column would.
-	assigneeNames, err := h.assigneeNames(ctx, result.Tickets)
+	//
+	// The FILTER is resolved by the same read, and that is the whole point: it is an account id too,
+	// and the account it names need not be on this page — a page past the last one, or a view with
+	// none of that person's tickets. Resolving only the visible assignees left the chip printing the
+	// raw id to a person (backlog row R3-assignee-filter-shows-uuid).
+	ids := make([]string, 0, len(result.Tickets)+1)
+	for _, ticket := range result.Tickets {
+		ids = append(ids, ticket.Ticket.AssignedTo)
+	}
+	// The two filters whose chip is NOT a name are not read either: the unassigned pool and the
+	// caller's own queue say "sin asignar" and "asignados a mí", so asking the store for them
+	// would be a read whose answer nothing renders.
+	if filters.Assignee != "" && filters.Assignee != assigneeNone && filters.Assignee != caller.ID {
+		ids = append(ids, filters.Assignee)
+	}
+	assigneeNames, err := h.accountNames(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -706,7 +740,7 @@ func (h *Handler) readBoard(ctx context.Context, caller auth.Caller, filters boa
 		PageCount: pageCount,
 		PrevURL:   prevURL,
 		NextURL:   nextURL,
-		Chips:     filters.chips(areaNames, caller.ID),
+		Chips:     filters.chips(areaNames, assigneeNames, caller.ID),
 		Areas:     options,
 		CanAssign: caller.Role.CanManageWorkflows(),
 	}, nil
@@ -720,30 +754,38 @@ func withPage(filters boardFilters, page int) string {
 }
 
 // assigneeNames resolves the display name of every account the given tickets name, ONE read per page
-// instead of one per row.
-//
-// The ids are deduplicated and the unassigned pool contributes none, so a page of tickets nobody took
-// asks the store nothing at all. An id the store does not answer stays absent from the map: the
-// template then renders the id the page already had, which is the honest degradation for an account
-// that was deleted after a ticket was assigned to it. A store failure is NOT degraded that way: it is
-// the board's read failing, and the panel answers its one 500 (S-C2's rule) instead of quietly
-// rendering UUIDs where names belong.
+// instead of one per row (accountNames holds the rules the read follows).
 func (h *Handler) assigneeNames(ctx context.Context, tickets []dto.TicketView) (map[string]string, error) {
 	ids := make([]string, 0, len(tickets))
-	seen := make(map[string]bool, len(tickets))
 	for _, ticket := range tickets {
-		id := ticket.Ticket.AssignedTo
+		ids = append(ids, ticket.Ticket.AssignedTo)
+	}
+	return h.accountNames(ctx, ids)
+}
+
+// accountNames resolves the display name of the given accounts with ONE read.
+//
+// The ids are deduplicated and the unassigned pool contributes none, so a page of tickets nobody
+// took asks the store nothing at all. An id the store does not answer stays absent from the map: the
+// template then renders the id the page already had, which is the honest degradation for an account
+// that was deleted after a ticket was assigned to it. A store failure is NOT degraded that way: it
+// is the board's read failing, and the panel answers its one 500 (S-C2's rule) instead of quietly
+// rendering UUIDs where names belong.
+func (h *Handler) accountNames(ctx context.Context, ids []string) (map[string]string, error) {
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
 		if id == "" || seen[id] {
 			continue
 		}
 		seen[id] = true
-		ids = append(ids, id)
+		unique = append(unique, id)
 	}
-	if len(ids) == 0 {
+	if len(unique) == 0 {
 		return map[string]string{}, nil
 	}
 
-	names, err := h.deps.Board.AssigneeNames.AccountDisplayNames(ctx, ids)
+	names, err := h.deps.Board.AssigneeNames.AccountDisplayNames(ctx, unique)
 	if err != nil {
 		return nil, fmt.Errorf("panel: resolver el nombre de las cuentas asignadas: %w", err)
 	}
@@ -787,8 +829,16 @@ func (h *Handler) panelCaller(ctx context.Context, session sessionState) (auth.C
 //
 // The authorization and the visibility are the USE CASE's (B2): the detail resolves the ticket
 // with the LISTING's rule, so a ticket the caller cannot see answers the use case's not-found
-// sentence. That sentence is rendered with the status of a page that was found — never a 500, and
-// never a code that would tell an invisible ticket apart from one that does not exist.
+// sentence.
+//
+// That rejection is a 404, and it is the SAME 404 for the ticket that does not exist and for the
+// one that exists and cannot be seen. The two halves are one decision: the status has to mean
+// something to a monitor, a cache or a proxy — "there is no such document" — so a screen that
+// answers 200 with a notice leaves them unable to tell it from a page that was found; and it has
+// to mean the SAME thing for both cases, because a different code for the invisible one would turn
+// the status into an existence oracle, which is exactly what B2's indistinguishability forbids.
+// The body is identical too, so nothing but the status distinguishes them from each other, and the
+// status distinguishes neither. A broken store is the only 500.
 func (h *Handler) renderTicket(w http.ResponseWriter, r *http.Request, caller auth.Caller, ticketID string) {
 	filters := boardFiltersFromQuery(r.URL.Query())
 
@@ -802,7 +852,10 @@ func (h *Handler) renderTicket(w http.ResponseWriter, r *http.Request, caller au
 			h.renderError(w, http.StatusInternalServerError, msgInternal)
 			return
 		}
-		h.renderTicketPage(w, r, &ticketView{Filters: filters, Notice: semantic.Message()})
+		// The only semantic rejections this read can answer are "no visible ticket carries that
+		// id" and "no id at all" — the second one unreachable through this route, whose wildcard
+		// names a non-empty segment. Both mean the same thing here: there is no document to show.
+		h.renderTicketPage(w, r, &ticketView{Filters: filters, Notice: semantic.Message()}, http.StatusNotFound)
 		return
 	}
 
@@ -824,7 +877,7 @@ func (h *Handler) renderTicket(w http.ResponseWriter, r *http.Request, caller au
 		return
 	}
 
-	h.renderTicketPage(w, r, newTicketView(detail, areas, assigneeNames, caller, filters))
+	h.renderTicketPage(w, r, newTicketView(detail, areas, assigneeNames, caller, filters), http.StatusOK)
 }
 
 // newTicketView assembles the document from the one-ticket read. It decides nothing: the
@@ -860,9 +913,14 @@ func newTicketView(detail dto.BoardTicketDetail, areas []domain.Area, assigneeNa
 	}
 }
 
-// renderTicketPage renders one already-assembled ticket. It carries the CSRF token every one of
-// its forms repeats (C6) and the filters of the board view it was opened from (B1).
-func (h *Handler) renderTicketPage(w http.ResponseWriter, r *http.Request, view *ticketView) {
+// renderTicketPage renders one already-assembled ticket with the given status. It carries the CSRF
+// token every one of its forms repeats (C6) and the filters of the board view it was opened from
+// (B1).
+//
+// The status is a parameter because the same document answers a found ticket (200) and one that
+// cannot be shown (404): the NOTICE is the only difference, and rendering it through this one path
+// is what guarantees the two answers cannot drift apart.
+func (h *Handler) renderTicketPage(w http.ResponseWriter, r *http.Request, view *ticketView, status int) {
 	csrfValue, err := h.ensureCSRF(w, r)
 	if err != nil {
 		log.Printf("panel: no se pudo emitir el token CSRF del ticket: %v", err)
@@ -870,7 +928,7 @@ func (h *Handler) renderTicketPage(w http.ResponseWriter, r *http.Request, view 
 		return
 	}
 
-	h.render(w, http.StatusOK, templateTicket, pageData{
+	h.render(w, status, templateTicket, pageData{
 		Stylesheet: h.stylesheetURL(),
 		CSRF:       csrfValue,
 		Ticket:     view,
