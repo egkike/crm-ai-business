@@ -155,6 +155,7 @@ func buildReportsPanel(t *testing.T, dashboard *fakeDashboard, role auth.Role) *
 		Settings: panelSettingsFakes(),
 		Clients:  panelClientsFakes(),
 		Reports:  &ReportsDependencies{Dashboard: dashboard},
+		Loyalty:  panelLoyaltyFakes(),
 	})
 }
 

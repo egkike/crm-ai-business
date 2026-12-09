@@ -170,6 +170,7 @@ func buildWorkflowPanelWithStanding(t *testing.T, sessions *stubSessions, workfl
 		Settings: panelSettingsFakes(),
 		Clients:  panelClientsFakes(),
 		Reports:  panelReportsFakes(),
+		Loyalty:  panelLoyaltyFakes(),
 	})
 }
 
@@ -1608,6 +1609,7 @@ func TestNewHandlerRefusesAnIncompleteWorkflowSurface(t *testing.T) {
 				Settings: panelSettingsFakes(),
 				Clients:  panelClientsFakes(),
 				Reports:  panelReportsFakes(),
+				Loyalty:  panelLoyaltyFakes(),
 			})
 			if err == nil {
 				t.Fatal("NewHandler() = nil error, se espera el rechazo fail-closed")
@@ -1625,6 +1627,7 @@ func TestNewHandlerRefusesAnIncompleteWorkflowSurface(t *testing.T) {
 			Settings: panelSettingsFakes(),
 			Clients:  panelClientsFakes(),
 			Reports:  panelReportsFakes(),
+			Loyalty:  panelLoyaltyFakes(),
 		})
 		if err == nil {
 			t.Fatal("NewHandler() = nil error, se espera el rechazo de un panel sin editor de workflows")

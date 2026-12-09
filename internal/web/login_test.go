@@ -97,6 +97,7 @@ func buildPanelWith(t *testing.T, sessions *stubSessions, login LoginAuthenticat
 		Settings: panelSettingsFakes(),
 		Clients:  panelClientsFakes(),
 		Reports:  panelReportsFakes(),
+		Loyalty:  panelLoyaltyFakes(),
 	})
 }
 
@@ -238,6 +239,7 @@ func TestLoginPostRotationFailureKeepsTheResponseAtomic(t *testing.T) {
 		Settings: panelSettingsFakes(),
 		Clients:  panelClientsFakes(),
 		Reports:  panelReportsFakes(),
+		Loyalty:  panelLoyaltyFakes(),
 		MintCSRF: func() (string, error) { return "", errors.New("sin entropía") },
 	})
 	logs := captureLog(t)

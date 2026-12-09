@@ -12,8 +12,9 @@
 // the two writes that create and edit an account), the schedules and profile screens of the same
 // surface (`/settings/horarios`, `/settings/perfil`) and the clients screen (`/settings/clientes`:
 // the merge of two duplicate rows), which are the settings screens the slices add here, plus the
-// operational dashboard (pathReports) of RF17's F4 half: one read-only document with the counts of
-// open and overdue tickets and the weekly trend.
+// operational dashboard (pathReports) of RF17's F4 half — one read-only document with the counts of
+// open and overdue tickets and the weekly trend — and, from F5 on, the loyalty report
+// (pathLoyaltyReports): recurrence, inactive clients and the ranking of consumption.
 //
 // The use cases those verbs need are wired at composition (C8 item 7): a missing dependency
 // must refuse to start with a Spanish message, never panic on the first form submission.
@@ -153,6 +154,14 @@ type Dependencies struct {
 	// of Dependencies. Required like the rest, for the same reason.
 	Reports *ReportsDependencies
 
+	// Loyalty is the loyalty report (F5 T2/T3 of odd/tasks/loyalty-alerts.md, RF12): the recurrence
+	// table, the inactive clients and the ranking of consumption, with the two measures decision L7
+	// declares. It is a surface of its own and not a field of Reports — a second document, with its own
+	// route, its own use case and its own two ports — and it is required like every other one: a panel
+	// that cannot serve a screen its own navigation offers is composed wrong, and it is refused at
+	// startup instead of answering a Spanish 404 there.
+	Loyalty *LoyaltyDependencies
+
 	// MintCSRF mints the token that ROTATES the double-submit after an authenticated login
 	// (C6). It is an injectable seam, not a configuration knob: crypto/rand cannot be asked to
 	// fail, and the failure of exactly this mint is the one that must be provable — the
@@ -204,6 +213,8 @@ func NewHandler(deps Dependencies) (*Handler, error) {
 		return nil, errors.New("panel web: se requieren los casos de uso de la pantalla de clientes")
 	case deps.Reports == nil:
 		return nil, errors.New("panel web: se requieren los casos de uso del tablero operativo")
+	case deps.Loyalty == nil:
+		return nil, errors.New("panel web: se requieren los casos de uso del reporte de fidelización")
 	}
 	if err := deps.Board.validate(); err != nil {
 		return nil, err
@@ -218,6 +229,9 @@ func NewHandler(deps Dependencies) (*Handler, error) {
 		return nil, err
 	}
 	if err := deps.Reports.validate(); err != nil {
+		return nil, err
+	}
+	if err := deps.Loyalty.validate(); err != nil {
 		return nil, err
 	}
 
@@ -303,6 +317,12 @@ func (h *Handler) routes() *http.ServeMux {
 	// which is where every document of this panel decides its methods), the session is required like
 	// on any other document, and the role rule is the use case's OWN sentence rendered verbatim.
 	mux.Handle(pathReports, h.withSession(h.handleReports))
+
+	// T3's loyalty report: ONE GET and nothing else, mounted beside the dashboard it belongs with — the
+	// same session requirement, the same GET-only rule checked inside the handler, and the same verbatim
+	// rendering of the use case's own sentences. Its window is a declared constant of the application
+	// layer, so this route reads no query parameter at all.
+	mux.Handle(pathLoyaltyReports, h.withSession(h.handleLoyaltyReports))
 
 	mux.Handle("/", h.withSession(h.handleDocument))
 	return mux
@@ -484,6 +504,11 @@ type pageData struct {
 	// trend of every week of the window, the zone the weeks were cut in and the instant of the read —
 	// or the sentence of a read that was refused. It is nil for every other document.
 	Reports *reportsView
+
+	// Loyalty is the state of the loyalty report (F5 T2/T3): the recurrence table, the inactive
+	// clients, the ranking of consumption with its two measures, the window and the instant of the read
+	// — or the sentence of a read that was refused. It is nil for every other document.
+	Loyalty *loyaltyView
 
 	// EmailError and PasswordError are the FIELD-level refusals of C3: a shape rejection
 	// rendered next to the input that produced it, so the person knows which one to fix

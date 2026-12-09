@@ -21,8 +21,9 @@ var templateFiles embed.FS
 // The documents of the panel: the login, the board of tickets (B1: `/` IS the board, from F4
 // T4 on), the single-ticket document (T5's S4), the workflow editor's read side (T5), the
 // business settings screens (T6's S1 catalog, S2 areas, S3a/S3b team, S4 schedules and S5 profile),
-// the clients screen (T7's merge of two duplicate rows) and the operational dashboard (T8's read
-// side: the counts of open and overdue tickets and the weekly trend).
+// the clients screen (T7's merge of two duplicate rows), the operational dashboard (T8's read
+// side: the counts of open and overdue tickets and the weekly trend) and the loyalty report (F5
+// T2/T3: recurrence, inactive clients and the ranking of consumption with its two measures).
 // The rest of the panel's screens add their own template to the same directory and one entry here.
 const (
 	templateLogin             = "login.html"
@@ -36,6 +37,7 @@ const (
 	templateSettingsProfile   = "settings-profile.html"
 	templateSettingsClients   = "clients-merge.html"
 	templateDashboard         = "dashboard.html"
+	templateLoyalty           = "loyalty.html"
 	templateError             = "error.html"
 )
 
