@@ -204,6 +204,16 @@ const (
 	loyaltyRawEmail = "duenia.del.local@example.com"
 )
 
+// loyaltyInactiveID and loyaltyInactiveRawPhone are the pair the INACTIVE section must name the
+// client by: the composed person (name plus masked identifier), never the internal UUID. The id is
+// the real defect's shape — the same string the CSV of `inactivos` used to answer — so a template
+// that falls back to it cannot pass by accident.
+const (
+	loyaltyInactiveID       = "450dd7b0-36e9-4b3b-9617-b06d38f2d337"
+	loyaltyInactiveRawPhone = "+5491100020002"
+	loyaltyInactiveName     = "Cliente Demo"
+)
+
 // scriptedLoyalty is the carrier this suite renders: two recurrence rows, one inactive client and
 // two ranking rows, with the identifiers already masked — the shape the use case delivers.
 func scriptedLoyalty() *fakeLoyaltyReport {
@@ -217,7 +227,12 @@ func scriptedLoyalty() *fakeLoyaltyReport {
 				{ClientID: "cliente-2", DisplayName: "cliente sin nombre", Identifier: auth.MaskIdentifier(loyaltyRawEmail), Tickets: 2, Bookings: 0},
 			},
 			Inactive: []usecase.LoyaltyInactive{
-				{ClientID: "cliente-3", ActivityAt: "2026-01-05T10:00:00.000Z"},
+				{
+					ClientID:    loyaltyInactiveID,
+					DisplayName: loyaltyInactiveName,
+					Identifier:  auth.MaskIdentifier(loyaltyInactiveRawPhone),
+					ActivityAt:  "2026-01-05T10:00:00.000Z",
+				},
 			},
 			TopConsumers: []usecase.LoyaltyClient{
 				{ClientID: "cliente-1", DisplayName: "Ana", Identifier: auth.MaskIdentifier(loyaltyRawPhone), Tickets: 3, Bookings: 2},
@@ -301,6 +316,31 @@ func TestLoyaltyDocumentNeverPrintsARawIdentifier(t *testing.T) {
 		if strings.Contains(body, raw) {
 			t.Fatalf("el documento filtró el identificador crudo %q; el cuerpo es\n%s", raw, body)
 		}
+	}
+}
+
+// TestLoyaltyDocumentNamesTheInactiveClientByItsPerson is the defect of F5 T6 pinned end to end: the
+// inactive section used to print the client's internal UUID while every other table showed the
+// person. The document now carries the display name and the MASKED identifier, and the bare UUID is
+// nowhere in the body — an id is not something a person can recognize, and it is what the CSV of
+// `inactivos` used to answer.
+func TestLoyaltyDocumentNamesTheInactiveClientByItsPerson(t *testing.T) {
+	panel := buildLoyaltyPanel(t, scriptedLoyalty(), auth.RoleOwner)
+
+	rec := get(panel, pathLoyaltyReports, "127.0.0.1:3002", boardCookies())
+
+	body := rec.Body.String()
+	if strings.Contains(body, loyaltyInactiveID) {
+		t.Fatalf("el documento sigue nombrando al inactivo por su UUID interno %q; el cuerpo es\n%s", loyaltyInactiveID, body)
+	}
+	for _, want := range []string{loyaltyInactiveName, auth.MaskIdentifier(loyaltyInactiveRawPhone)} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("la sección de inactivos no muestra %q; el cuerpo es\n%s", want, body)
+		}
+	}
+	// El identificador llega enmascarado del caso de uso: el crudo no puede estar en el documento.
+	if strings.Contains(body, loyaltyInactiveRawPhone) {
+		t.Fatalf("la sección de inactivos filtró el identificador crudo %q; el cuerpo es\n%s", loyaltyInactiveRawPhone, body)
 	}
 }
 

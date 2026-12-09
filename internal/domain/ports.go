@@ -509,6 +509,24 @@ type InactiveClient struct {
 	// ClientID is the internal UUID of the client.
 	ClientID string
 
+	// DisplayName is the client's stored name, verbatim. The EMPTY string is
+	// meaningful — the schema defaults it to '' for a client that arrived through a
+	// channel that carried no name — and the screen is the layer that decides what an
+	// unnamed client reads as.
+	DisplayName string
+
+	// Identifier is the client's RAW stored natural identifier, exactly as
+	// ClientActivity.Identifier is: the phone, or the e-mail when the row has no
+	// phone. Masking is the application layer's job (auth.MaskIdentifier), never the
+	// adapter's — a store that masked would make the raw value unavailable to any
+	// other reader, and one that formatted would turn a PII convention into a
+	// persistence contract.
+	//
+	// The reminder does not need it (its dedupe key is the pair below); it travels
+	// because the loyalty report names a client by its person, and that report reads
+	// this same port instead of deriving "inactivity" a second time.
+	Identifier string
+
 	// ActivityAt is the DERIVED activity instant, in the schema's layout (ISO-8601
 	// UTC, milliseconds, trailing Z). It is part of the alert's dedupe key, so it is
 	// compared as a string against the stored payload and never reformatted.

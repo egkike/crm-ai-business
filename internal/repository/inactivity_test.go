@@ -66,6 +66,20 @@ func seedInactivityClient(t *testing.T, handle *sql.DB, id, createdAt, absorbedB
 	}
 }
 
+// seedInactivityLabeledClient inserts one clients row with the exact identities the
+// report reads: its phone, its e-mail (nullable) and its stored display name. The
+// label projection is what this fixture exists for, so nothing here is derived.
+func seedInactivityLabeledClient(t *testing.T, handle *sql.DB, id, phone, email, name, createdAt, absorbedBy string) {
+	t.Helper()
+	if _, err := handle.Exec(
+		`INSERT INTO clients (id, phone, email, display_name, created_at, updated_at, merged_into)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		id, nullable(phone), nullable(email), name, createdAt, createdAt, nullable(absorbedBy),
+	); err != nil {
+		t.Fatalf("sembrar el cliente etiquetado %s: %v", id, err)
+	}
+}
+
 // seedInactivityTicket inserts one ticket of the seeded 'consulta' type, so the
 // ticket half of the derivation can be built with the instants the test chooses.
 func seedInactivityTicket(t *testing.T, handle *sql.DB, id, clientID, createdAt, updatedAt string) {
@@ -237,6 +251,56 @@ func TestInactivityScanExcludesMergedClients(t *testing.T) {
 	}
 	if len(clients) != 1 || clients[0].ClientID != uuid(1) {
 		t.Fatalf("inactivos = %v, el absorbido (%s) no puede producir recordatorio", activityPairs(clients), uuid(2))
+	}
+}
+
+// labelPairs renders the scan as the ordered "client=name|identifier" list, so a
+// failure shows which label travelled with which candidate.
+func labelPairs(clients []domain.InactiveClient) []string {
+	pairs := make([]string, 0, len(clients))
+	for _, client := range clients {
+		pairs = append(pairs, client.ClientID+"="+client.DisplayName+"|"+client.Identifier)
+	}
+	return pairs
+}
+
+// TestInactivityScanProjectsTheClientLabel pins the label the loyalty report names a
+// client by (F5 T6): the scan carries the stored display name and the RAW natural
+// identifier — the phone, or the e-mail when the row has no phone — because masking
+// is the application layer's job and never the adapter's.
+//
+// The absorbed client is seeded NEXT to a labelled one on purpose: the projection is
+// a column more in a statement whose soft-merge exclusion must not move.
+func TestInactivityScanProjectsTheClientLabel(t *testing.T) {
+	fixture := newInactivityFixture(t)
+	ctx := context.Background()
+
+	// A client with both identifiers: the phone is the one the section names it by.
+	seedInactivityLabeledClient(t, fixture.handle, uuid(1), "+5491100020001", "ana@negocio.example",
+		"Ana Demo", "2026-01-01T00:00:00.000Z", "")
+	// A client that arrived through a channel that carried no name and no phone.
+	seedInactivityLabeledClient(t, fixture.handle, uuid(2), "", "bruno@negocio.example",
+		"", "2026-01-02T00:00:00.000Z", "")
+	// The absorbed row: no reminder, and therefore no label either.
+	seedInactivityLabeledClient(t, fixture.handle, uuid(3), "+5491100020003", "",
+		"Absorbido", "2026-01-03T00:00:00.000Z", uuid(1))
+
+	clients, err := fixture.repo.ListInactiveClients(ctx, inactivityCutoff)
+	if err != nil {
+		t.Fatalf("ListInactiveClients() error inesperado: %v", err)
+	}
+
+	want := []string{
+		uuid(1) + "=Ana Demo|+5491100020001",
+		uuid(2) + "=|bruno@negocio.example",
+	}
+	if got := labelPairs(clients); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("etiquetas = %v, se esperaban %v", got, want)
+	}
+	for _, client := range clients {
+		if client.ClientID == uuid(3) {
+			t.Fatal("el cliente absorbido produjo una etiqueta: el barrido no puede nombrar a quien no resuelve")
+		}
 	}
 }
 

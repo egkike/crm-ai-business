@@ -328,6 +328,61 @@ func TestLoyaltyReportsFindTheInactiveClientsWithTheConfiguredCutoff(t *testing.
 	}
 }
 
+// TestLoyaltyReportsMaskTheInactiveIdentifier pins the same PII rule for the THIRD table: the
+// inactive section names the client by its person, so the carrier receives the MASKED identifier
+// and never the raw phone or address the store answered, and a row with neither name nor
+// identifier falls back to the product's Spanish label instead of an empty cell.
+func TestLoyaltyReportsMaskTheInactiveIdentifier(t *testing.T) {
+	days := 30
+	fixture := newLoyaltyFixture(t, loyaltyNow, &days)
+
+	const (
+		rawPhone = "+5491145678901"
+		rawEmail = "duenia.del.local@example.com"
+	)
+	fixture.inactivity.clients = []domain.InactiveClient{
+		{ClientID: dashboardClientID, DisplayName: "Ana", Identifier: rawPhone, ActivityAt: "2026-01-05T10:00:00.000Z"},
+		{ClientID: dashboardStaffID, DisplayName: "", Identifier: rawEmail, ActivityAt: "2026-01-06T10:00:00.000Z"},
+		{ClientID: dashboardOwnerID, DisplayName: "", Identifier: "", ActivityAt: "2026-01-07T10:00:00.000Z"},
+	}
+
+	report, err := fixture.uc.Execute(context.Background(), loyaltyOwner())
+	if err != nil {
+		t.Fatalf("Execute() error inesperado: %v", err)
+	}
+
+	// The three rows as "name|identifier": the mask in the second field is the assertion, and the
+	// third row has neither datum and therefore reads with the label the other two tables use.
+	cells := make([]string, 0, len(report.Inactive))
+	for _, row := range report.Inactive {
+		cells = append(cells, row.DisplayName+"|"+row.Identifier)
+	}
+	want := []string{
+		"Ana|" + auth.MaskIdentifier(rawPhone),
+		loyaltyUnnamed + "|" + auth.MaskIdentifier(rawEmail),
+		loyaltyUnnamed + "|",
+	}
+	if !reflect.DeepEqual(cells, want) {
+		t.Fatalf("inactivos = %v, se esperaba %v", cells, want)
+	}
+
+	// The raw values are absent from EVERYTHING the carrier renders.
+	rendered := strings.Join(cells, "\n")
+	for _, raw := range []string{rawPhone, rawEmail, "duenia.del.local"} {
+		if strings.Contains(rendered, raw) {
+			t.Fatalf("el identificador crudo %q llegó a la vista: %v", raw, rendered)
+		}
+	}
+
+	// The instants the section was judged by travel untouched: masking a label cannot move a fact
+	// that is part of the reminder's key.
+	for i, want := range []string{"2026-01-05T10:00:00.000Z", "2026-01-06T10:00:00.000Z", "2026-01-07T10:00:00.000Z"} {
+		if got := report.Inactive[i].ActivityAt; got != want {
+			t.Fatalf("el instante de la fila %d = %q, se esperaba %q", i, got, want)
+		}
+	}
+}
+
 // TestLoyaltyReportsAskForTheWindowTheClockDictates pins the window contract, which is the
 // dashboard's rule applied to the loyalty reads: it CLOSES at the Monday of the week of `now` and
 // runs BACKWARDS from it, so the last week is the current one; and the whole screen costs ONE

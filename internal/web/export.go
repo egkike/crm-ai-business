@@ -237,8 +237,10 @@ type exportClientRow struct {
 
 // exportInactiveRow is one row of the inactive section.
 type exportInactiveRow struct {
-	// Client is the internal UUID the section names the client by: inactivity is derived from the whole
-	// history, and that read answers no natural identifier.
+	// Client is the person, composed exactly as the ranking composes it: the display name and the
+	// MASKED identifier in one cell (see exportClientCell). The internal UUID is not in the file — it
+	// is the value this export used to answer, and it is not something the person reading the
+	// spreadsheet can recognize.
 	Client string `json:"client"`
 	// ActivityAt is the derived last-activity instant, in the stored layout.
 	ActivityAt string `json:"activity_at"`
@@ -447,7 +449,7 @@ func exportClientsTable(instant string, clients []loyaltyRow) (exportTable, erro
 	table := exportTable{generatedAt: instant, header: header, rows: make([][]string, 0, len(clients))}
 	objects := make([]exportClientRow, 0, len(clients))
 	for _, client := range clients {
-		name := exportClientCell(client)
+		name := exportClientCell(client.DisplayName, client.Identifier)
 		table.rows = append(table.rows, []string{
 			name,
 			strconv.Itoa(client.Tickets),
@@ -481,8 +483,11 @@ func exportInactiveTable(instant string, view *loyaltyView) (exportTable, error)
 	table := exportTable{generatedAt: instant, header: header, rows: make([][]string, 0, len(view.Inactive))}
 	objects := make([]exportInactiveRow, 0, len(view.Inactive))
 	for _, client := range view.Inactive {
-		table.rows = append(table.rows, []string{client.ClientID, client.ActivityAt})
-		objects = append(objects, exportInactiveRow{Client: client.ClientID, ActivityAt: client.ActivityAt})
+		// The SAME composition the two client tables use: the section names a person, and a second
+		// helper would be a second shape of one cell the document also draws.
+		name := exportClientCell(client.DisplayName, client.Identifier)
+		table.rows = append(table.rows, []string{name, client.ActivityAt})
+		objects = append(objects, exportInactiveRow{Client: name, ActivityAt: client.ActivityAt})
 	}
 	payload, err := json.Marshal(objects)
 	if err != nil {
@@ -495,17 +500,19 @@ func exportInactiveTable(instant string, view *loyaltyView) (exportTable, error)
 // exportClientCell names a client the way its table names it: the display name and the MASKED identifier
 // in one cell.
 //
-// The document's table draws them together in the "Cliente" column (the name, and the identifier in the
+// The document's tables draw them together in the "Cliente" column (the name, and the identifier in the
 // card's meta line below it), so the file carries the same cell: one more column — "Identificador" —
-// would be a column the table does not show. The value already comes masked from the use case; here it is
-// only composed.
-func exportClientCell(client loyaltyRow) string {
-	if client.Identifier == "" {
+// would be a column the tables do not show. It takes the two fields instead of a row because the
+// recurrence table, the ranking AND the inactive section all name a client this way, and three callers
+// of one shape are what keeps the three files from drifting. The value already comes masked from the use
+// case; here it is only composed.
+func exportClientCell(displayName, identifier string) string {
+	if identifier == "" {
 		// The use case masks the stored identifier, and a client who arrived through a channel with no
 		// identifier has none: empty parentheses would claim a datum that does not exist.
-		return client.DisplayName
+		return displayName
 	}
-	return fmt.Sprintf("%s (%s)", client.DisplayName, client.Identifier)
+	return fmt.Sprintf("%s (%s)", displayName, identifier)
 }
 
 // encodeExport encodes the table in the requested format.

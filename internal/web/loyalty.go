@@ -119,13 +119,17 @@ type loyaltyRow struct {
 	BookingsText string
 }
 
-// loyaltyInactiveRow is one row of the inactive section: the client the reminder rule would reach and
-// the derived instant it was judged by.
+// loyaltyInactiveRow is one row of the inactive section: the person the reminder rule would reach,
+// the identifier it is told apart by, and the derived instant it was judged by.
 type loyaltyInactiveRow struct {
-	// ClientID is the internal UUID. The inactivity read is a history aggregate and answers no natural
-	// identifier (domain.InactivityStore), so this section names a client by its id — and prints no
-	// identifier at all, which is the one section of the document with no PII in it.
-	ClientID string
+	// DisplayName is the client's name, or the use case's Spanish label for a client whose row holds
+	// none. It is never empty.
+	DisplayName string
+
+	// Identifier is the MASKED natural identifier (auth.MaskIdentifier), exactly as loyaltyRow's is:
+	// the raw value does not exist here, so this section cannot leak one either. It is EMPTY for a
+	// client whose row carries no identifier, which the composed cell handles.
+	Identifier string
 
 	// ActivityAt is the derived last-activity instant, in the stored layout. It is rendered as it came:
 	// it is part of the reminder's dedupe key, and reformatting it here would describe a different
@@ -198,8 +202,9 @@ func newLoyaltyView(report usecase.LoyaltyReport) *loyaltyView {
 	}
 	for _, client := range report.Inactive {
 		view.Inactive = append(view.Inactive, loyaltyInactiveRow{
-			ClientID:   client.ClientID,
-			ActivityAt: client.ActivityAt,
+			DisplayName: client.DisplayName,
+			Identifier:  client.Identifier,
+			ActivityAt:  client.ActivityAt,
 		})
 	}
 	for _, client := range report.Recurring {
