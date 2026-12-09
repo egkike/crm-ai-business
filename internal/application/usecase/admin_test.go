@@ -735,7 +735,7 @@ func TestDeleteAreaDoubleGate(t *testing.T) {
 	assertSemantic(t, err, usecase.CodeConfirmationRequired,
 		"eliminar el área 'Ventas' afecta lo siguiente: 4 ticket(s) quedarán sin área (los tickets no se eliminan); "+
 			"el tipo de ticket 'venta' se quedará sin área por defecto; 2 miembro(s) del equipo perderán la membresía. "+
-			"Volvé a llamar con confirm=true para eliminarla definitivamente.")
+			"Si querés seguir adelante, confirmá la eliminación: no se borra nada hasta que la confirmes.")
 
 	if fixture.areas.deletes != 0 {
 		t.Fatalf("borrados = %d, el primer gate no debe borrar nada", fixture.areas.deletes)
@@ -767,7 +767,7 @@ func TestDeleteAreaFirstGateWithoutEffects(t *testing.T) {
 	_, err := fixture.admin.Delete(context.Background(), adminOwner(), "Ventas", false)
 	assertSemantic(t, err, usecase.CodeConfirmationRequired,
 		"eliminar el área 'Ventas' afecta lo siguiente: no hay tickets, tipos de ticket ni miembros asociados. "+
-			"Volvé a llamar con confirm=true para eliminarla definitivamente.")
+			"Si querés seguir adelante, confirmá la eliminación: no se borra nada hasta que la confirmes.")
 }
 
 // TestCreateAreaIsRetrySafe pins rider R4-002 without the workaround: the same call

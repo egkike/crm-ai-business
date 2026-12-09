@@ -364,8 +364,8 @@ func TestLoginPostHashUnreadableIsAnOperatorFault(t *testing.T) {
 	if strings.Contains(logs.String(), "duenia") {
 		t.Fatalf("el log nombra el identificador en claro: %q", logs.String())
 	}
-	if !strings.Contains(logs.String(), auth.MaskIdentifier("duenia@example.com")) {
-		t.Fatalf("el log no informa el identificador enmascarado: %q", logs.String())
+	if !strings.Contains(logs.String(), auth.MaskIdentifierForAudit("duenia@example.com")) {
+		t.Fatalf("el log no informa el identificador enmascarado para la línea: %q", logs.String())
 	}
 }
 
@@ -615,8 +615,8 @@ func TestSustainedDenialLogsOneMaskedAlert(t *testing.T) {
 		if strings.Contains(line, "duenia") {
 			t.Fatalf("la línea nombra el identificador en claro: %q", line)
 		}
-		if !strings.Contains(line, auth.MaskIdentifier("duenia@example.com")) {
-			t.Fatalf("la línea no informa el identificador enmascarado: %q", line)
+		if !strings.Contains(line, auth.MaskIdentifierForAudit("duenia@example.com")) {
+			t.Fatalf("la línea no informa el identificador enmascarado para la línea: %q", line)
 		}
 		if want := strconv.Itoa(int(auth.LoginSustainedDenial.Minutes())); !strings.Contains(line, want+" minutos") {
 			t.Fatalf("la línea no informa los minutos de denegación (%s): %q", want, line)
@@ -765,4 +765,78 @@ func TestLogoutStoreFailureIsNotALogout(t *testing.T) {
 	if cookie := responseCookie(t, rec, sessionCookieName); cookie != nil {
 		t.Fatalf("un logout fallido venció la cookie como si hubiera funcionado")
 	}
+}
+
+// TestLoginLogLinesMaskTheIdentifierForTheLine pins the seam where the panel's TWO login lines are
+// written (review-7bc5802b0956a50f, R3-mask-without-domain-weakened): both mask with
+// auth.MaskIdentifierForAudit, so an identifier with NO domain keeps nothing of itself — not the
+// four-digit tail the display mask keeps — while an address keeps its domain and loses only the local
+// part, which is what makes the line readable.
+//
+// The form is what reaches these lines: the transport trims the identifier and logs it verbatim, so
+// the case that used to publish four characters of a phone number is reachable through an ordinary
+// POST. A deployment that keyed its accounts by phone would have found them in its own log.
+func TestLoginLogLinesMaskTheIdentifierForTheLine(t *testing.T) {
+	const phone = "+5491145678901"
+
+	t.Run("la denegación sostenida no publica la cola", func(t *testing.T) {
+		login := &scriptedLogin{results: []usecase.LoginResult{{
+			Status:          usecase.LoginThrottled,
+			RetryAfter:      30 * time.Second,
+			Failures:        auth.LoginFailureThreshold,
+			SustainedDenial: true,
+		}}}
+		panel := buildPanelWith(t, &stubSessions{}, login)
+		logs := captureLog(t)
+
+		post(panel, "/login", "127.0.0.1:3002", csrfCookies(), loginForm(phone, "x"))
+
+		line := logs.String()
+		if !strings.Contains(line, sustainedDenialPrefix) {
+			t.Fatalf("no se escribió la línea de C9: %q", line)
+		}
+		if strings.Contains(line, "8901") || strings.Contains(line, phone) {
+			t.Fatalf("la línea de C9 conserva la cola del identificador: %q", line)
+		}
+		if !strings.Contains(line, auth.MaskIdentifierForAudit(phone)) {
+			t.Fatalf("la línea de C9 no lleva la máscara de la línea %q: %q", auth.MaskIdentifierForAudit(phone), line)
+		}
+	})
+
+	t.Run("el hash ilegible no publica la cola", func(t *testing.T) {
+		login := &scriptedLogin{results: []usecase.LoginResult{{Status: usecase.LoginHashUnreadable}}}
+		panel := buildPanelWith(t, &stubSessions{}, login)
+		logs := captureLog(t)
+
+		post(panel, "/login", "127.0.0.1:3002", csrfCookies(), loginForm(phone, "x"))
+
+		line := logs.String()
+		if !strings.Contains(line, "hash de contraseña ilegible") {
+			t.Fatalf("no se escribió la línea del hash ilegible: %q", line)
+		}
+		if strings.Contains(line, "8901") || strings.Contains(line, phone) {
+			t.Fatalf("la línea del hash ilegible conserva la cola del identificador: %q", line)
+		}
+	})
+
+	t.Run("con dominio las dos líneas conservan el dominio", func(t *testing.T) {
+		login := &scriptedLogin{results: []usecase.LoginResult{{
+			Status:          usecase.LoginThrottled,
+			RetryAfter:      30 * time.Second,
+			Failures:        auth.LoginFailureThreshold,
+			SustainedDenial: true,
+		}}}
+		panel := buildPanelWith(t, &stubSessions{}, login)
+		logs := captureLog(t)
+
+		post(panel, "/login", "127.0.0.1:3002", csrfCookies(), loginForm("duenia@example.com", "x"))
+
+		line := logs.String()
+		if !strings.Contains(line, "d*****@example.com") {
+			t.Fatalf("la línea no conserva el dominio del identificador: %q", line)
+		}
+		if strings.Contains(line, "duenia") {
+			t.Fatalf("la línea conserva la parte local: %q", line)
+		}
+	})
 }

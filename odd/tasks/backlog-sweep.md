@@ -122,3 +122,26 @@ su dueño declarado, que es el estado honesto de una fila bloqueada en producto.
   Lo que la regla **no** compra, dicho para que nadie lo lea como garantía: no hay enforcement
   automático. Un script en `.github/scripts/` que valide dueños en las filas nuevas de un diff es una
   unidad aparte, y todavía no hay un formato de dueño estable que valga la pena parsear.
+- **L7** — **L3 entregado** (rama `chore/backlog-sweep-3`): cuatro filas pagadas y una reasignada con su
+  superficie exacta medida. Es el lote donde el fix sugerido por el review era peor que el defecto.
+  **Fila 3, la historia que vale**: el advisory pedía tapar los últimos cuatro dígitos de un teléfono sin
+  dominio. El writer lo hizo y encontró lo que el review no vio: `MaskIdentifier` es **también** la máscara
+  de pantalla y de export, así que `***` volvía indistinguibles a dos clientes de teléfono en
+  `/reportes/fidelizacion` y contradecía la convención de `AGENTS.md` (cola de 4 en eventos de auditoría) y
+  la decisión L25 del panel. Se resolvió con **split**: la máscara de pantalla queda byte-idéntica a `main`
+  y nace `MaskIdentifierForAudit`, que difiere en **una sola rama** (sin dominio: ancho fijo, nada del valor
+  ni su largo). Las dos líneas de `login.go` —incluida la de C9, la que motivó la fila— la usan.
+  Mi primera orden también estuvo mal y el writer la frenó: le pedí una máscara de auditoría de ancho fijo
+  para **todo** identificador, lo que convertía `d*****@example.com` en `***` y dejaba el log sin dominio;
+  se corrigió a que difieran sólo sin dominio.
+  **Filas 1, 2 y 5**: el carrier del buffer expresa el NULL con un bit de presencia (el colapso estaba en el
+  adapter, que escaneaba en `int`), la sentencia del borrado de áreas deja de hablarle al Owner en jerga de
+  tool, y el reporte mide cada barra contra el máximo de **su propia** tabla.
+  **Fila 4 vuelve al backlog con la superficie exacta escrita**: su texto se arregla en
+  `internal/repository/loyalty.go:200-201` y no en `reports.go`, y su camino es inalcanzable desde el wiring
+  de producción — pagarla ahora sería ceremonia sin caller.
+  **Riders de documentación aplicados en el mismo commit**: dos en `odd/tasks/internal-panel.md` (la cola
+  visible es la de pantalla; la sentencia vieja ya está pagada) y uno en la fila histórica `R1-mask-no-domain`.
+  **Tamaño**: 645 líneas en 20 archivos, sobre la guía de ~500; reportado, no partido — son cinco filas en
+  cuatro áreas y la mayor parte es la documentación que las convenciones exigen.
+  Conteos contados: `Abiertos 51`, `Aceptados 40`, `Cerrados 196 = 185 Fixed + 11 Obsolete`.

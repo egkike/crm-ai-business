@@ -108,8 +108,14 @@ type BookingReader interface {
 type BookableStaffDirectory interface {
 	// BookableStaff reports the buffer between appointments of a bookable, active
 	// account and found=false when the account is unknown, is not bookable or is
-	// inactive. A NULL buffer answers 0 (no gap configured).
-	BookableStaff(ctx context.Context, accountID string) (bufferMin int, found bool, err error)
+	// inactive.
+	//
+	// The buffer travels as a PAIR on purpose, because `buffer_min` is a nullable column
+	// and "no buffer configured" (the NULL) is a different fact from an explicit 0: the
+	// slot arithmetic reads the NULL as zero minutes of gap, and the calendar the Owner
+	// reads has to keep the two apart (rider R3-staffschedule-buffer-lossy). hasBuffer is
+	// that presence bit; bufferMin is 0 whenever it is false.
+	BookableStaff(ctx context.Context, accountID string) (bufferMin int, hasBuffer bool, found bool, err error)
 
 	// BookableStaffOfArea returns the bookable, active members of the area in
 	// ROTATION order (never-booked first, then the one who has gone longest without
@@ -830,7 +836,7 @@ func (uc *Bookings) resolveStaff(
 		return "", conflictingSelectionError()
 	}
 	if staffID := strings.TrimSpace(request.StaffID); staffID != "" {
-		if _, found, err := uc.deps.Staff.BookableStaff(ctx, staffID); err != nil {
+		if _, _, found, err := uc.deps.Staff.BookableStaff(ctx, staffID); err != nil {
 			return "", fmt.Errorf("reservas: verificar el staff agendable: %w", err)
 		} else if !found {
 			return "", staffNotBookableError()
@@ -945,7 +951,9 @@ func (uc *Bookings) freeCandidates(
 ) ([]candidate, error) {
 	free := make([]candidate, 0, len(accountIDs))
 	for _, accountID := range accountIDs {
-		bufferMin, found, err := uc.deps.Staff.BookableStaff(ctx, accountID)
+		// The calendar distinguishes a NULL buffer from an explicit 0; the slot arithmetic does
+		// not — both mean zero minutes of gap — so the presence bit is dropped here on purpose.
+		bufferMin, _, found, err := uc.deps.Staff.BookableStaff(ctx, accountID)
 		if err != nil {
 			return nil, fmt.Errorf("reservas: leer el buffer del staff: %w", err)
 		}
@@ -1159,7 +1167,7 @@ func (uc *Bookings) GetAvailability(ctx context.Context, caller auth.Caller, que
 		Staff:       make([]StaffAvailability, 0, len(candidates)),
 	}
 	for _, accountID := range candidates {
-		bufferMin, found, err := uc.deps.Staff.BookableStaff(ctx, accountID)
+		bufferMin, _, found, err := uc.deps.Staff.BookableStaff(ctx, accountID)
 		if err != nil {
 			return AvailabilityResult{}, fmt.Errorf("reservas: leer el buffer del staff: %w", err)
 		}
@@ -1208,7 +1216,7 @@ func (uc *Bookings) availabilityCandidates(ctx context.Context, query Availabili
 		return nil, conflictingSelectionError()
 	}
 	if staffID := strings.TrimSpace(query.StaffID); staffID != "" {
-		if _, found, err := uc.deps.Staff.BookableStaff(ctx, staffID); err != nil {
+		if _, _, found, err := uc.deps.Staff.BookableStaff(ctx, staffID); err != nil {
 			return nil, fmt.Errorf("reservas: verificar el staff agendable: %w", err)
 		} else if !found {
 			return nil, staffNotBookableError()

@@ -281,9 +281,11 @@ func (f *fakeBookingStack) SaveKindMinutes(context.Context, map[domain.BookingKi
 // --- usecase.BookableStaffDirectory, AreaDirectory, ClientDirectory, ---------
 // --- usecase.ItemDurationReader -------------------------------------------
 
-func (f *fakeBookingStack) BookableStaff(_ context.Context, accountID string) (int, bool, error) {
+func (f *fakeBookingStack) BookableStaff(_ context.Context, accountID string) (int, bool, bool, error) {
 	buffer, bookable := f.buffers[accountID]
-	return buffer, bookable, nil
+	// The slot arithmetic reads both "no buffer" and "buffer 0" as zero minutes of gap, so this
+	// double reports the value it was given and its presence together.
+	return buffer, bookable, bookable, nil
 }
 
 func (f *fakeBookingStack) BookableStaffOfArea(_ context.Context, areaID string) ([]string, error) {

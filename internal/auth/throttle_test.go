@@ -550,10 +550,12 @@ func TestGateFailsClosedOnACorruptDenialInstant(t *testing.T) {
 // where the "folded to its first character" rule degenerates into the identity because there
 // is no room left for a mask.
 //
-// The panel logs the sustained denial of C9 with this same function, so this is the only
-// implementation of the rule: a second copy would drift, and a raw address would reach a log
-// file. AGENTS.md "Secrets & PII" allows the mask to keep the domain — it is the business's,
-// not a person's — and forbids keeping the local part.
+// This is the DISPLAY mask: it is what the panel and the exports print, and it keeps the tail of a
+// phone number on purpose — a person reading the loyalty screen recognizes a client by it, and
+// AGENTS.md's audit convention masks phones to their last four digits. What a LINE writes is the
+// other mask (TestMaskIdentifierForAuditRevealsNothingOfTheIdentifier); the two are separate on
+// purpose and this suite pins that this one did not follow the other (review-7bc5802b0956a50f,
+// R3-mask-without-domain-weakened).
 func TestMaskIdentifierKeepsTheLocalPartOutOfTheLog(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -568,6 +570,7 @@ func TestMaskIdentifierKeepsTheLocalPartOutOfTheLog(t *testing.T) {
 		{name: "un carácter sin arroba", identifier: "a", want: "*"},
 		{name: "tres caracteres sin arroba se tapan enteros", identifier: "abc", want: "***"},
 		{name: "un teléfono conserva sólo los últimos cuatro", identifier: "5491123456789", want: "*********6789"},
+		{name: "un teléfono con signo conserva la misma cola", identifier: "+5491145678901", want: "**********8901"},
 		{name: "una parte local multibyte no se corta a la mitad", identifier: "ñ@x.com", want: "*@x.com"},
 		{name: "primer carácter multibyte conservado como runa", identifier: "ñu@x.com", want: "ñ*@x.com"},
 	}
@@ -595,9 +598,95 @@ func TestMaskIdentifierKeepsTheLocalPartOutOfTheLog(t *testing.T) {
 		}
 	})
 
+	t.Run("la cola visible es la de la pantalla, no la de una línea", func(t *testing.T) {
+		// El seam de la fila, en sus DOS mitades: sin dominio las dos máscaras difieren en la cola, y
+		// con dominio son la MISMA cadena — el dominio no es de la persona y es lo que hace la línea
+		// atribuible. Si alguna de las dos se mueve hacia la otra, este subcaso lo dice en vez de dejar
+		// que el arreglo de una fila del barrido apague el otro uso.
+		const phone = "5491123456789"
+		if displayed := auth.MaskIdentifier(phone); !strings.HasSuffix(displayed, "6789") {
+			t.Fatalf("MaskIdentifier(%q) = %q: la máscara de pantalla debe conservar los últimos cuatro dígitos", phone, displayed)
+		}
+		if audited := auth.MaskIdentifierForAudit(phone); strings.Contains(audited, "6789") || audited == auth.MaskIdentifier(phone) {
+			t.Fatalf("MaskIdentifierForAudit(%q) = %q: la máscara de la línea no puede conservar la cola", phone, audited)
+		}
+		for _, address := range []string{"duenia@example.com", "a@example.com", "ñ@x.com", "a@"} {
+			displayed, audited := auth.MaskIdentifier(address), auth.MaskIdentifierForAudit(address)
+			if displayed != audited {
+				t.Fatalf("con dominio las dos máscaras deben coincidir: MaskIdentifier(%q) = %q, MaskIdentifierForAudit(%q) = %q",
+					address, displayed, address, audited)
+			}
+			if domain := address[strings.IndexByte(address, '@'):]; !strings.Contains(audited, domain) {
+				t.Fatalf("MaskIdentifierForAudit(%q) = %q: la línea conserva el dominio %q, que es lo que la hace atribuible", address, audited, domain)
+			}
+		}
+	})
+
 	t.Run("el identificador vacío no inventa caracteres", func(t *testing.T) {
 		if masked := auth.MaskIdentifier(""); masked != "" {
 			t.Fatalf("MaskIdentifier(\"\") = %q, se espera la cadena vacía", masked)
 		}
 	})
+}
+
+// TestMaskIdentifierForAuditDiffersOnlyWithoutADomain pins the OTHER half of the split
+// (review-7bc5802b0956a50f, R3-mask-without-domain-weakened), and it pins it NARROW: the two masks
+// differ in exactly one branch.
+//
+// WITH a domain the audit mask IS the display mask: the domain is the business's, not the person's,
+// and it is what makes a line attributable without saying who it was — a line that reads `***` for
+// every address is a line nobody can use. WITHOUT a domain there is no such part, so the audit mask
+// reveals nothing of the value: not the tail of a phone number and not even its length.
+//
+// The reason the two are separate instead of one: the display mask is also what the panel and the
+// exports print, where the tail is the Owner's only way to tell two phone clients apart. Widening
+// the audit rule to the display (or the display rule to the audit) is what this suite and the seam
+// subtest above forbid.
+func TestMaskIdentifierForAuditDiffersOnlyWithoutADomain(t *testing.T) {
+	t.Run("con dominio es la máscara de pantalla, dominio incluido", func(t *testing.T) {
+		// Las formas con parte local son las que conservan el dominio; "@example.com" es la entrada
+		// degenerada que la máscara de pantalla tapa entera, y acá sólo se exige que las dos coincidan.
+		for _, address := range []string{"duenia@example.com", "a@example.com", "a@", "ñu@x.com"} {
+			audited := auth.MaskIdentifierForAudit(address)
+			if displayed := auth.MaskIdentifier(address); audited != displayed {
+				t.Fatalf("MaskIdentifierForAudit(%q) = %q, se espera la máscara de pantalla %q", address, audited, displayed)
+			}
+			if domain := address[strings.IndexByte(address, '@'):]; !strings.Contains(audited, domain) {
+				t.Fatalf("MaskIdentifierForAudit(%q) = %q: el dominio %q es del negocio y la línea lo conserva", address, audited, domain)
+			}
+			local := address[:strings.IndexByte(address, '@')]
+			if len([]rune(local)) > 1 && strings.Contains(audited, local) {
+				t.Fatalf("MaskIdentifierForAudit(%q) = %q conserva la parte local %q", address, audited, local)
+			}
+		}
+		if displayed, audited := auth.MaskIdentifier("@example.com"), auth.MaskIdentifierForAudit("@example.com"); displayed != audited {
+			t.Fatalf("la entrada degenerada debe coincidir con la máscara de pantalla: %q y %q", displayed, audited)
+		}
+	})
+
+	t.Run("sin dominio no queda nada del valor, ni su largo", func(t *testing.T) {
+		widths := map[int]bool{}
+		for _, identifier := range []string{"5491123456789", "+5491145678901", "abc", "a", "0000000000000000000000"} {
+			masked := auth.MaskIdentifierForAudit(identifier)
+			if masked != strings.Repeat("*", len(masked)) || masked == "" {
+				t.Fatalf("MaskIdentifierForAudit(%q) = %q, se espera una máscara sin ningún carácter del identificador", identifier, masked)
+			}
+			for _, fragment := range []string{"6789", "8901", "abc", "549"} {
+				if strings.Contains(masked, fragment) {
+					t.Fatalf("MaskIdentifierForAudit(%q) = %q conserva el fragmento %q", identifier, masked, fragment)
+				}
+			}
+			widths[len([]rune(masked))] = true
+		}
+		// El ancho es fijo: la longitud de un identificador también es un dato (un teléfono de trece
+		// caracteres se reconoce por su largo).
+		if len(widths) != 1 {
+			t.Fatalf("la máscara de auditoría toma %d anchos distintos (%v), se espera uno solo", len(widths), widths)
+		}
+	})
+
+	// El vacío no inventa una máscara: no hay nada que tapar.
+	if masked := auth.MaskIdentifierForAudit(""); masked != "" {
+		t.Fatalf("MaskIdentifierForAudit(\"\") = %q, se espera la cadena vacía", masked)
+	}
 }

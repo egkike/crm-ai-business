@@ -149,8 +149,14 @@ type StaffSchedule struct {
 	// StaffID is the account the calendar belongs to.
 	StaffID string
 
-	// BufferMin is the buffer between appointments in minutes (0 when none is set).
+	// BufferMin is the buffer between appointments in minutes, and HasBuffer says whether
+	// one is CONFIGURED at all. The column is nullable (RF10: "`buffer_min` opcional"), so
+	// "no buffer configured" and "buffer 0" are two different facts about the account, and
+	// a lone int would collapse them (rider R3-staffschedule-buffer-lossy). BufferMin is 0
+	// whenever HasBuffer is false, so a caller that only cares about the gap reads the int
+	// and one that configures the account reads the pair.
 	BufferMin int
+	HasBuffer bool
 
 	// Entries are the weekly windows, ordered by weekday and start minute.
 	Entries []domain.ScheduleEntry
@@ -427,7 +433,7 @@ func (uc *ScheduleAdmin) ListSchedule(ctx context.Context, caller auth.Caller, s
 // order their own answers (their ports document it); this is the surface's promise, which is
 // the same reason ListAgenda re-sorts its entries.
 func (uc *ScheduleAdmin) read(ctx context.Context, staffID string) (StaffSchedule, error) {
-	bufferMin, found, err := uc.deps.Staff.BookableStaff(ctx, staffID)
+	bufferMin, hasBuffer, found, err := uc.deps.Staff.BookableStaff(ctx, staffID)
 	if err != nil {
 		return StaffSchedule{}, fmt.Errorf("horarios: leer el staff agendable: %w", err)
 	}
@@ -447,6 +453,7 @@ func (uc *ScheduleAdmin) read(ctx context.Context, staffID string) (StaffSchedul
 	schedule := StaffSchedule{
 		StaffID:    staffID,
 		BufferMin:  bufferMin,
+		HasBuffer:  hasBuffer,
 		Entries:    entries,
 		Exceptions: exceptions,
 	}
@@ -501,7 +508,7 @@ func (uc *ScheduleAdmin) bookableStaff(ctx context.Context, staffID string) (str
 	if id == "" {
 		return "", staffNotBookableError()
 	}
-	if _, found, err := uc.deps.Staff.BookableStaff(ctx, id); err != nil {
+	if _, _, found, err := uc.deps.Staff.BookableStaff(ctx, id); err != nil {
 		return "", fmt.Errorf("horarios: verificar el staff agendable: %w", err)
 	} else if !found {
 		return "", staffNotBookableError()

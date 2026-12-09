@@ -210,7 +210,7 @@ func (t *LoginThrottle) Check(ctx context.Context, identifier string, now time.T
 
 	attempts, found, err := t.attempts.LoadLoginAttempts(ctx, key)
 	if err != nil {
-		return LoginGate{}, fmt.Errorf("gate de login: leer el estado de %s: %w", MaskIdentifier(key), err)
+		return LoginGate{}, fmt.Errorf("gate de login: leer el estado de %s: %w", MaskIdentifierForAudit(key), err)
 	}
 	if !found {
 		return LoginGate{Allowed: true}, nil
@@ -233,7 +233,7 @@ func (t *LoginThrottle) RecordFailure(ctx context.Context, identifier string, no
 
 	attempts, err := t.attempts.RegisterLoginFailure(ctx, key, instantOf(now), LoginFailureThreshold)
 	if err != nil {
-		return LoginGate{}, fmt.Errorf("gate de login: contar el fallo de %s: %w", MaskIdentifier(key), err)
+		return LoginGate{}, fmt.Errorf("gate de login: contar el fallo de %s: %w", MaskIdentifierForAudit(key), err)
 	}
 	return verdictAt(attempts, now)
 }
@@ -248,7 +248,7 @@ func (t *LoginThrottle) RecordSuccess(ctx context.Context, identifier string) er
 		return err
 	}
 	if err := t.attempts.ClearLoginAttempts(ctx, key); err != nil {
-		return fmt.Errorf("gate de login: reiniciar el estado de %s: %w", MaskIdentifier(key), err)
+		return fmt.Errorf("gate de login: reiniciar el estado de %s: %w", MaskIdentifierForAudit(key), err)
 	}
 	return nil
 }
@@ -320,15 +320,18 @@ func instantOf(now time.Time) string {
 // runs on the owner's VPS with no telemetry, but a wrapped error can end up in a log
 // file, and AGENTS.md "Secrets & PII" forbids logging raw identifiers there.
 //
-// It is exported because every writer of a masked line must use the SAME convention: the
-// panel's transport logs the sustained denial of C9 with this function, and a second copy
-// of the rule would drift from it, which is how a raw address reaches a log file.
+// It is exported because every writer of a masked line must use the SAME convention: the panel's
+// transport masks the identifier it shows, and a second copy of the rule would drift from it, which
+// is how a raw address reaches a page.
+//
+// This is the DISPLAY mask — a person reading a screen — and a LINE writes
+// MaskIdentifierForAudit instead: see the split documented there.
 //
 // The contract is "no character of the local part survives except the mask":
 //
 //	"duenia@example.com" → "d*****@example.com"   (domain stays: it is the business's)
 //	"a@example.com"      → "*@example.com"        (one character leaves no room to mask)
-//	"ab"                 → "**"                  (no domain: short identifiers are all mask)
+//	"5491123456789"      → "*********6789"        (no domain: the tail is what a screen reads by)
 //
 // R1-002 of review-a66bc54473160a48 reported short identifiers returned in clear. The 1-2
 // character branch without '@' already masked them; the case that really did return an
@@ -361,10 +364,49 @@ func maskLocalPart(local string) string {
 	return string(runes[0]) + strings.Repeat("*", len(runes)-1)
 }
 
+// maskNoDomainWidth is the width of the mask an identifier WITHOUT a domain gets. It is fixed on
+// purpose: with no domain nothing of the value belongs to the business, so neither its characters
+// nor its LENGTH survives — a thirteen-character run already reads as a phone number.
+const maskNoDomainWidth = 3
+
+// MaskIdentifierForAudit masks an identifier for a LINE — a log entry or an alert — and it differs
+// from MaskIdentifier in exactly ONE branch, on purpose (review-7bc5802b0956a50f,
+// R3-mask-without-domain-weakened).
+//
+// WITH a domain the two masks are the SAME string: the domain is the business's, not the person's,
+// and it is what makes a line attributable without saying who it was. A line that read `***` for
+// every address would be a line nobody can read, so this function delegates those shapes to
+// MaskIdentifier — one implementation of the '@' branches, so they cannot drift.
+//
+// WITHOUT a domain there is no part of the value that belongs to the business, so nothing of it
+// survives: not the tail of a phone number, which is the client's PII, and not even its length. That
+// is the only difference from the display mask, and it is the whole point: the display mask keeps the
+// tail because a person reading the loyalty screen recognises a client by it.
+//
+// What such a line carries is the greppable prefix, the masked identifier, the minutes the episode
+// has lasted and the status; the operator's action (`setup --clear-login-attempts=<identificador>`)
+// takes the FULL identifier from their own record, never a suffix read off a log. Consequence,
+// accepted with the split: two identifiers of the same channel look alike in a line.
+//
+// The empty string stays empty instead of becoming stars: there is nothing to mask, and inventing a
+// mask would claim an identifier the caller never sent.
+func MaskIdentifierForAudit(identifier string) string {
+	if strings.Contains(identifier, "@") {
+		return MaskIdentifier(identifier)
+	}
+	if identifier == "" {
+		return ""
+	}
+	return strings.Repeat("*", maskNoDomainWidth)
+}
+
 // maskWithoutDomain applies the repository's PII convention (AGENTS.md: phones keep their last
 // four digits) to an identifier that carries no domain: the last four characters stay and
 // everything before them is starred. Four characters or fewer are masked whole, because a
 // three-character identifier would otherwise show two thirds of itself.
+//
+// That tail is deliberate HERE because this is the display mask; MaskIdentifierForAudit is the one
+// that reveals nothing, and the split is why neither rule has to be negotiated for the other's sake.
 func maskWithoutDomain(identifier string) string {
 	runes := []rune(identifier)
 	if len(runes) <= 4 {

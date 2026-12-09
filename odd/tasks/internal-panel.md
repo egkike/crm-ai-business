@@ -868,6 +868,10 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   - **PARTIAL B (arreglado)**: un identificador sin `@` conservaba primero y último (`abc` → `a*c`), o sea
     dos de tres caracteres. Ahora aplica la convención PII del repo —últimos cuatro visibles, el resto
     tapado, y cuatro o menos enteros—, alineado con «phones are masked to their last 4 digits».
+  - **Rider (L3 del barrido, 2026-12-09)**: esa cola visible es la de la **pantalla**, no la de una línea de
+    auditoría. `MaskIdentifier` la conserva (pantalla, reportes y export, para que el Owner distinga dos
+    clientes de teléfono) y `MaskIdentifierForAudit` tapa todo con ancho fijo cuando **no** hay dominio: las dos
+    difieren en esa única rama, y las líneas de log del panel usan la segunda.
   - **Corrección que el verificador confirmó**: la fila `R1-002` del backlog estaba mal escrita (decía «1–2
     caracteres sin `@`», que ya salían como `*`/`**`); la fuga real y arreglada era el local part de un
     carácter.
@@ -1262,7 +1266,9 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   `R3-001` (S3b).
 - **Hallazgo nuevo, al backlog**: la sentencia de confirmación de `AreaAdmin.Delete` termina en vocabulario de
   agente («Volvé a llamar con confirm=true…») y el panel la muestra verbatim porque tiene un solo dueño. En el
-  chat está bien; en una pantalla es ruido. Fila propia con dueño: la unidad que toque ese caso de uso.
+  chat está bien; en una pantalla es ruido. Fila propia con dueño: la unidad que toque ese caso de uso. **Pagada en L3 del barrido (2026-12-09)**: la sentencia dice ahora «Si querés seguir adelante,
+  confirmá la eliminación: no se borra nada hasta que la confirmes», con la misma información y sin
+  vocabulario de tool; la instrucción al agente vive en la descripción de la tool.
 - **Un detalle que el worker reportó y conviene saber**: la página del admin no trae el campo del token, pero
   `ensureCSRF` igual emite la cookie en esa respuesta (mismo comportamiento que el editor de workflows). Es
   inofensivo y reusa el double-submit, pero «sin campo» no significa «sin cookie».

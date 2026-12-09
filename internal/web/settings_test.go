@@ -296,10 +296,11 @@ func (s *stubAreaDelete) Delete(_ context.Context, caller auth.Caller, name stri
 }
 
 // areaDeletionPending is the sentence the real use case composes for the first gate, in the shape that
-// matters here: it NAMES the area and its consequence, and it asks for the confirmation.
+// matters here: it NAMES the area and its consequence, it asks for the confirmation, and it uses no tool
+// vocabulary — the panel prints it verbatim to the Owner (R3-confirmation-sentence-speaks-agent-copy).
 func areaDeletionPending(name string) string {
 	return "eliminar el área '" + name + "' afecta lo siguiente: 3 ticket(s) quedarán sin área " +
-		"(los tickets no se eliminan). Volvé a llamar con confirm=true para eliminarla definitivamente."
+		"(los tickets no se eliminan). Si querés seguir adelante, confirmá la eliminación: no se borra nada hasta que la confirmes."
 }
 
 // areasSettings is the settings wiring of the areas suite: the four doubles, addressable by the test
@@ -2830,8 +2831,10 @@ func TestSchedulesPicksTheAccountFromTheTeamRead(t *testing.T) {
 }
 
 // TestSchedulesShowsTheBufferOfTheSelectedAccount pins the buffer read: it comes from the team read,
-// which is the only read where the column's NULL is still distinguishable — a NULL ("no buffer
-// configured") and an explicit 0 are different facts about the account.
+// which is the row the page already loads for the chooser, and that row carries the column as a *int —
+// a NULL ("no buffer configured") and an explicit 0 are different facts about the account. The
+// calendar carrier answers the same pair (usecase.StaffSchedule.HasBuffer, pinned in
+// schedules_test.go); this is the screen's own pin of the two labels.
 func TestSchedulesShowsTheBufferOfTheSelectedAccount(t *testing.T) {
 	cases := []struct {
 		name     string

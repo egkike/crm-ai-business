@@ -1931,9 +1931,12 @@ type schedulesView struct {
 	Selected     string
 	SelectedName string
 
-	// Buffer is the stored buffer as the page reads it, taken from the team read because that is where
-	// the column's NULL ("no buffer configured") is still distinguishable from an explicit 0. The value
-	// is edited on the team screen, and this page says so.
+	// Buffer is the stored buffer as the page reads it, taken from the team read — the row the page
+	// already loads to render the chooser — so the label does not depend on the calendar read
+	// succeeding. That row carries the column as a *int, so the NULL ("no buffer configured") stays
+	// distinguishable from an explicit 0; the calendar carrier answers the same pair now
+	// (usecase.StaffSchedule.HasBuffer), and the two agree because both read the same column. The
+	// value is edited on the team screen, and this page says so.
 	Buffer string
 
 	// Days are the seven days of the week with the windows each one has. Every day is present, because

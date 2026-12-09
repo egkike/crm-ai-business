@@ -124,22 +124,27 @@ func (f *scheduleAdminSchedules) DeleteException(_ context.Context, accountID, i
 }
 
 // scheduleAdminStaff is the BookableStaffDirectory double: the bookable accounts and the
-// buffer each one declares (the read half of the buffer rule).
+// buffer each one declares (the read half of the buffer rule). A key present with a nil value is the
+// column's NULL — "no buffer configured" — and a key with a value is the explicit number, which is
+// the distinction the use case's carrier has to keep (rider R3-staffschedule-buffer-lossy).
 type scheduleAdminStaff struct {
-	buffers map[string]int
+	buffers map[string]*int
 }
 
 func newScheduleAdminStaff(accounts ...string) *scheduleAdminStaff {
-	staff := &scheduleAdminStaff{buffers: map[string]int{}}
+	staff := &scheduleAdminStaff{buffers: map[string]*int{}}
 	for _, accountID := range accounts {
-		staff.buffers[accountID] = 0
+		staff.buffers[accountID] = nil
 	}
 	return staff
 }
 
-func (f *scheduleAdminStaff) BookableStaff(_ context.Context, accountID string) (int, bool, error) {
-	buffer, found := f.buffers[accountID]
-	return buffer, found, nil
+func (f *scheduleAdminStaff) BookableStaff(_ context.Context, accountID string) (int, bool, bool, error) {
+	declared, found := f.buffers[accountID]
+	if declared == nil {
+		return 0, false, found, nil
+	}
+	return *declared, true, found, nil
 }
 
 func (f *scheduleAdminStaff) BookableStaffOfArea(context.Context, string) ([]string, error) {
@@ -164,7 +169,10 @@ func (f *scheduleAdminBuffers) ReplaceWeekAndBuffer(_ context.Context, accountID
 	}
 	if bufferMin != nil {
 		f.written = append(f.written, *bufferMin)
-		f.staff.buffers[accountID] = *bufferMin
+		// A copy, not the caller's pointer: the fake stands in for the column, and a caller that
+		// reused its int would otherwise rewrite stored history.
+		stored := *bufferMin
+		f.staff.buffers[accountID] = &stored
 	}
 	if f.week != nil {
 		stored := append([]domain.ScheduleEntry(nil), entries...)
@@ -392,14 +400,13 @@ func TestSetScheduleRoundTripsInTheStoredOrder(t *testing.T) {
 // the previous value and the week was not touched.
 func TestSetScheduleRefusesABufferWithNoRoomForASlot(t *testing.T) {
 	fixture := newScheduleFixture(t)
-	fixture.staff.buffers[scheduleStaff] = 30
-
+	fixture.staff.buffers[scheduleStaff] = intPointer(30)
 	week := []domain.ScheduleEntry{{Weekday: 1, StartMin: 9 * 60, EndMin: 13 * 60}}
 	if _, err := fixture.uc.SetSchedule(context.Background(), scheduleOwnerCaller(),
 		usecase.SetScheduleRequest{StaffID: scheduleStaff, Entries: week, BufferMin: intPointer(10)}); err != nil {
 		t.Fatalf("SetSchedule(buffer legal) error inesperado: %v", err)
 	}
-	previousBuffer := fixture.staff.buffers[scheduleStaff]
+	previousBuffer := *fixture.staff.buffers[scheduleStaff]
 	if previousBuffer != 10 {
 		t.Fatalf("buffer guardado = %d, se esperaba 10", previousBuffer)
 	}
@@ -420,7 +427,7 @@ func TestSetScheduleRefusesABufferWithNoRoomForASlot(t *testing.T) {
 		t.Fatalf("mensaje = %q, debía nombrar el máximo del día para turnos de 30", semantic.Message())
 	}
 
-	if got := fixture.staff.buffers[scheduleStaff]; got != previousBuffer {
+	if got := *fixture.staff.buffers[scheduleStaff]; got != previousBuffer {
 		t.Fatalf("buffer tras el rechazo = %d, se esperaba el anterior %d", got, previousBuffer)
 	}
 	if got := fixture.schedules.week[scheduleStaff]; !reflect.DeepEqual(got, week) {
@@ -435,8 +442,66 @@ func TestSetScheduleRefusesABufferWithNoRoomForASlot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SetSchedule(buffer en el tope) error inesperado: %v", err)
 	}
-	if stored.BufferMin != atCeiling || fixture.staff.buffers[scheduleStaff] != atCeiling {
-		t.Fatalf("buffer = %d (leído %d), se esperaba %d", stored.BufferMin, fixture.staff.buffers[scheduleStaff], atCeiling)
+	if stored.BufferMin != atCeiling || *fixture.staff.buffers[scheduleStaff] != atCeiling {
+		t.Fatalf("buffer = %d (leído %d), se esperaba %d", stored.BufferMin, *fixture.staff.buffers[scheduleStaff], atCeiling)
+	}
+}
+
+// --- the buffer's two states -------------------------------------------------
+
+// TestScheduleReadKeepsNoBufferApartFromBufferZero pins rider R3-staffschedule-buffer-lossy
+// (odd/tasks/bookings.md, T6 S4): `buffer_min` is a NULLABLE column, so "no buffer configured" and
+// "buffer 0" are two different facts about an account — the distinction L38 fixed for the panel.
+// The carrier used to be one `int`, which collapsed the NULL into 0 and left the panel reading the
+// buffer from the team read to show it right; it now answers both facts: HasBuffer=false for the
+// NULL, and HasBuffer=true with BufferMin=0 for the explicit zero.
+//
+// Both reads are pinned because both answer the same carrier: ListSchedule is the screen's read and
+// SetSchedule's answer is assembled by the same helper.
+func TestScheduleReadKeepsNoBufferApartFromBufferZero(t *testing.T) {
+	fixture := newScheduleFixture(t)
+	ctx := context.Background()
+	zero := 0
+	// scheduleStaff carries the explicit 0 of the column; scheduleOther carries its NULL.
+	fixture.staff.buffers[scheduleStaff] = &zero
+	fixture.staff.buffers[scheduleOther] = nil
+	week := []domain.ScheduleEntry{{Weekday: 1, StartMin: 9 * 60, EndMin: 13 * 60}}
+
+	cases := []struct {
+		name      string
+		staffID   string
+		buffer    int
+		hasBuffer bool
+	}{
+		{name: "0 explícito", staffID: scheduleStaff, buffer: 0, hasBuffer: true},
+		{name: "sin buffer configurado", staffID: scheduleOther, buffer: 0, hasBuffer: false},
+	}
+
+	for _, tc := range cases {
+		t.Run("ListSchedule/"+tc.name, func(t *testing.T) {
+			read, err := fixture.uc.ListSchedule(ctx, scheduleOwnerCaller(), tc.staffID)
+			if err != nil {
+				t.Fatalf("ListSchedule() error inesperado: %v", err)
+			}
+			if read.BufferMin != tc.buffer || read.HasBuffer != tc.hasBuffer {
+				t.Fatalf("buffer leído = (%d, hasBuffer=%v), se espera (%d, hasBuffer=%v)",
+					read.BufferMin, read.HasBuffer, tc.buffer, tc.hasBuffer)
+			}
+		})
+
+		t.Run("SetSchedule/"+tc.name, func(t *testing.T) {
+			stored, err := fixture.uc.SetSchedule(ctx, scheduleOwnerCaller(), usecase.SetScheduleRequest{
+				StaffID: tc.staffID,
+				Entries: week,
+			})
+			if err != nil {
+				t.Fatalf("SetSchedule() error inesperado: %v", err)
+			}
+			if stored.BufferMin != tc.buffer || stored.HasBuffer != tc.hasBuffer {
+				t.Fatalf("buffer de la respuesta = (%d, hasBuffer=%v), se espera (%d, hasBuffer=%v)",
+					stored.BufferMin, stored.HasBuffer, tc.buffer, tc.hasBuffer)
+			}
+		})
 	}
 }
 
@@ -604,7 +669,7 @@ func TestScheduleAdminRefusesAnyoneButOwnerAndAdmin(t *testing.T) {
 	for name, caller := range callers {
 		t.Run(name, func(t *testing.T) {
 			fixture := newScheduleFixture(t)
-			fixture.staff.buffers[scheduleStaff] = 15
+			fixture.staff.buffers[scheduleStaff] = intPointer(15)
 			ctx := context.Background()
 
 			_, err := fixture.uc.SetSchedule(ctx, caller, usecase.SetScheduleRequest{

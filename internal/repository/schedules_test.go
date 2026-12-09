@@ -271,12 +271,12 @@ func TestReplaceWeekAndBufferIsOneTransaction(t *testing.T) {
 		t.Fatal("ReplaceWeekAndBuffer() = nil error con una semana que el schema rechaza")
 	}
 
-	bufferMin, found, err := bookings.BookableStaff(ctx, uuid(80))
+	bufferMin, hasBuffer, found, err := bookings.BookableStaff(ctx, uuid(80))
 	if err != nil || !found {
 		t.Fatalf("BookableStaff() = (%v, %v), se esperaba encontrado", found, err)
 	}
-	if bufferMin != previous {
-		t.Fatalf("buffer tras el fallo = %d, se esperaba el previo %d (la transacción debe revertirlo)", bufferMin, previous)
+	if bufferMin != previous || !hasBuffer {
+		t.Fatalf("buffer tras el fallo = (%d, hasBuffer=%v), se esperaba el previo %d (la transacción debe revertirlo)", bufferMin, hasBuffer, previous)
 	}
 
 	var rows int
