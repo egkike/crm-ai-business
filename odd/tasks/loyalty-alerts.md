@@ -260,3 +260,17 @@ Filas del backlog que esta fase **no** cierra, con su razón: `merge-closes-only
   zona», pero en una base nueva `setup --timezone` sale 1 («el perfil del negocio no existe y crear la zona
   horaria requiere el nombre del negocio»). La capacidad existe (`--business-name`, sólo al crear el perfil);
   lo que falta es el flag en la receta.
+- **L18 — F5 CERRADA.** Los commits que sostienen cada tarea: `T1` → `2ffe45b`, `T2+T3` → `0a4531b`,
+  `T4` → `b5651af`, `T5` → `5f30313`, `T5b` → `6ec59d6`, `T6a` → `b69f6da`. Cada uno con su recibo
+  quemado, y el CI de `main` verde sobre cada SHA de merge antes de landear el siguiente.
+  **DoD de la fase**: la corrida está en L17 y narrada en `docs/demo.md` §Demo F5; el DoD del PRD
+  («RF12 y RF17 completos verificados, incluido no-spam del recordatorio») se cumple con el no-spam
+  medido en el binario, los siete reportes exportando en los dos formatos y las dos alertas llegando
+  a su target.
+  **Docs corregidos en este cierre**: el README (banner `F1 to F5` y la fila del roadmap) y
+  `docs/pairing.md` §4.6.2, que decía que `--business-name` **es opcional** —falso en una base nueva,
+  donde el comando sale 1—; ahora dice cuándo es obligatorio y muestra la salida exacta del rechazo.
+  **Filas del backlog**: los cinco advisories de T5b y T6a entran con dueño nombrado (**barrido de
+  deuda post-F5**), no con «la unidad que toque X».
+  **Lo que queda abierto de la fase, con dueño**: el índice del barrido si alguna vez no entra en el
+  tick (migración 13), y el barrido de deuda que el owner decidió correr antes de F6.

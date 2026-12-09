@@ -12,7 +12,7 @@
 
 <div align="center">
 
-🚧 **Pre-alpha — F1 to F4 delivered.** One Go binary runs both surfaces: the MCP server
+🚧 **Pre-alpha — F1 to F5 delivered.** One Go binary runs both surfaces: the MCP server
 (identity by sender, anonymous client registration, catalog search with agent-oriented
 knowledge, tickets with an audited history, a configurable workflow engine, bookings on
 bookable staff) and an internal panel on loopback — login with server-side sessions,
@@ -75,7 +75,7 @@ interface:
 | F2 · `workflow-engine` | Configurable ticket types/states/transitions + declarative rules + in-process scheduler + areas/visibility + the internal Telegram bot | **Delivered** |
 | F3 · `bookings` | Bookable staff, schedules, slot search (per staff or per area), three appointment kinds with address and buffer | **Delivered** |
 | F4 · `web-internal` | Embedded Astro panel: login (sessions/argon2id/CSRF), ticket board, workflow editor, business settings, reports | **Delivered** |
-| F5 · `loyalty-alerts` | Inactivity reminders, loyalty reports, lead follow-up alerts, CSV export and charts | Planned |
+| F5 · `loyalty-alerts` | Inactivity reminders, loyalty reports, lead follow-up alerts, CSV export and charts | **Delivered** |
 | F6 · `install-release` | `install.sh` covenant (pinned, SHA256, user-level service, uninstall), Hermes allowlist documentation, release automation | Planned |
 
 The full definition — 23 functional requirements with acceptance criteria, the data model,
