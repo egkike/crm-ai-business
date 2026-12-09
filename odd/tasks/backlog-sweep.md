@@ -1,0 +1,101 @@
+# backlog-sweep — deuda post-F5
+
+Barrido de la deuda acumulada del backlog de advisories (issue #216), decidido por el owner al cerrar
+F5: **antes de abrir F6**, en lotes revisables. No agrega comportamiento nuevo: paga lo que las
+revisiones ya señalaron.
+
+## Specs
+
+### S1 — La política nueva de dueño (verbatim, issue #216)
+
+> Y la política nueva, que empieza a regir con este issue: **toda fila nueva nace con dueño existente y
+> fase nombrada, o se acepta por escrito**. «La unidad que toque X» deja de ser un dueño válido.
+
+### S2 — Qué significa «hecho» (verbatim, issue #216)
+
+> Cada fila de este barrido se cierra con **evidencia**: el test que la prueba, el `archivo:línea` que
+> la corrige, o una refutación con la prueba de por qué el hallazgo no aplica (como se hizo con
+> `merge-resolver-occ-fallback` y con R3-001 de T1). Una fila que se cierra sin evidencia es una fila
+> que va a reaparecer.
+
+### S3 — Verificar antes de tocar (runbook, regla 14)
+
+Una fila del backlog es una orden de **chequear**: su fix sugerido puede estar viejo o equivocado. Si
+al leer el código la fila ya no aplica, se cierra como `Obsolete` con la razón, nunca «arreglando» algo
+que no estaba roto.
+
+### S4 — Conteos por conteo de filas (verbatim, issue #216)
+
+> `go test -race ./...` verde por lote, y los conteos del backlog verificados **contando filas** —nunca
+> leyendo el encabezado— en cada commit que mueva filas entre secciones.
+
+### S5 — Lote 1, fila `R3-001` (review-f6e6e9139de7d911)
+
+Los estados de rechazo del export tienen dos ramas sin test: un rechazo de rol (403) y un fallo no
+semántico (500) por `renderExportRefusal` / `exportRefusalStatus`. Exige dos casos que afirmen el
+código de estado y que el cuerpo no filtre el error interno.
+
+### S6 — Lote 1, fila `R3-001` (review-c810b733524dbea9)
+
+Tras un `AddTicketNote` que sí se aplicó, un fallo al releer los eventos descarta el resultado: el
+caller recibe un error por una operación que ocurrió y puede reintentar, anexando un segundo evento
+`link enviado`. Exige responder con el evento creado, o ignorar el fallo de la relectura, con un test.
+
+### S7 — Lote 1, fila `R3-002` (review-c810b733524dbea9)
+
+`TestRecordSaleLinkAppendsAnEventOnEveryCall` afirma instantes **distintos**, que pueden coincidir con
+un reloj de grano grueso. La aserción que prueba el comportamiento (`len(appended)==2`) ya está; la de
+instantes se quita.
+
+### S8 — Lote 1, fila `R3-003` (review-c810b733524dbea9)
+
+El pin end-to-end arma su expectativa desde el formato de la relectura: un cambio de serialización lo
+rompería por formato y no por el cableado de RF23. Exige comparar contra el instante escrito.
+
+### S9 — Lote 1, fila `R3-inline-1` (review-15581ac65325dcc8)
+
+`NULLIF(c.phone,'')` no atrapa un teléfono de **sólo espacios**, que se elige como identificador crudo
+en vez de caer al email. Exige `NULLIF(TRIM(c.phone),'')` y su test.
+
+### S10 — Lote 1, fila `R3-inline-2` (review-15581ac65325dcc8)
+
+Con identificador enmascarado vacío, la plantilla emite un `<span class="card-meta">` vacío; el export
+compone la celda sin paréntesis. Exige condicionar el span a que haya identificador.
+
+## Tasks
+
+| ID | Specs | Ruta | Commit | Tarea |
+|---|---|---|---|---|
+| L1 | S5, S6, S7, S8, S9, S10 | inline | — | **Los seis advisories de F5.** Ninguno cambia comportamiento visible salvo S6 (el error honesto) y S9 (el identificador); el resto es cobertura y estabilidad. Cierra las seis filas con evidencia y baja los conteos. |
+| L2 | S1, S2, S3 | inline | — | **Cobertura de transporte**: formulario de asignar, las cinco acciones de CSRF, el href exacto del board, y las filas de FK/índice de la migración 11. Verificar cada fila antes de tocarla. |
+| L3 | S1, S2, S3 | inline | — | **Carriers que pierden el NULL y copia de agente**: `StaffSchedule.BufferMin` como `*int`, la sentencia de confirmación con jerga de tool, la máscara sin dominio. |
+| L4 | S1, S2, S3 | inline | — | **Código con defecto real**: el 404 del detalle de ticket, el TOCTOU del alta de tipos, el chip del filtro que muestra un UUID, el selector del editor de workflows. |
+
+Las filas que necesitan una decisión del owner o la migración 13 **no** entran: quedan en el backlog con
+su dueño declarado, que es el estado honesto de una fila bloqueada en producto.
+
+## Log
+
+- **L1** (owner, verbatim): «Veo que nuestro backlog de pendientes crece... en qué momento se van a ir
+  corrigiendo esos pendientes? dentro de F5 y F6 o cuando?»
+- **L2** — Decisión del owner: **«Al cerrar F5, antes de F6»**, eligiendo la opción que describía el
+  barrido «como unidad propia con su issue» y la política de dueño nueva. Se ejecuta con F5 cerrada
+  (`main @ 2cac715`), antes de abrir F6.
+- **L3** — Mediciones que motivaron la decisión, contadas sobre la columna «Dueño» de la sección
+  `Abiertos`: **34 filas** con dueño «la unidad que toque X», **9** decisiones del owner, **3** de la
+  migración 13, **≥5** con dueño de una fase ya cerrada y **≥2** refutadas mal clasificadas.
+- **L4** — **L1 entregado** (rama `chore/backlog-sweep-1`). Las **seis** filas de F5 se verificaron una
+  por una contra el código y **ninguna se refutó**. Evidencia por tipo: S5 con dos casos nuevos probados
+  por mutación de la expectativa (403/500), S6 y S9 y S10 con **RED observado**, S7 por eliminación de
+  una aserción (sin RED posible, declarado), S8 probado desviando la expectativa un carácter.
+  **S9 se aplicó más ancho que el fix sugerido**: un `TRIM(phone)` a secas dejaba el mismo defecto con un
+  teléfono de tabuladores —se observó en la corrida intermedia—, así que el juego de blancos es explícito
+  (`' '`, tab, LF, CR).
+  **Una fila cerró por medición y no por índice**: el riesgo de volumen de T5 (121–148 ms a 100k
+  tickets / 50k eventos, peor caso) entra en el tick de 60 s, así que no se abre la fila del índice.
+  **Cuatro filas de F5 reasignadas a dueño nombrado** (L3/L4 del barrido), porque las había escrito con
+  «la unidad que toque X» antes de que la política existiera: la del typed-nil del `MultiSweeper`, el
+  texto de rechazo heredado de `reports.go`, el límite configurable del ranking y el rango de las barras.
+  **Deuda de prosa saldada en el mismo commit**: el doc de `dto.SaleLinkResult.Events` ahora dice que el
+  historial puede venir vacío y por qué el caller no debe reintentar.
+  Conteos contados: `Abiertos 60`, `Aceptados 39`, `Cerrados 185 = 174 Fixed + 11 Obsolete`.

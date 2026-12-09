@@ -71,6 +71,12 @@ const (
 	// when the row has no phone, and the empty string when it has neither. They are
 	// RAW: masking is the application layer's job (auth.MaskIdentifier), never this
 	// adapter's (see domain.ClientActivity.Identifier).
+	//
+	// The phone test strips the whitespace a channel can leave in the column and not a
+	// bare `<> ''` (review R3-inline-1): a phone of only blanks names nobody, and
+	// without the TRIM it would win the COALESCE over the e-mail and reach the report
+	// as a cell of spaces. The character set is explicit because SQLite's one-argument
+	// TRIM removes spaces only, and a tab or a newline is the same non-identifier.
 	selectInactiveClients = `
 WITH client_activity AS (
     SELECT client_id, MAX(at) AS at
@@ -90,7 +96,7 @@ WITH client_activity AS (
 SELECT c.id,
        CASE WHEN a.at IS NULL OR a.at < c.created_at THEN c.created_at ELSE a.at END AS activity_at,
        c.display_name,
-       COALESCE(NULLIF(c.phone, ''), c.email, '')
+       COALESCE(NULLIF(TRIM(c.phone, ' ' || char(9) || char(10) || char(13)), ''), c.email, '')
 FROM clients c
 LEFT JOIN client_activity a ON a.client_id = c.id
 WHERE c.merged_into IS NULL

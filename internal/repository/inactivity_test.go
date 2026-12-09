@@ -304,6 +304,36 @@ func TestInactivityScanProjectsTheClientLabel(t *testing.T) {
 	}
 }
 
+// TestInactivityScanFallsThroughAWhitespacePhone pins the fall-through of the identifier
+// projection on the case an empty-string test does not catch (review R3-inline-1): a phone
+// that carries ONLY whitespace is written to the column but names nobody, so the scan has to reach
+// the e-mail instead of answering the row with blanks. A client left with a whitespace identifier
+// would reach the loyalty report masked as whitespace — a cell that says nothing while claiming a
+// datum exists.
+func TestInactivityScanFallsThroughAWhitespacePhone(t *testing.T) {
+	fixture := newInactivityFixture(t)
+	ctx := context.Background()
+
+	// Only spaces, and spaces mixed with a tab: the two shapes TRIM has to absorb.
+	seedInactivityLabeledClient(t, fixture.handle, uuid(1), "   ", "ana@negocio.example",
+		"Ana Demo", "2026-01-01T00:00:00.000Z", "")
+	seedInactivityLabeledClient(t, fixture.handle, uuid(2), " \t ", "bruno@negocio.example",
+		"Bruno Demo", "2026-01-02T00:00:00.000Z", "")
+
+	clients, err := fixture.repo.ListInactiveClients(ctx, inactivityCutoff)
+	if err != nil {
+		t.Fatalf("ListInactiveClients() error inesperado: %v", err)
+	}
+
+	want := []string{
+		uuid(1) + "=Ana Demo|ana@negocio.example",
+		uuid(2) + "=Bruno Demo|bruno@negocio.example",
+	}
+	if got := labelPairs(clients); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("etiquetas = %v, se esperaban %v (un teléfono en blanco cae al email)", got, want)
+	}
+}
+
 // TestInactivityScanBoundaryAndOrder pins the two properties the cutoff comparison
 // and the sweep's determinism rely on: the comparison is STRICT (a client exactly at
 // the cutoff is not inactive), and the answer is ordered by activity and then by
