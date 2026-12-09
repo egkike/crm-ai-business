@@ -272,10 +272,12 @@ func newFakeStaff() *fakeStaff {
 	return &fakeStaff{bookable: map[string]int{}, areas: map[string][]string{}}
 }
 
-func (f *fakeStaff) BookableStaff(_ context.Context, accountID string) (int, bool, error) {
+func (f *fakeStaff) BookableStaff(_ context.Context, accountID string) (int, bool, bool, error) {
 	f.staffLookup = append(f.staffLookup, accountID)
 	bufferMin, found := f.bookable[accountID]
-	return bufferMin, found, nil
+	// A booking never reads the presence bit: the slot arithmetic treats "no buffer" and "buffer 0"
+	// as the same zero minutes of gap. The calendar's double (schedules_test.go) models the NULL.
+	return bufferMin, found, found, nil
 }
 
 func (f *fakeStaff) BookableStaffOfArea(_ context.Context, areaID string) ([]string, error) {

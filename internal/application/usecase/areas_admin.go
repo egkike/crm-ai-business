@@ -358,6 +358,14 @@ func validateAreaName(name string) (string, error) {
 // Owner's vocabulary, everything the deletion would touch, and asks for the
 // confirmation. Nothing here is a guess — every number and every name comes from the
 // usage read of the row.
+//
+// The sentence has ONE owner and two readers — the agent in the chat and the panel, which prints it
+// VERBATIM — so it is written for both: it says what the delete would take with it and that nothing is
+// deleted until the confirmation arrives, and it names no tool vocabulary (`confirm=true`, "volvé a
+// llamar"), which on a screen is noise the Owner cannot act on. The instruction an AGENT needs lives
+// where it belongs: the tool description (internal/mcp/admin_areas.go), which tells it to call the tool
+// again with confirm once the Owner agrees (review de T6 S2,
+// R3-confirmation-sentence-speaks-agent-copy).
 func deletionConfirmationMessage(name string, usage domain.AreaUsage) string {
 	effects := make([]string, 0, 3)
 	if usage.TicketCount > 0 {
@@ -378,7 +386,7 @@ func deletionConfirmationMessage(name string, usage domain.AreaUsage) string {
 
 	return fmt.Sprintf(
 		"eliminar el área '%s' afecta lo siguiente: %s. "+
-			"Volvé a llamar con confirm=true para eliminarla definitivamente.",
+			"Si querés seguir adelante, confirmá la eliminación: no se borra nada hasta que la confirmes.",
 		name, strings.Join(effects, "; "))
 }
 

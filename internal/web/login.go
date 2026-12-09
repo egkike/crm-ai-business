@@ -178,11 +178,14 @@ func (h *Handler) renderLoginResult(w http.ResponseWriter, r *http.Request, csrf
 
 	case usecase.LoginHashUnreadable:
 		h.logSustainedDenial(email, result)
-		// ONE line, and it names the address only through auth.MaskIdentifier: the stored
-		// hash is an operator secret and a raw address is PII (AGENTS.md). No attempt was
-		// counted — this is the operator's fault, not the person's (C3/L14).
+		// ONE line, and it names the address only through auth.MaskIdentifierForAudit: the stored
+		// hash is an operator secret and the local part of an address is PII (AGENTS.md). The AUDIT
+		// mask and not the display one, because a line is read for the event, not for the person: with
+		// a domain it prints the domain (the business's, which makes the line attributable) and with
+		// no domain it prints nothing of the value. No attempt was counted — this is the operator's
+		// fault, not the person's (C3/L14).
 		log.Printf("panel: hash de contraseña ilegible para %s: el login se rechazó sin consumir intento",
-			auth.MaskIdentifier(email))
+			auth.MaskIdentifierForAudit(email))
 		page := h.loginPage(csrfValue)
 		page.Alert = msgHashUnreadable
 		h.render(w, http.StatusOK, templateLogin, page)
@@ -287,6 +290,12 @@ func (h *Handler) verifyCSRF(r *http.Request) (string, bool) {
 // logSustainedDenial is C9's consumer of auth.LoginGate.SustainedThrottle: ONE line, with the
 // distinguishable prefix, the MASKED identifier and the minutes of denial.
 //
+// It masks with auth.MaskIdentifierForAudit and not with the panel's display mask: a line is read for
+// the event, so an identifier with no domain keeps nothing of itself — the display mask keeps the last
+// four digits of a phone number for the Owner's screens, which is the client's PII in a log file
+// (review-7bc5802b0956a50f, R3-mask-without-domain-weakened). With a domain the two masks agree: the
+// domain is the business's, and it is what makes the line attributable without exposing who it was.
+//
 // It decides nothing — the ladder already did — and it never reaches the browser. The minutes
 // are the PROVEN lower bound and are reported as such: the flag means the episode has lasted
 // at least auth.LoginSustainedDenial, and the transport has no access to the anchor itself.
@@ -296,7 +305,7 @@ func (h *Handler) logSustainedDenial(email string, result usecase.LoginResult) {
 	}
 	log.Printf("%s: %s lleva al menos %d minutos denegado (%s); el operador lo libera con "+
 		"`crm-ai-business setup --clear-login-attempts`",
-		sustainedDenialPrefix, auth.MaskIdentifier(email), int(auth.LoginSustainedDenial.Minutes()), result.Status)
+		sustainedDenialPrefix, auth.MaskIdentifierForAudit(email), int(auth.LoginSustainedDenial.Minutes()), result.Status)
 }
 
 // loginPage is the render carrier of the login form in every state: the design layer's

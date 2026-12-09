@@ -757,18 +757,35 @@ func TestBookableStaffRotation(t *testing.T) {
 	})
 
 	t.Run("el staff explícito reporta su buffer", func(t *testing.T) {
-		got, found, err := repo.BookableStaff(ctx, uuid(60))
+		got, hasBuffer, found, err := repo.BookableStaff(ctx, uuid(60))
 		if err != nil || !found {
 			t.Fatalf("BookableStaff() = (%v, %v), se esperaba encontrado", found, err)
 		}
-		if got != buffer {
-			t.Fatalf("buffer = %d, se esperaba %d", got, buffer)
+		if got != buffer || !hasBuffer {
+			t.Fatalf("buffer = (%d, hasBuffer=%v), se espera (%d, true)", got, hasBuffer, buffer)
 		}
-		if _, found, err := repo.BookableStaff(ctx, uuid(62)); err != nil || found {
+		if _, _, found, err := repo.BookableStaff(ctx, uuid(62)); err != nil || found {
 			t.Fatalf("BookableStaff(no agendable) = (%v, %v), se esperaba (false, nil)", found, err)
 		}
-		if bufferMin, found, err := repo.BookableStaff(ctx, uuid(63)); err != nil || !found || bufferMin != 0 {
-			t.Fatalf("BookableStaff(sin buffer) = (%d, %v, %v), se esperaba (0, true, nil)", bufferMin, found, err)
+	})
+
+	// The two states of the nullable column, pinned at the adapter: Dani carries the column's NULL
+	// and Eva an explicit 0. Both answer 0 minutes of gap, and only the presence bit tells them apart
+	// (rider R3-staffschedule-buffer-lossy). Eva has no area membership so the rotation assertions
+	// below keep their exact lists.
+	t.Run("el NULL y el 0 explícito se distinguen", func(t *testing.T) {
+		zero := 0
+		seedBookableStaff(t, handle, staffFixture{
+			id: uuid(64), name: "Eva", bookable: true, bufferMin: &zero,
+		})
+
+		if bufferMin, hasBuffer, found, err := repo.BookableStaff(ctx, uuid(63)); err != nil || !found || hasBuffer || bufferMin != 0 {
+			t.Fatalf("BookableStaff(sin buffer) = (%d, hasBuffer=%v, %v, %v), se esperaba (0, false, true, nil)",
+				bufferMin, hasBuffer, found, err)
+		}
+		if bufferMin, hasBuffer, found, err := repo.BookableStaff(ctx, uuid(64)); err != nil || !found || !hasBuffer || bufferMin != 0 {
+			t.Fatalf("BookableStaff(0 explícito) = (%d, hasBuffer=%v, %v, %v), se esperaba (0, true, true, nil)",
+				bufferMin, hasBuffer, found, err)
 		}
 	})
 
@@ -1175,12 +1192,12 @@ func TestReplaceWeekAndBufferWritesOnlyABookableAccount(t *testing.T) {
 		if !found {
 			t.Fatal("ReplaceWeekAndBuffer() = found false para una cuenta agendable")
 		}
-		bufferMin, found, err := bookings.BookableStaff(ctx, uuid(70))
+		bufferMin, hasBuffer, found, err := bookings.BookableStaff(ctx, uuid(70))
 		if err != nil || !found {
 			t.Fatalf("BookableStaff() = (%v, %v), se esperaba encontrado", found, err)
 		}
-		if bufferMin != 20 {
-			t.Fatalf("buffer guardado = %d, se esperaba 20", bufferMin)
+		if bufferMin != 20 || !hasBuffer {
+			t.Fatalf("buffer guardado = (%d, hasBuffer=%v), se espera (20, true)", bufferMin, hasBuffer)
 		}
 	})
 

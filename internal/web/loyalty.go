@@ -87,11 +87,20 @@ type loyaltyView struct {
 	// threshold configured — and it is empty when the section carries rows or an honest empty state.
 	InactiveNotice string
 
-	// MeasureMax is the largest of the two measures across the document, and the range the bars are
-	// drawn against. Its floor is 1: a report where nothing happened draws empty bars, and a range of
-	// zero would be no range at all. One range for the whole document, so a bar means the same in the
-	// recurrence table and in the ranking.
-	MeasureMax int
+	// RecurringMax and RankingMax are the ranges the bars of each table are drawn against: the
+	// largest of the two measures of THAT table, with a floor of 1 (a report where nothing happened
+	// draws empty bars, and a range of zero would be no range at all).
+	//
+	// They are two ranges and not one, decided here: the recurrence table and the ranking are two
+	// different populations and two different orders — recurrence gathers the clients who came back,
+	// the ranking is cut by consumption — so a client who only wrote (many tickets, no booking) can
+	// sit in the first table and NOT in the ranking, and a single range would then draw the leader of
+	// the ranking at a fraction of the bar it owns (review-2de1e4cc9f8d048f, R3-003). A bar means
+	// "relative to the biggest row of THIS table", which is the only comparison the two tables make
+	// internally; the counts travel printed beside every bar, so no number is lost by not being
+	// comparable across tables.
+	RecurringMax int
+	RankingMax   int
 
 	// Notice is the sentence of a read that was refused — the role, or the unset business zone — and
 	// it replaces the report entirely: a refusal is not an empty business, so no table is drawn next
@@ -185,8 +194,8 @@ func (h *Handler) handleLoyaltyReports(w http.ResponseWriter, r *http.Request, s
 // newLoyaltyView assembles the document from the report the use case answered.
 //
 // It converts nothing and computes no aggregate: the labels, the counts, the order and the masking are
-// the carrier's. The two things it adds are presentational and cannot move a number — the noun each
-// count is read with, and the range the bars of the whole document are drawn against.
+// the carrier's. The three things it adds are presentational and cannot move a number — the noun each
+// count is read with, and the range each of the two client tables is drawn against.
 func newLoyaltyView(report usecase.LoyaltyReport) *loyaltyView {
 	view := &loyaltyView{
 		GeneratedAt:    report.GeneratedAt,
@@ -196,9 +205,10 @@ func newLoyaltyView(report usecase.LoyaltyReport) *loyaltyView {
 		TopConsumers:   loyaltyRows(report.TopConsumers),
 		Inactive:       make([]loyaltyInactiveRow, 0, len(report.Inactive)),
 		InactiveNotice: report.InactiveNotice,
-		// The floor of the bars' range: a report where nothing happened draws empty bars instead of a
-		// range of zero, which is no range.
-		MeasureMax: 1,
+		// The floor of both ranges, for the same reason: a report where nothing happened draws empty
+		// bars instead of a range of zero, which is no range.
+		RecurringMax: 1,
+		RankingMax:   1,
 	}
 	for _, client := range report.Inactive {
 		view.Inactive = append(view.Inactive, loyaltyInactiveRow{
@@ -207,11 +217,13 @@ func newLoyaltyView(report usecase.LoyaltyReport) *loyaltyView {
 			ActivityAt:  client.ActivityAt,
 		})
 	}
+	// One range per table, each measured over its OWN rows: see loyaltyView's field docs for why the
+	// document does not share one.
 	for _, client := range report.Recurring {
-		view.MeasureMax = max(view.MeasureMax, client.Tickets, client.Bookings)
+		view.RecurringMax = max(view.RecurringMax, client.Tickets, client.Bookings)
 	}
 	for _, client := range report.TopConsumers {
-		view.MeasureMax = max(view.MeasureMax, client.Tickets, client.Bookings)
+		view.RankingMax = max(view.RankingMax, client.Tickets, client.Bookings)
 	}
 	return view
 }

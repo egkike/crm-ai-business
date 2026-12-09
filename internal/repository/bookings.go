@@ -127,14 +127,28 @@ WHERE (? = '' OR ends_at > ?)
   AND (? = '' OR starts_at < ?)
 ORDER BY starts_at, id`
 
-	// selectBookableStaff answers "is this account bookable, and how much buffer
-	// does it declare?". A deactivated account is not offered: RF10's availability
-	// is what the business currently works with, and an inactive staff member has no
-	// agenda.
+	// bookableStaffPredicate is the last line of the two statements below. It is ONE constant so the
+	// read that answers the buffer and the guard that only asks "is this account bookable?" cannot
+	// disagree about who is bookable.
+	bookableStaffPredicate = `id = ? AND is_bookable = 1 AND is_active = 1`
+
+	// selectBookableStaff answers "can this account take appointments?" for the calendar write's
+	// guard, which re-proves the predicate inside its transaction. It projects a constant and not
+	// `buffer_min` on purpose: the guard never reads the buffer, and a NULL scanned into an int
+	// would turn an existence check into a scan error for exactly the accounts that have no buffer.
 	selectBookableStaff = `
-SELECT COALESCE(buffer_min, 0)
+SELECT 1
 FROM accounts
-WHERE id = ? AND is_bookable = 1 AND is_active = 1`
+WHERE ` + bookableStaffPredicate
+
+	// selectBookableStaffBuffer answers "is this account bookable, and how much buffer does it
+	// declare?" with the column's NULL PRESERVED (rider R3-staffschedule-buffer-lossy): the adapter
+	// reports the value AND its presence, because "no buffer configured" is a different fact from
+	// "buffer 0" — the slot arithmetic reads both as zero minutes of gap, the calendar does not.
+	selectBookableStaffBuffer = `
+SELECT buffer_min
+FROM accounts
+WHERE ` + bookableStaffPredicate
 
 	// selectBookableStaffOfArea returns the bookable members of one area in
 	// ROTATION order. There is no stored cursor: the rotation is derived from the
@@ -509,21 +523,25 @@ ORDER BY account_id, starts_at, id`
 // BookableStaff reports the buffer of a bookable staff account, or found=false when
 // the account does not exist, is not bookable or is inactive.
 //
-// The buffer travels as 0 when the column is NULL: NULL means "no buffer
-// configured", which for the slot arithmetic is the same as zero minutes of gap.
-func (r *BookingsRepo) BookableStaff(ctx context.Context, accountID string) (int, bool, error) {
+// The buffer travels as (minutes, present): present=false is the column's NULL — "no buffer
+// configured" — which the calendar keeps apart from an explicit 0. The slot arithmetic ignores the
+// second value and reads both as zero minutes of gap.
+func (r *BookingsRepo) BookableStaff(ctx context.Context, accountID string) (int, bool, bool, error) {
 	if strings.TrimSpace(accountID) == "" {
-		return 0, false, errors.New("repositorio de reservas: se requiere el id del staff agendable")
+		return 0, false, false, errors.New("repositorio de reservas: se requiere el id del staff agendable")
 	}
 
-	var bufferMin int
-	if err := r.db.QueryRowContext(ctx, selectBookableStaff, accountID).Scan(&bufferMin); err != nil {
+	var stored sql.NullInt64
+	if err := r.db.QueryRowContext(ctx, selectBookableStaffBuffer, accountID).Scan(&stored); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return 0, false, nil
+			return 0, false, false, nil
 		}
-		return 0, false, fmt.Errorf("repositorio de reservas: leer el staff agendable: %w", err)
+		return 0, false, false, fmt.Errorf("repositorio de reservas: leer el staff agendable: %w", err)
 	}
-	return bufferMin, true, nil
+	if !stored.Valid {
+		return 0, false, true, nil
+	}
+	return int(stored.Int64), true, true, nil
 }
 
 // BookableStaffOfArea returns the bookable members of the area in rotation order

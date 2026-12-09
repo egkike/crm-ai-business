@@ -480,7 +480,7 @@ func TestDeleteAreaDoubleGateOverTheWire(t *testing.T) {
 	assertSemanticWire(t, first, usecase.CodeConfirmationRequired,
 		"eliminar el área 'Ventas' afecta lo siguiente: 2 ticket(s) quedarán sin área (los tickets no se eliminan); "+
 			"el tipo de ticket 'venta' se quedará sin área por defecto; 1 miembro(s) del equipo perderán la membresía. "+
-			"Volvé a llamar con confirm=true para eliminarla definitivamente.")
+			"Si querés seguir adelante, confirmá la eliminación: no se borra nada hasta que la confirmes.")
 	if fixture.areas.deletes != 0 {
 		t.Fatalf("borrados = %d, el primer gate no debe borrar nada", fixture.areas.deletes)
 	}

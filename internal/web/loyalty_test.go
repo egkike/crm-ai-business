@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -287,6 +289,80 @@ func TestLoyaltyDocumentDrawsTheThreeSections(t *testing.T) {
 	// El enlace de vuelta al tablero operativo, que es el hermano de esta pantalla.
 	if !strings.Contains(body, `href="`+pathReports+`"`) {
 		t.Fatalf("el documento no enlaza a %s; el cuerpo es\n%s", pathReports, body)
+	}
+}
+
+// loyaltyBarsFixture is the shape the two ranges exist for: the recurrence table includes a client
+// who only WROTE (20 tickets, no booking), while the ranking — ordered by bookings — is led by a
+// client with 3 bookings and a single ticket. One range for the whole document would draw that
+// leader at 3/20 of the bar it owns.
+func loyaltyBarsFixture() *fakeLoyaltyReport {
+	return &fakeLoyaltyReport{
+		guard: loyaltyGuard,
+		report: usecase.LoyaltyReport{
+			GeneratedAt: loyaltyInstant,
+			TimeZone:    loyaltyZone,
+			Weeks:       12,
+			Recurring: []usecase.LoyaltyClient{
+				{ClientID: "cliente-1", DisplayName: "Ana", Identifier: auth.MaskIdentifier(loyaltyRawPhone), Tickets: 20, Bookings: 0},
+				{ClientID: "cliente-2", DisplayName: "Beto", Identifier: auth.MaskIdentifier(loyaltyRawEmail), Tickets: 3, Bookings: 1},
+			},
+			TopConsumers: []usecase.LoyaltyClient{
+				{ClientID: "cliente-3", DisplayName: "Caro", Identifier: auth.MaskIdentifier(loyaltyRawPhone), Tickets: 1, Bookings: 3},
+			},
+		},
+	}
+}
+
+// meterMaxPins the `max` attribute of every `<meter>` in document order: one pin per bar, which is
+// what makes a range that applies to the wrong table fail loudly instead of looking plausible.
+var meterMaxPins = regexp.MustCompile(`<meter min="0" max="(\d+)"`)
+
+// loyaltyTableMaxes returns the `max` of the bars of ONE table, found by splitting the document at
+// its title and at the title of the section that follows it. The tables are pinned through their
+// own headings on purpose: the range each bar is drawn against is a fact about that table.
+func loyaltyTableMaxes(t *testing.T, document, title, next string) []string {
+	t.Helper()
+	start := strings.Index(document, title)
+	if start < 0 {
+		t.Fatalf("el documento no tiene la tabla %q; el cuerpo es\n%s", title, document)
+	}
+	section := document[start:]
+	if next != "" {
+		end := strings.Index(section, next)
+		if end < 0 {
+			t.Fatalf("el documento no tiene la sección %q que sigue a %q; el cuerpo es\n%s", next, title, document)
+		}
+		section = section[:end]
+	}
+	matches := meterMaxPins.FindAllStringSubmatch(section, -1)
+	maxes := make([]string, 0, len(matches))
+	for _, match := range matches {
+		maxes = append(maxes, match[1])
+	}
+	return maxes
+}
+
+// TestLoyaltyBarsAreDrawnAgainstTheirOwnTable pins review-2de1e4cc9f8d048f R3-003: `newLoyaltyView` used
+// to compute ONE `MeasureMax` across the recurrence table and the ranking, so a row that leads the
+// ranking could be drawn against the recurrence table's biggest count and look almost empty. Each
+// table now carries its own maximum, and both are pinned: a single range again fails on the ranking
+// (it would answer 20 for a table whose leader has 3).
+func TestLoyaltyBarsAreDrawnAgainstTheirOwnTable(t *testing.T) {
+	panel := buildLoyaltyPanel(t, loyaltyBarsFixture(), auth.RoleOwner)
+
+	rec := get(panel, pathLoyaltyReports, "127.0.0.1:3002", boardCookies())
+
+	body := rec.Body.String()
+	// La reincidencia se mide contra su propio máximo (20): dos filas, dos medidas cada una.
+	recurring := loyaltyTableMaxes(t, body, "Clientes recurrentes", "Clientes inactivos")
+	if want := []string{"20", "20", "20", "20"}; !slices.Equal(recurring, want) {
+		t.Fatalf("máximos de las barras de reincidencia = %v, se esperan %v", recurring, want)
+	}
+	// El ranking se mide contra el SUYO (3): su líder llena la barra de su tabla.
+	ranking := loyaltyTableMaxes(t, body, "Ranking de consumo", "")
+	if want := []string{"3", "3"}; !slices.Equal(ranking, want) {
+		t.Fatalf("máximos de las barras del ranking = %v, se esperan %v (el rango de la reincidencia no puede gobernar la barra del líder del ranking)", ranking, want)
 	}
 }
 
