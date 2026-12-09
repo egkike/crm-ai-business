@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
 	"github.com/egkike/crm-ai-business/internal/auth"
 	"github.com/egkike/crm-ai-business/internal/domain"
 )
@@ -53,9 +54,13 @@ import (
 //   - From S6 the page also DEFINES a type, not only edits one (RF6: "el Owner define por UI
 //     (panel) ... tipos de ticket"; the backlog row RF6-ticket-type-creation-missing). The
 //     create is the SAME editor over a name nobody configured, opened by a GET that names the
-//     new type — so there is one form, one save and one owner of every row control — and the one
-//     thing this mode owns is the collision: the save is a create-or-replace, so a create must
-//     never arrive at the use case carrying a name that already exists.
+//     new type — so there is one form, one save and one owner of every row control.
+//
+//   - What the create mode owns is the COLLISION, in two places that answer the same sentence. The
+//     page reads the type list before it opens the form and before it saves, because that answer
+//     belongs where the person typed the name; and the save itself goes to the create-ONLY write,
+//     whose UNIQUE INSERT is the barrier that a read can never be — a type created between the read
+//     and the write ends in a refusal, never in somebody else's pipeline being replaced.
 
 // pathWorkflows is the editor's document, and queryWorkflowType is the `tipo` field of its
 // selector: a GET form, because reading a configuration changes nothing.
@@ -141,17 +146,22 @@ const (
 	msgWorkflowTransitionsOverLimit = "el workflow declara más transiciones de las que el panel acepta (máximo %d)."
 )
 
-// The copy of the NEW type mode, and why it is this transport's own.
+// The copy of the NEW type mode: what the person reads, and where the sentence is owned.
 //
-// The use case answers a save of an existing name with a REPLACEMENT (dto.WorkflowConfigInput is
-// create-or-replace on purpose, and usecase.SaveWorkflowConfig says so), so "this name already
-// exists" is not a workflow rule and has no owner one layer in. It is the panel's reading of the
-// form it rendered, and refusing it here is the only place where a create can be stopped BEFORE
-// it overwrites a whole pipeline.
-const (
-	msgWorkflowCreateNameMissing = "escribí el nombre del tipo de ticket que querés dar de alta."
-	msgWorkflowCreateTypeExists  = "el tipo de ticket '%s' ya existe: abrilo desde el selector para editarlo, o elegí otro nombre para el tipo nuevo."
-)
+// The EDIT writes through a create-or-replace save, so "this name already exists" is not a workflow
+// rule of that save: the panel refuses a name it can SEE configured, because that answer belongs at
+// the step where the person typed the name.
+//
+// The barrier itself is the WRITE's, and its sentence has one owner: the use case the create-only
+// write belongs to (usecase.WorkflowTypeExistsSentenceFormat). This constant is that same text,
+// formatted here for the read that runs before the form opens and before the create is saved — one
+// condition, one sentence, whichever of the two answers it.
+const msgWorkflowCreateNameMissing = "escribí el nombre del tipo de ticket que querés dar de alta."
+
+// msgWorkflowCreateTypeExists is the collision sentence, byte for byte the one the create-only write
+// answers: the text is the application layer's, and naming it here is what keeps the read's answer
+// and the write's answer from drifting apart.
+var msgWorkflowCreateTypeExists = usecase.WorkflowTypeExistsSentenceFormat
 
 // The ports the editor consumes: the narrow view of each use case, declared here so the panel's
 // tests exercise the transport and never a use case's own suite (the precedent is
@@ -173,8 +183,20 @@ type (
 	// use case before anything is written. *usecase.SaveWorkflowConfig satisfies it, and its
 	// Owner-only refusal is a *domain.SemanticError like any other business answer — which is
 	// why the page carries no second role gate.
+	//
+	// It has TWO shapes on purpose, and the page picks by what the submission means:
+	//
+	//   - Execute is the create-or-replace save: the config of this type becomes this config, which
+	//     is what an edit is.
+	//   - Create is the create-ONLY save: it writes a type that does not exist and REFUSES — writing
+	//     nothing — when the name is taken, which is the barrier the NEW type form needs
+	//     (backlog row R1-create-collision-toctou).
+	//
+	// A create must never reach Execute: a name taken between the page's read and its write would be
+	// silently replaced, and the person only meant to define a new type.
 	WorkflowConfigSaver interface {
 		Execute(ctx context.Context, caller auth.Caller, input dto.WorkflowConfigInput) (dto.WorkflowConfigResult, error)
+		Create(ctx context.Context, caller auth.Caller, input dto.WorkflowConfigInput) (dto.WorkflowConfigResult, error)
 	}
 )
 
@@ -450,11 +472,11 @@ func workflowNewConfigView(typeName string) *workflowConfigView {
 //   - A blank name never becomes a type: the use case would refuse it too, in its own sentence,
 //     but the person is typing a NAME here, not a configuration, and the page can say so at the
 //     step where it is wrong.
-//   - A name that is already configured is REFUSED, never opened for editing under the create
-//     marker: the save is a create-or-replace, so opening it would end in a save that REPLACED a
-//     whole pipeline — a state dropped, its transitions gone — without the person ever having said
-//     they meant to edit that type. The refusal names the way to the type they asked about
-//     instead: the selector opens it as the edit it is.
+//   - A name that is already configured is REFUSED, never opened as a new type: the person asked to
+//     DEFINE a type and one already carries that name, so the answer is the way to the type they
+//     asked about — the selector opens it as the edit it is. The save would refuse it too (the
+//     create-only write's UNIQUE INSERT), but a form whose save can only fail is not a form worth
+//     opening.
 //
 // Both refusals leave the FIRST PAINT on the page (the list, the selector and the create form), so
 // the person can pick the existing type or type another name, and neither has read or written
@@ -655,14 +677,18 @@ func (h *Handler) showWorkflowSentence(w http.ResponseWriter, r *http.Request, c
 	h.renderWorkflowsPage(w, r, &workflowView{CannotEdit: caller.Role != auth.RoleOwner}, sentence)
 }
 
-// workflowCreateCollision decides whether a create-mode save may reach the use case, and answers
-// the sentence when it may not.
+// workflowCreateCollision is the PRE-READ of the NEW type mode: it answers the sentence when the name
+// the form carries is already configured, so the person is told at the step where they typed it.
 //
-// The list is the check and it is READ here, on the write, because that is the only moment the
-// question has an answer that still holds: the GET refused the name it was given, and by the time
-// this body arrives the type may exist (a second tab, a Hermes call, the same person twice). The
-// comparison is workflowTypeNamed's — the store's own identity for a type name — so the barrier
-// can never be stricter than the write it guards, and never looser either.
+// It is NOT the barrier, and this file must not treat it as one. A read cannot be the barrier: the
+// type may be created between this check and the write (a second tab, a Hermes call, the same person
+// twice), and the create would then arrive at the save with a name that already exists. The barrier is
+// the create-only write (usecase.SaveWorkflowConfig.Create → the store's pure INSERT on a UNIQUE
+// name), which refuses instead of replacing — backlog row R1-create-collision-toctou. Both answer the
+// SAME sentence, from one owner.
+//
+// The comparison is workflowTypeNamed's — the store's own identity for a type name — so the pre-read
+// can never be stricter than the write that is the authority, and never looser either.
 //
 // A discovery read the use case REFUSES is answered with its sentence and no write: the panel
 // still learned nothing it could check against, and guessing is the one thing this mode must not
@@ -700,15 +726,14 @@ func (h *Handler) saveWorkflowConfiguration(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// The NEW type mode's own barrier (S6). A submission that says it means to CREATE never reaches
-	// the use case carrying a name that is already configured, because the use case would answer
-	// "replaced" and a whole pipeline would be gone. The GET already refuses that name
-	// (prepareWorkflowCreate) — this is the same refusal on the write, for a body composed by hand
-	// and for a page held open while the type was created in another tab.
+	// The NEW type mode's own pre-read (S6), which tells the person at the step where they typed the
+	// name. The BARRIER is below, in the write: this read can be stale, and the create-only write is
+	// what makes a stale one harmless instead of destructive.
 	//
 	// Only a create reads the list: the edit path below reaches the use case with the reads it has
 	// always made, and nothing more.
-	if workflowFormIsCreate(r.PostForm) {
+	creating := workflowFormIsCreate(r.PostForm)
+	if creating {
 		sentence, err := h.workflowCreateCollision(r.Context(), caller, input.TypeName)
 		if err != nil {
 			log.Printf("panel: no se pudo verificar el tipo nuevo del workflow: %v", err)
@@ -725,7 +750,11 @@ func (h *Handler) saveWorkflowConfiguration(w http.ResponseWriter, r *http.Reque
 	// the area and validates the whole configuration in one transaction, and its refusal is the
 	// sentence the page shows. handleAssignTicket (board.go) follows the same panel convention —
 	// the transport maps, the use case decides — so this is the house rule, not an omission.
-	result, err := h.deps.Workflow.Save.Execute(r.Context(), caller, input)
+	//
+	// WHICH write is the mode's, and it is the whole point of the row this fixes: a create goes to the
+	// create-ONLY save, whose pure INSERT refuses a name that was taken after the pre-read instead of
+	// replacing the pipeline somebody just defined.
+	result, err := h.workflowSave(r.Context(), caller, input, creating)
 	if err != nil {
 		var semantic *domain.SemanticError
 		if errors.As(err, &semantic) {
@@ -739,9 +768,23 @@ func (h *Handler) saveWorkflowConfiguration(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// The result's type name, not the input's: the save is a create-or-replace and the use case
-	// answers the canonical name the database now holds.
+	// The result's type name, not the input's: the use case answers the canonical name the database
+	// now holds, and it is the one the redirect reopens.
 	h.workflowRedirect(w, r, caller, result.Config.TypeName, msgOperationDone)
+}
+
+// workflowSave is the write a save submission means: the create-ONLY save for a submission that
+// carries the NEW type marker, the create-or-replace save for an edit.
+//
+// The distinction is the submission's own marker and it authorizes nothing — the write authority is
+// still the use case's — but it is what keeps a create from reaching a write that REPLACES: a name
+// taken between this page's read and this write must end in a refusal, never in somebody else's
+// pipeline being overwritten.
+func (h *Handler) workflowSave(ctx context.Context, caller auth.Caller, input dto.WorkflowConfigInput, creating bool) (dto.WorkflowConfigResult, error) {
+	if creating {
+		return h.deps.Workflow.Save.Create(ctx, caller, input)
+	}
+	return h.deps.Workflow.Save.Execute(ctx, caller, input)
 }
 
 // rerenderWorkflowRows answers the editor's row controls: `+ agregar estado`,
@@ -822,13 +865,18 @@ func (h *Handler) showWorkflowSubmission(w http.ResponseWriter, r *http.Request,
 		CannotEdit: caller.Role != auth.RoleOwner,
 		// The page that answers a submission keeps the SHAPE of the submission, exactly as it
 		// keeps its rows: a create that was refused comes back as a create, with the marker still
-		// on its form, so the second attempt is refused by the same barrier instead of quietly
-		// becoming the replacement the first one was stopped from being. The role is asked again
-		// for the same reason every other rendering decision asks it: the marker opens the editor,
-		// and there is no editor to open for a reader who may not edit.
+		// on its form, so the second attempt is decided by the same rule — the create-only write —
+		// instead of quietly becoming the replacement the first one was stopped from being. The role
+		// is asked again for the same reason every other rendering decision asks it: the marker
+		// opens the editor, and there is no editor to open for a reader who may not edit.
 		Creating: workflowFormIsCreate(r.PostForm) && caller.Role == auth.RoleOwner,
 	}
-	selected := ""
+	// The selector's selection is the type the submission NAMED, and it survives having no rows:
+	// an unreadable table cannot be rendered, but it is still a submission about one type, and
+	// `selected = ""` silently stopped pointing at the type the person had open (backlog row
+	// R3-002 of review-dba424551b9930f6). The name is trimmed exactly as the read path trims the
+	// query, so the selector compares the identity the store uses.
+	selected := strings.TrimSpace(r.PostForm.Get(queryWorkflowType))
 	if rows != nil {
 		view.Config = workflowConfigViewFromRows(rows)
 		selected = view.Config.TypeName

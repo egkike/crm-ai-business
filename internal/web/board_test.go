@@ -1399,3 +1399,115 @@ func TestBoardFailsClosedWhenTheNameReadBreaks(t *testing.T) {
 		t.Fatalf("GET / con la lectura de nombres rota = %d, se espera 500", rec.Code)
 	}
 }
+
+// TestBoardNamesTheFilteredAssigneeInsteadOfTheUUID pins B3's assignee chip: a filter that names an
+// account whose id is NOT among the page's rows — a view with no tickets of that person, a page past
+// the last one — used to print `asignado a <uuid>`, because the page's name read resolves the
+// VISIBLE assignees and the filter was never one of them. The chip's label now comes from the same
+// narrow read, so the identifier never reaches the document.
+//
+// The filter keeps its SEMANTICS: the query still narrows by that account, the chip still removes
+// exactly that narrowing, and the only thing that changed is where its label comes from. The value
+// the filter FORM carries is still the submitted id — that field is what a person types or pastes,
+// and turning it into a selector of the team is S3b's own work, not this row's.
+func TestBoardNamesTheFilteredAssigneeInsteadOfTheUUID(t *testing.T) {
+	const filtered = otherAccount
+
+	board := panelBoardFakes()
+	list := &visibilityBoard{}
+	board.List = list
+	names := &stubAssigneeNames{names: map[string]string{filtered: "Ana Pérez"}}
+	board.AssigneeNames = names
+	board.Accounts = &stubStanding{standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleOwner)}}
+	panel := buildBoardPanel(t, signedIn(t), board)
+
+	rec := get(panel, "/?assignee="+filtered, "127.0.0.1:3002", authenticated())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / con el filtro de asignado = %d, se espera 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "Quitar «asignado a Ana Pérez»") {
+		t.Fatalf("el chip del filtro no muestra el nombre de la cuenta; el cuerpo es\n%s", body)
+	}
+	if strings.Contains(body, "asignado a "+filtered) {
+		t.Fatalf("el chip del filtro sigue mostrando el UUID de la cuenta; el cuerpo es\n%s", body)
+	}
+
+	// La lectura que resuelve el chip es la misma del slice, y pide el id del FILTRO: la página no
+	// trae ninguna fila que lo nombre.
+	if len(names.reads) != 1 {
+		t.Fatalf("lecturas de nombres = %d, se espera una", len(names.reads))
+	}
+	if got := names.reads[0]; len(got) != 1 || got[0] != filtered {
+		t.Fatalf("la lectura pidió %v, se esperaba una sola vez la cuenta del filtro", got)
+	}
+
+	// El filtro no cambió de semántica: el mismo recorte por cuenta, y el chip quita sólo eso.
+	if got := list.queries[0].AssignedTo; got != filtered {
+		t.Fatalf("la consulta recortó por %q, se espera la cuenta del filtro", got)
+	}
+	if !strings.Contains(body, `href="/">Quitar «asignado a Ana Pérez»`) {
+		t.Fatalf("el chip no apunta a la misma vista sin el filtro; el cuerpo es\n%s", body)
+	}
+}
+
+// TestTheAssigneeFilterIsNamedOnceAlongsideItsPage pins the deduplication: when the page's rows DO
+// name the filtered account, the filter adds nothing to the read — one request asks for that id
+// once, not twice — and the chip still shows the name.
+func TestTheAssigneeFilterIsNamedOnceAlongsideItsPage(t *testing.T) {
+	const (
+		ticket   = "11111111-1111-4111-8111-111111111111"
+		filtered = otherAccount
+	)
+
+	board := panelBoardFakes()
+	board.List = &visibilityBoard{tickets: []dto.TicketRecord{boardTicket(ticket, "nuevo", filtered)}}
+	names := &stubAssigneeNames{names: map[string]string{filtered: "Ana Pérez"}}
+	board.AssigneeNames = names
+	board.Accounts = &stubStanding{standing: dto.AccountEligibility{Exists: true, Enabled: true, Role: string(auth.RoleOwner)}}
+	panel := buildBoardPanel(t, signedIn(t), board)
+
+	body := get(panel, "/?assignee="+filtered, "127.0.0.1:3002", authenticated()).Body.String()
+
+	if !strings.Contains(body, "Quitar «asignado a Ana Pérez»") {
+		t.Fatalf("el chip del filtro no muestra el nombre de la cuenta; el cuerpo es\n%s", body)
+	}
+	if len(names.reads) != 1 {
+		t.Fatalf("lecturas de nombres = %d, se espera una", len(names.reads))
+	}
+	if got := names.reads[0]; len(got) != 1 || got[0] != filtered {
+		t.Fatalf("la lectura pidió %v, se espera la cuenta una sola vez", got)
+	}
+}
+
+// TestTheAssigneeFilterKeepsTheChipsOwners pins the two labels that are NOT an account id: the
+// unassigned pool and the caller's own queue never reach the name read, and they keep their own
+// copy.
+func TestTheAssigneeFilterKeepsTheChipsOwners(t *testing.T) {
+	cases := []struct {
+		filter string
+		want   string
+	}{
+		{filter: assigneeNone, want: "Quitar «sin asignar»"},
+		{filter: boardAccount, want: "Quitar «asignados a mí»"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.filter, func(t *testing.T) {
+			board := panelBoardFakes()
+			names := &stubAssigneeNames{}
+			board.AssigneeNames = names
+			panel := buildBoardPanel(t, signedIn(t), board)
+
+			body := get(panel, "/?assignee="+tc.filter, "127.0.0.1:3002", authenticated()).Body.String()
+
+			if !strings.Contains(body, tc.want) {
+				t.Fatalf("el chip no dice %q; el cuerpo es\n%s", tc.want, body)
+			}
+			if len(names.reads) != 0 {
+				t.Fatalf("el chip leyó nombres para %q: %v", tc.filter, names.reads)
+			}
+		})
+	}
+}

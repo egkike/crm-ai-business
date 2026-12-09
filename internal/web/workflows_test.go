@@ -65,23 +65,47 @@ func (s *stubTicketTypes) Execute(_ context.Context, caller auth.Caller) (dto.Ti
 	return s.result, nil
 }
 
-// stubWorkflowSave is RF6's save as the transport calls it.
+// stubWorkflowSave is RF6's save as the transport calls it, in BOTH of its shapes: the
+// create-or-replace write of an edit (Execute) and the create-only write of the NEW type form
+// (Create).
 //
 // guard models the use case's OWN authorization (requireWorkflowOwner): the save use case refuses
 // before it touches anything, so a test can prove that a refusal leaves nothing written without
 // re-implementing the Owner rule in the transport. written is the "it actually stored" column:
 // only a call that passed the guard appends to it.
+//
+// Both methods append to the same callers/inputs/written columns — from the transport's side they are
+// the write — and each counts its OWN calls, so a test can pin which one the request took.
 type stubWorkflowSave struct {
-	result dto.WorkflowConfigResult
-	err    error
-	guard  func(auth.Caller) error
+	result    dto.WorkflowConfigResult
+	err       error
+	createErr error
+	guard     func(auth.Caller) error
 
 	callers []auth.Caller
 	inputs  []dto.WorkflowConfigInput
 	written []dto.WorkflowConfigInput
+
+	executeCalls int
+	createCalls  int
 }
 
 func (s *stubWorkflowSave) Execute(_ context.Context, caller auth.Caller, input dto.WorkflowConfigInput) (dto.WorkflowConfigResult, error) {
+	s.executeCalls++
+	return s.store(caller, input, s.err)
+}
+
+func (s *stubWorkflowSave) Create(_ context.Context, caller auth.Caller, input dto.WorkflowConfigInput) (dto.WorkflowConfigResult, error) {
+	s.createCalls++
+	failure := s.err
+	if failure == nil {
+		failure = s.createErr
+	}
+	return s.store(caller, input, failure)
+}
+
+// store is the shared body: the guard the use case applies, then the answer and the "written" column.
+func (s *stubWorkflowSave) store(caller auth.Caller, input dto.WorkflowConfigInput, failure error) (dto.WorkflowConfigResult, error) {
 	s.callers = append(s.callers, caller)
 	s.inputs = append(s.inputs, input)
 	if s.guard != nil {
@@ -89,8 +113,8 @@ func (s *stubWorkflowSave) Execute(_ context.Context, caller auth.Caller, input 
 			return dto.WorkflowConfigResult{}, err
 		}
 	}
-	if s.err != nil {
-		return dto.WorkflowConfigResult{}, s.err
+	if failure != nil {
+		return dto.WorkflowConfigResult{}, failure
 	}
 	s.written = append(s.written, input)
 	return s.result, nil
@@ -1683,4 +1707,126 @@ func TestNewHandlerRefusesAnIncompleteWorkflowSurface(t *testing.T) {
 			t.Fatal("NewHandler() = nil error, se espera el rechazo de un panel sin editor de workflows")
 		}
 	})
+}
+
+// TestWorkflowsSubmissionWithoutRowsKeepsTheSubmittedTypeSelected pins the answer to a submission
+// this transport could not rebuild: the body named a row its own table does not have, so there are
+// no rows to render and the sentence is the page's whole content (the shape of a refused read).
+//
+// What must NOT be lost is the SELECTION. The selector is how the person sees which type they were
+// editing, and an unreadable table used to render it with `selected = ""` — no option marked — so the
+// document silently stopped pointing at the type the person had open (backlog row R3-002 of
+// review-dba424551b9930f6). The submitted `tipo` is the selection, rows or no rows.
+func TestWorkflowsSubmissionWithoutRowsKeepsTheSubmittedTypeSelected(t *testing.T) {
+	workflow, _, _, save := scriptedWorkflow()
+	panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+	form := workflowSaveForm()
+	form.Set(queryWorkflowType, "reclamo")
+	// A checkbox that names a row the states table does not have: the lenient reading has no table
+	// to rebuild, which is exactly the `rows == nil` path.
+	form.Set(formStateOnEnter, "9")
+
+	rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST de una tabla ilegible = %d, se espera 200 con la sentencia", rec.Code)
+	}
+	if len(save.inputs) != 0 || len(save.written) != 0 {
+		t.Fatalf("una tabla ilegible llegó al guardado: %v", save.inputs)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, msgWorkflowStateFieldsMisaligned) {
+		t.Fatalf("la página no dice %q; el cuerpo es\n%s", msgWorkflowStateFieldsMisaligned, body)
+	}
+	// El selector sigue apuntando al tipo que la persona estaba editando.
+	if !strings.Contains(body, `<option value="reclamo" selected>`) {
+		t.Fatalf("el selector perdió la selección del tipo enviado; el cuerpo es\n%s", body)
+	}
+	if strings.Contains(body, `<option value="consulta" selected>`) {
+		t.Fatalf("el selector marca otro tipo; el cuerpo es\n%s", body)
+	}
+	// Sin filas que renderizar la sentencia es todo el contenido: ni tablas ni formulario de edición.
+	if strings.Contains(body, `name="estado_nombre"`) {
+		t.Fatalf("una tabla que no se pudo leer igual renderizó el editor; el cuerpo es\n%s", body)
+	}
+}
+
+// --- the create-only write (backlog row R1-create-collision-toctou) -------------
+
+// TestWorkflowsCreateIsSavedByTheCreateOnlyWrite pins WHICH write the NEW type form reaches: the
+// create-only one. The panel's pre-read refuses a name it can already see configured, but a read
+// taken before the save cannot be the barrier — a type created between that read and this request's
+// write would be REPLACED by the create-or-replace save (a whole pipeline gone, by somebody who only
+// meant to define a new type). The barrier is the store's INSERT, so the create has to arrive at the
+// write that has one.
+func TestWorkflowsCreateIsSavedByTheCreateOnlyWrite(t *testing.T) {
+	workflow, _, _, save := scriptedWorkflow()
+	save.result = dto.WorkflowConfigResult{Config: domain.WorkflowConfig{TypeName: "postventa"}, Created: true}
+	panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+	// El marcador del alta y un nombre que el listado del fixture no tiene: la barrera previa deja
+	// pasar, y lo que se pinea es la escritura a la que llega.
+	rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), workflowCreateForm())
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST del alta = %d, se espera 303", rec.Code)
+	}
+	if save.createCalls != 1 {
+		t.Fatalf("escrituras de alta = %d, se espera una", save.createCalls)
+	}
+	if save.executeCalls != 0 {
+		t.Fatalf("el alta pasó por el guardado create-or-replace: %d llamadas", save.executeCalls)
+	}
+}
+
+// TestWorkflowsEditIsStillSavedByTheCreateOrReplace pins the other side: a submission WITHOUT the NEW
+// type marker keeps the write it always had, and never pays for the create-only path.
+func TestWorkflowsEditIsStillSavedByTheCreateOrReplace(t *testing.T) {
+	workflow, _, _, save := scriptedWorkflow()
+	panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+	if rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), workflowSaveForm()); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST de la edición = %d, se espera 303", rec.Code)
+	}
+
+	if save.executeCalls != 1 {
+		t.Fatalf("escrituras de edición = %d, se espera una", save.executeCalls)
+	}
+	if save.createCalls != 0 {
+		t.Fatalf("la edición pasó por el alta: %d llamadas", save.createCalls)
+	}
+}
+
+// TestWorkflowsCreateRendersTheWritesCollisionRefusal pins the answer to the case the pre-read CANNOT
+// see: the name was free when this page's barrier read it, and the type exists by the time the write
+// runs. The write refuses (created=false, the sentence), and the panel renders that refusal over the
+// rows the person typed — never a redirect that would discard them, and never a creation.
+func TestWorkflowsCreateRendersTheWritesCollisionRefusal(t *testing.T) {
+	workflow, _, _, save := scriptedWorkflow()
+	// El tipo se creó entre la lectura y la escritura: el alta vuelve con el rechazo del caso de uso.
+	save.createErr = rejection(workflowCreateExistsSentence("postventa"))
+	panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+	rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), workflowCreateForm())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST del alta que el almacén rechazó = %d, se espera el 200 con la sentencia y las filas", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("el rechazo redirigió a %q: eso descarta lo que la persona tipeó", got)
+	}
+	if save.createCalls != 1 || len(save.written) != 0 {
+		t.Fatalf("llamadas al alta = %d, escrituras = %d; se espera una llamada y nada escrito", save.createCalls, len(save.written))
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, html.EscapeString(workflowCreateExistsSentence("postventa"))) {
+		t.Fatalf("la página no dice %q; el cuerpo es\n%s", workflowCreateExistsSentence("postventa"), body)
+	}
+	// Las filas enviadas vuelven, y el formulario sigue siendo el del alta.
+	for _, want := range []string{`name="alta" value="1"`, `name="estado_nombre" type="text" value="abierto"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("la página del rechazo no conserva %q; el cuerpo es\n%s", want, body)
+		}
+	}
 }
