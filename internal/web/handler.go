@@ -14,7 +14,9 @@
 // the merge of two duplicate rows), which are the settings screens the slices add here, plus the
 // operational dashboard (pathReports) of RF17's F4 half — one read-only document with the counts of
 // open and overdue tickets and the weekly trend — and, from F5 on, the loyalty report
-// (pathLoyaltyReports): recurrence, inactive clients and the ranking of consumption.
+// (pathLoyaltyReports): recurrence, inactive clients and the ranking of consumption, plus the export
+// of the seven reports of the two screens (pathReportsExport, T4 of odd/tasks/loyalty-alerts.md) in
+// CSV and JSON.
 //
 // The use cases those verbs need are wired at composition (C8 item 7): a missing dependency
 // must refuse to start with a Spanish message, never panic on the first form submission.
@@ -323,6 +325,12 @@ func (h *Handler) routes() *http.ServeMux {
 	// rendering of the use case's own sentences. Its window is a declared constant of the application
 	// layer, so this route reads no query parameter at all.
 	mux.Handle(pathLoyaltyReports, h.withSession(h.handleLoyaltyReports))
+
+	// El export CSV/JSON (T4 de odd/tasks/loyalty-alerts.md): UN GET más de la superficie de reportes,
+	// montado junto a las dos pantallas que sirve. Sin sesión contesta el 303 de siempre, un método
+	// distinto el 405 español del panel, y la lista blanca de `reporte` se resuelve dentro del handler
+	// ANTES de cualquier caso de uso — la ruta no despacha sobre el texto que llegó.
+	mux.Handle(pathReportsExport, h.withSession(h.handleReportExport))
 
 	mux.Handle("/", h.withSession(h.handleDocument))
 	return mux

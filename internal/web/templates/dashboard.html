@@ -32,6 +32,10 @@
 
     <section class="board-tickets" aria-labelledby="open-by-type-title">
       <h2 class="board-section-title" id="open-by-type-title">Tickets abiertos por tipo</h2>
+      <!-- El export de T4: el archivo de ESTA tabla, en los dos formatos, desde la tabla misma. Los
+           enlaces son literales porque el slug es de la lista blanca del handler (export.go) —ninguno
+           sale de un dato— y el CSV se descarga como adjunto. -->
+      <p class="card-meta">Exportar: <a href="/reportes/export?reporte=abiertos-por-tipo&amp;formato=csv">CSV</a> · <a href="/reportes/export?reporte=abiertos-por-tipo&amp;formato=json">JSON</a></p>
       <table class="board-table">
         <caption>Tickets abiertos hoy, agrupados por tipo, del que más tiene al que menos.</caption>
         <thead>
@@ -57,6 +61,7 @@
 
     <section class="board-tickets" aria-labelledby="overdue-by-type-title">
       <h2 class="board-section-title" id="overdue-by-type-title">Tickets vencidos por tipo</h2>
+      <p class="card-meta">Exportar: <a href="/reportes/export?reporte=vencidos-por-tipo&amp;formato=csv">CSV</a> · <a href="/reportes/export?reporte=vencidos-por-tipo&amp;formato=json">JSON</a></p>
       <table class="board-table">
         <caption>Tickets abiertos cuyo vencimiento ya pasó, agrupados por tipo.</caption>
         <thead>
@@ -82,6 +87,7 @@
 
     <section class="board-tickets" aria-labelledby="overdue-by-area-title">
       <h2 class="board-section-title" id="overdue-by-area-title">Tickets vencidos por área</h2>
+      <p class="card-meta">Exportar: <a href="/reportes/export?reporte=vencidos-por-area&amp;formato=csv">CSV</a> · <a href="/reportes/export?reporte=vencidos-por-area&amp;formato=json">JSON</a></p>
       <table class="board-table">
         <caption>Tickets abiertos cuyo vencimiento ya pasó, agrupados por área. Los que no están en ninguna cola se leen en la fila «sin área».</caption>
         <thead>
@@ -107,6 +113,9 @@
 
     <section class="board-tickets" aria-labelledby="trend-title">
       <h2 class="board-section-title" id="trend-title">Tendencia semanal</h2>
+      <!-- La ventana viaja en el enlace del export: la misma que la persona está mirando, con la clave
+           que el tablero ya lee y el mismo parser del handler (reportsWeeks). -->
+      <p class="card-meta">Exportar: <a href="/reportes/export?reporte=actividad-semanal&amp;semanas={{.Reports.Weeks}}&amp;formato=csv">CSV</a> · <a href="/reportes/export?reporte=actividad-semanal&amp;semanas={{.Reports.Weeks}}&amp;formato=json">JSON</a></p>
       <!-- Cómo se dibuja sin JS y sin una gráfica: una fila por semana de la ventana —las semanas
            vacías también, una barra que saltea una semana une dos semanas lejanas y miente—, cada una
            con las dos series. La barra es el elemento nativo que mide un valor dentro de un rango, y

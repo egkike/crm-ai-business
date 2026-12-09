@@ -172,3 +172,27 @@ Filas del backlog que esta fase **no** cierra, con su razón: `merge-closes-only
   corregir el sustantivo en una unidad que ya toque `reports.go`. (c) El test del panel que prueba que
   un identificador crudo no aparece pina el documento actual con el carrier ya enmascarado: la prueba
   **fuerte** de la máscara es la del caso de uso, y así está declarado en la cabecera del test.
+- **L11** — **T2+T3 entregadas a `main`**: PR #210 squash-mergeada en `0a4531b`, CI de `main` verde
+  sobre ese SHA exacto. Recibo `review-2de1e4cc9f8d048f` quemado antes del merge; sus tres advisories
+  (R3-001/2/3) entran al backlog en el commit de T4.
+- **L12** — **T4 entregada** (export CSV/JSON por reporte): `GET /reportes/export` con allowlist
+  estricta de siete slugs resuelta ANTES de tocar un caso de uso, CSV por `encoding/csv` con citado
+  RFC 4180 y guard de fórmulas, `Content-Disposition` armado sólo con el slug y el instante de la
+  lectura, JSON tipado, `no-store` en los dos, y las mismas vistas que las pantallas para que el
+  archivo diga exactamente lo mismo que el documento. `?semanas` se lee con el parser existente y su
+  misma sentencia.
+  **Evidencia del guard, por mutación y mía**: desactivar el prefijo de `guardExportCell` hace fallar
+  `TestTheFormulaGuardNeutralizesEveryTrigger`; restaurar el archivo byte a byte lo vuelve a poner en
+  verde (`cmp` OK).
+  **Desviación registrada, no reparada**: el writer NO trabajó test-first en esta unidad
+  (implementación antes que tests) y así lo declaró; no se inventó RED retroactivo. La pieza crítica
+  tiene evidencia por mutación; el resto de la matriz queda con el registro honesto.
+  **Defecto del padre corregido**: el brief pedía comentarios en español y el paquete los tiene en
+  inglés; `export.go` quedó como el único archivo en español y se tradujo —prueba mecánica: el hash de
+  las líneas ejecutables es idéntico antes y después—, dejando en español sólo la superficie de
+  producto (errores semánticos, encabezados CSV, copia de pantalla).
+  **Donde el writer tuvo razón contra el brief**: sin sesión el panel responde **303**, no 302; siguió
+  el código. Y los estados de rechazo (400/403/409) son una decisión de transporte que el spec no
+  fijaba; queda escrita acá.
+  **Tamaño**: 1148 líneas autoradas en un commit (759 ejecutables). No hay corte por capa natural —código
+  y tests de la misma unidad—, así que excede la guía sin partirse; queda registrado.
