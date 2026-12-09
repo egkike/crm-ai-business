@@ -268,8 +268,15 @@ El segundo paso, y por separado:
 # → crm-ai-business setup: zona horaria del negocio guardada: America/Argentina/Buenos_Aires   (exit 0)
 ```
 
-`--business-name` es opcional. La zona es **dato del negocio**, no del despliegue: no viaja
-en una variable de entorno, se guarda con el perfil y viaja con los datos.
+`--business-name` **no es opcional en una instalación nueva**: la zona es **dato del negocio**, no del despliegue —no viaja en una variable de entorno, se guarda con el perfil y viaja con los datos—, y en una base recién migrada ese perfil todavía no existe. Sin el nombre, el comando se rechaza sin escribir nada:
+
+```text
+$ ./crm-ai-business setup --timezone=America/Argentina/Buenos_Aires
+crm-ai-business: setup: repositorio de reservas: el perfil del negocio no existe y crear la zona horaria requiere el nombre del negocio
+# → exit 1
+```
+
+Si el perfil ya existe —porque el Owner lo creó desde la sección de identidad del panel— el nombre no hace falta y el flag se ignora.
 
 Un nombre que el binario no puede cargar se rechaza sin escribir nada:
 

@@ -1157,3 +1157,96 @@ de siempre: `go test -race ./...`.
   `demo-owner-2026-ok`. Ninguno es una identidad real, y ninguno va a la base de un cliente.
 - La demo no reemplaza la suite: `go test -race ./...` es la barra; este guion es la
   narración de lo que el panel ya hace.
+
+## Demo F5 — fidelización: el cliente que se fue y el lead que enfrió
+
+**Objetivo**: ver el sistema recuperar clientes por su cuenta —el recordatorio de inactividad y la
+alerta de seguimiento al vendedor— y leer los reportes que lo cuentan, todo desde el binario único.
+
+### 0. Preparación
+
+```bash
+pnpm --dir web build                       # estilos del panel (los embebe go:embed)
+go build -o /tmp/crm-ai-business ./cmd/server
+
+export MCP_DB_PATH="$(mktemp -d)/f5.db"
+export MCP_PORT=3101 PANEL_PORT=3102 MCP_SCHEDULER_TICK=2s   # tick corto: la demo no espera minutos
+```
+
+El bootstrap son **dos invocaciones** y la segunda lleva el nombre del negocio, porque en una base
+recién migrada el perfil todavía no existe:
+
+```bash
+printf 'demo-owner-2026-ok\n' | /tmp/crm-ai-business setup --create-owner \
+  --phone=+5491100000001 --email=owner@demo.local --display-name="Duenio Demo" --password-stdin
+/tmp/crm-ai-business setup --timezone=America/Argentina/Buenos_Aires --business-name="Negocio Demo"
+```
+
+Los dos umbrales son del panel (`/settings/perfil`, sección de fidelización). Para la corrida se
+fijaron en 30 días de inactividad y 1 día de seguimiento de lead.
+
+### 1. El lead que enfrió
+
+Un cliente abre su ticket de venta —y no manda `client_id`: **un cliente abre siempre el suyo**—, y
+Hermes comparte el link y lo registra:
+
+```bash
+curl -s 127.0.0.1:3101/mcp -H 'Content-Type: application/json' -H 'X-Caller-Id: +5491100000002' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_ticket",
+       "arguments":{"ticket_type":"venta","motive":"quiere comprar el producto"}}}'
+
+curl -s 127.0.0.1:3101/mcp -H 'Content-Type: application/json' -H 'X-Caller-Id: +5491100000001' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mark_sale_link_sent",
+       "arguments":{"ticket_id":"<id del ticket>"}}}'
+```
+
+El evento queda con el literal exacto `link enviado` y el actor de quien lo registró. **El mismo tool
+desde el cliente se rechaza** (`role_not_allowed`): registrar que el link viajó es una operación del
+negocio, y un cliente que pudiera hacerlo reiniciaría el reloj del vendedor.
+
+Pasado el umbral sin compra, el tick encola **una** alerta `seguimiento-lead` dirigida a la cuenta
+asignada —`get_pending_alerts` la entrega—, y no la repite: cuatro ticks más tarde el conteo es el
+mismo.
+
+### 2. El cliente que se fue
+
+Un cliente sin actividad por encima del umbral —en la corrida se backdateó su registro con SQL, porque
+una demo no espera 30 días— recibe **un** recordatorio `inactividad` dirigido al cliente, con la misma
+propiedad de no-spam. Las dos reglas comparten el tick y fallan por separado: una regla rota no silencia
+a la otra.
+
+### 3. Los reportes y el export
+
+Con sesión en el panel (`127.0.0.1:3102`), `/reportes` y `/reportes/fidelizacion` traen las tablas con
+**las dos medidas**: tickets (todo contacto) y turnos (uso del servicio). Cada tabla tiene su par de
+enlaces de export; los siete reportes responden en los dos formatos:
+
+```bash
+curl -s -b jar -o ranking.csv '127.0.0.1:3102/reportes/export?reporte=ranking&formato=csv'
+# → Content-Type: text/csv; charset=utf-8
+# → Content-Disposition: attachment; filename="ranking-20261209.csv"
+# → Cliente,Tickets · todo contacto,Turnos · uso del servicio
+#    Cliente Demo (**********0002),1,0
+```
+
+Un nombre de reporte fuera de la allowlist responde **400** y no toca ningún caso de uso. Las celdas
+que empiezan con `=`, `+`, `-`, `@`, tabulador o CR salen con comilla inicial: el archivo se abre en una
+planilla y una fórmula se ejecutaría ahí.
+
+### 4. Lo que esta demo prueba
+
+- El recordatorio de inactividad se emite **una vez** y vuelve a armarse sólo con actividad nueva.
+- La alerta de seguimiento llega **al vendedor asignado**, y sin asignado no se emite.
+- El productor del evento existe: sin él la regla habría nacido inerte.
+- Los reportes y los siete exports dicen **lo mismo que la pantalla**, con los identificadores
+  enmascarados.
+- La fase entera corre desde el **binario único**, en loopback, sin Node en producción.
+
+### Notas de honestidad
+
+- Las dos ventanas se forzaron **backdateando timestamps con `sqlite3`**: sin eso una demo de
+treinta días no se puede narrar. El código que decide no cambió por eso.
+- Los identificadores de esta corrida son genéricos (`+5491100000001`, `owner@demo.local`,
+  `demo-owner-2026-ok`) y ninguno es una identidad real.
+- La medición del barrido a escala (100k tickets / 50k eventos) está en
+  `odd/tasks/loyalty-alerts.md`, L17: **121–148 ms**, con el tick por defecto de 60 s.
