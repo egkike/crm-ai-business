@@ -817,6 +817,56 @@ func TestWorkflowsSaveRequiresTheCSRF(t *testing.T) {
 			}
 		})
 	}
+
+	// The row controls get their own direct pin. `agregar_estado`, `agregar_transicion` and the
+	// two `quitar_*` answer 200 with the submitted rows REBUILT on the page, so each of them is a
+	// body that could reflect what it was sent; only `guardar` was pinned above, and the other four
+	// were covered by implication — the shared prologue runs before the dispatcher, so the 403
+	// holds for all five, which is exactly what this walks.
+	t.Run("el par desigual en las cinco acciones del editor", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			action string
+		}{
+			{name: "guardar", action: actionSaveWorkflow},
+			{name: "agregar estado", action: actionAddWorkflowState},
+			{name: "agregar transición", action: actionAddWorkflowTransition},
+			{name: "quitar estado", action: actionRemoveWorkflowState + ":0"},
+			{name: "quitar transición", action: actionRemoveWorkflowTransition + ":0"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				workflow, types, config, save := scriptedWorkflow()
+				panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+				// La fila que la persona estaba llenando lleva un valor que sólo este cuerpo tiene:
+				// si el 403 reflejara lo enviado, esta es la cadena que volvería.
+				const echo = "eco-que-no-debe-volver"
+				form := workflowSaveForm()
+				form.Set(formWorkflowAction, tc.action)
+				form[formStateName][2] = echo
+				form.Set(formFieldCSRF, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+				rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("POST accion=%s con el par desigual = %d, se espera 403", tc.action, rec.Code)
+				}
+				body := rec.Body.String()
+				if !strings.Contains(body, msgCSRFRejected) {
+					t.Fatalf("el 403 de accion=%s no dice %q", tc.action, msgCSRFRejected)
+				}
+				if strings.Contains(body, echo) {
+					t.Fatalf("el 403 de accion=%s repite lo enviado; el cuerpo es\n%s", tc.action, body)
+				}
+				if len(save.inputs) != 0 || types.calls != 0 || len(config.types) != 0 {
+					t.Fatalf("accion=%s con el par desigual alcanzó casos de uso: save=%v tipos=%d config=%v",
+						tc.action, save.inputs, types.calls, config.types)
+				}
+			})
+		}
+	})
 }
 
 // TestWorkflowsSaveWithoutASessionAnswersTheLogin pins B1 on the write route: the session is

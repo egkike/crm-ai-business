@@ -2,6 +2,7 @@ package web
 
 import (
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"testing"
@@ -128,12 +129,21 @@ func TestTicketDetailRendersTheFactsAndTheServerOfferedTransitions(t *testing.T)
 // TestTicketDetailFormsCarryTheTokenAndTheBoardView pins the three fields every action needs to
 // keep working: the CSRF token of C6, and the `f_*` filters of the board view the ticket was
 // opened from, so the POST lands the person back on the page they were reading (B1).
+//
+// The FOUR actions are walked, `asignar` included: that form is the one that only renders under
+// `CanAssign`, so the page is built for the owner — a template that dropped the token (or the
+// filters) inside the assign form would otherwise be invisible to this suite.
 func TestTicketDetailFormsCarryTheTokenAndTheBoardView(t *testing.T) {
 	const ticket = "11111111-1111-4111-8111-111111111111"
 
 	board := panelBoardFakes()
 	board.Detail = &stubBoardDetail{detail: offeredDetail(oneTicket(ticket, "nuevo", ""),
 		dto.BoardTransition{State: "atendido"})}
+	board.Accounts = &stubStanding{standing: dto.AccountEligibility{
+		Exists:  true,
+		Enabled: true,
+		Role:    string(auth.RoleOwner),
+	}}
 	panel := buildBoardPanel(t, signedIn(t), board)
 
 	rec := get(panel, "/tickets/"+ticket+"?area=area-1&state=nuevo&page=2", "127.0.0.1:3002", boardCookies())
@@ -147,6 +157,7 @@ func TestTicketDetailFormsCarryTheTokenAndTheBoardView(t *testing.T) {
 		"/tickets/" + ticket + "/transicion",
 		"/tickets/" + ticket + "/comentario",
 		"/tickets/" + ticket + "/tomar",
+		"/tickets/" + ticket + "/asignar",
 	} {
 		form := formOf(t, body, action)
 		if !strings.Contains(form, `name="csrf" value="`+testCSRFToken+`"`) {
@@ -406,24 +417,76 @@ func TestBoardRowLinksToTheDetailInsteadOfAskingForTheState(t *testing.T) {
 
 // TestTheDetailRouteDoesNotSwallowTheFourActions pins the routes apart: the four POSTs of B1 keep
 // their own paths, so adding one document did not turn them into the detail's 405.
+//
+// All FOUR are walked, each with its own submission: pinning only the transition would leave the
+// other three covered by implication, and a mux that sent `comentario`, `tomar` or `asignar` to the
+// transition handler (or to the detail) would still leave this suite green.
 func TestTheDetailRouteDoesNotSwallowTheFourActions(t *testing.T) {
 	const ticket = "11111111-1111-4111-8111-111111111111"
 
-	board := panelBoardFakes()
-	board.Detail = &stubBoardDetail{detail: offeredDetail(oneTicket(ticket, "nuevo", ""),
-		dto.BoardTransition{State: "atendido"})}
-	transition := &stubTransition{}
-	board.Transition = transition
-	panel := buildBoardPanel(t, signedIn(t), board)
-
-	rec := post(panel, "/tickets/"+ticket+"/transicion", "127.0.0.1:3002", boardCookies(),
-		boardForm(map[string]string{formFieldState: "atendido"}))
-
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("POST /tickets/{id}/transicion = %d, se espera 303", rec.Code)
+	cases := []struct {
+		name string
+		path string
+		form url.Values
+		// own is the stub count that proves the POST reached THIS action's use case and no
+		// other: the four are counted apart because the point is which one ran.
+		own func(transition *stubTransition, comment *stubComment, take *stubTake, assign *stubAssign) int
+	}{
+		{
+			name: "transición",
+			path: "/tickets/" + ticket + "/transicion",
+			form: boardForm(map[string]string{formFieldState: "atendido"}),
+			own: func(transition *stubTransition, _ *stubComment, _ *stubTake, _ *stubAssign) int {
+				return len(transition.cmds)
+			},
+		},
+		{
+			name: "comentario",
+			path: "/tickets/" + ticket + "/comentario",
+			form: boardForm(map[string]string{formFieldNote: "el cliente confirmó el turno"}),
+			own: func(_ *stubTransition, comment *stubComment, _ *stubTake, _ *stubAssign) int {
+				return len(comment.notes)
+			},
+		},
+		{
+			name: "tomar",
+			path: "/tickets/" + ticket + "/tomar",
+			form: boardForm(nil),
+			own: func(_ *stubTransition, _ *stubComment, take *stubTake, _ *stubAssign) int {
+				return len(take.cmds)
+			},
+		},
+		{
+			name: "asignar",
+			path: "/tickets/" + ticket + "/asignar",
+			form: boardForm(map[string]string{formFieldAccount: otherAccount}),
+			own: func(_ *stubTransition, _ *stubComment, _ *stubTake, assign *stubAssign) int {
+				return len(assign.cmds)
+			},
+		},
 	}
-	if len(transition.cmds) != 1 {
-		t.Fatalf("transiciones ejecutadas = %d, se espera 1", len(transition.cmds))
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			board := panelBoardFakes()
+			board.Detail = &stubBoardDetail{detail: offeredDetail(oneTicket(ticket, "nuevo", ""),
+				dto.BoardTransition{State: "atendido"})}
+			transition, comment, take, assign := &stubTransition{}, &stubComment{}, &stubTake{}, &stubAssign{}
+			board.Transition, board.Comment, board.Take, board.Assign = transition, comment, take, assign
+			panel := buildBoardPanel(t, signedIn(t), board)
+
+			rec := post(panel, tc.path, "127.0.0.1:3002", boardCookies(), tc.form)
+
+			if rec.Code != http.StatusSeeOther {
+				t.Fatalf("POST %s = %d, se espera 303", tc.path, rec.Code)
+			}
+			own := tc.own(transition, comment, take, assign)
+			total := len(transition.cmds) + len(comment.notes) + len(take.cmds) + len(assign.cmds)
+			if own != 1 || total != 1 {
+				t.Fatalf("POST %s: su caso de uso se ejecutó %d vez/veces y el total de acciones fue %d, se espera 1 y 1",
+					tc.path, own, total)
+			}
+		})
 	}
 }
 
