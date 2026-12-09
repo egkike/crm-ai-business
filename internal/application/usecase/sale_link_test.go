@@ -96,6 +96,9 @@ func TestRecordSaleLinkAppendsTheSaleLinkEvent(t *testing.T) {
 	if len(result.Events) == 0 {
 		t.Fatal("result.Events está vacío, el llamador tiene que ver el historial auditado")
 	}
+	if !result.HistoryComplete {
+		t.Fatal("result.HistoryComplete = false sobre una relectura que sí se pudo hacer: el historial devuelto es el completo")
+	}
 	last := result.Events[len(result.Events)-1]
 	if last.Kind != dto.TicketEventKindSaleLink || last.Actor != staffID {
 		t.Fatalf("último evento = %q/%q, se esperaba %q/%q",
@@ -312,6 +315,12 @@ func TestRecordSaleLinkAnswersTheWriteWhenTheHistoryCannotBeRead(t *testing.T) {
 	}
 	if len(result.Events) != 0 {
 		t.Fatalf("result.Events = %d eventos, la relectura falló y el historial no se inventa", len(result.Events))
+	}
+	// Y el vacío se DECLARA incompleto: `len(Events) == 0` no distingue «el ticket no tiene
+	// eventos» de «la relectura se perdió», que es la única razón por la que la respuesta no
+	// falla (backlog row R3-inline-1a).
+	if result.HistoryComplete {
+		t.Fatal("result.HistoryComplete = true sobre una relectura perdida: el historial vacío no se declara completo")
 	}
 }
 

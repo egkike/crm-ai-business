@@ -111,19 +111,28 @@ INSERT INTO client_merges (survivor_id, absorbed_id, actor, reason, tickets_move
 VALUES (?, ?, ?, ?, ?)`, uuidLike(1100), uuidLike(1103), uuidLike(500), "cuenta inválida", -1)
 	})
 
-	t.Run("las dos banderas de transferencia son booleanas", func(t *testing.T) {
+	t.Run("la bandera de teléfono transferido es booleana", func(t *testing.T) {
 		// The transfer columns are FLAGS, not counters: they record what moved without
 		// writing the identifier into the audit row, so a value outside 0/1 would describe
-		// a merge that cannot exist. Each column is pinned on its own, because a CHECK that
-		// lost one of the two would otherwise hide behind the other.
+		// a merge that cannot exist. Each column is pinned on its own WITH ITS OWN absorbed
+		// row, so the rejection is attributable to this subcase's column even if a future
+		// edit inserts state between the two (backlog row R3-001, review-143b295be3d8ef5b).
 		mustExec(t, upgraded, `INSERT INTO clients (id, phone, display_name) VALUES (?, ?, ?)`,
-			uuidLike(1104), "+5491100001104", "Duplicado sin banderas")
+			uuidLike(1104), "+5491100001104", "Duplicado con la bandera de teléfono")
 		mustFail(t, upgraded, "CHECK", `
 INSERT INTO client_merges (survivor_id, absorbed_id, actor, reason, phone_transferred)
 VALUES (?, ?, ?, ?, ?)`, uuidLike(1100), uuidLike(1104), uuidLike(500), "bandera fuera de rango", 2)
+	})
+
+	t.Run("la bandera de email transferido es booleana", func(t *testing.T) {
+		// The same rule for the second column, over a fixture of its own: sharing the row
+		// above would leave this rejection unattributable the moment anything writes
+		// state in between.
+		mustExec(t, upgraded, `INSERT INTO clients (id, phone, display_name) VALUES (?, ?, ?)`,
+			uuidLike(1108), "+5491100001108", "Duplicado con la bandera de email")
 		mustFail(t, upgraded, "CHECK", `
 INSERT INTO client_merges (survivor_id, absorbed_id, actor, reason, email_transferred)
-VALUES (?, ?, ?, ?, ?)`, uuidLike(1100), uuidLike(1104), uuidLike(500), "bandera fuera de rango", 2)
+VALUES (?, ?, ?, ?, ?)`, uuidLike(1100), uuidLike(1108), uuidLike(500), "bandera fuera de rango", 2)
 	})
 
 	t.Run("el sobreviviente del registro tiene que existir", func(t *testing.T) {

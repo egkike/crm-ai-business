@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/egkike/crm-ai-business/internal/db"
@@ -325,6 +326,47 @@ func TestCreateConfigRefusesATypeCreatedBetweenTheReadAndTheWrite(t *testing.T) 
 	}
 	if got := queryScalar(t, handle, `SELECT COUNT(*) FROM ticket_types WHERE name = ?`, first.TypeName); got != "1" {
 		t.Fatalf("filas del tipo = %s, se espera una sola", got)
+	}
+}
+
+// uniqueTextTypeTrigger fails every INSERT of a ticket type with the message SQLite's OWN UNIQUE
+// violation of ticket_types.name uses, raised by a trigger instead — so the driver reports the
+// trigger's result code while the text still names the constraint.
+const uniqueTextTypeTrigger = `CREATE TRIGGER type_guard BEFORE INSERT ON ticket_types
+BEGIN
+    SELECT RAISE(ABORT, 'UNIQUE constraint failed: ticket_types.name');
+END`
+
+// TestCreateConfigClassifiesTheConstraintByCodeNotByText pins backlog row R3-error-text-coupling:
+// the business refusal comes from the driver's extended result code and NEVER from the wording of
+// the message.
+//
+// The error this test feeds the adapter carries SQLite's exact UNIQUE phrasing — a text classifier
+// answers created=false with no error — while its result code is the trigger's (1811), which is not
+// a uniqueness collision. It must stay an internal error. That is why this case cannot pass by text
+// matching: the phrase is present and the classifier that reads the MESSAGE would report the
+// refusal, while the code says there was no collision. The complement is the pair above
+// (TestCreateConfigRefusesATypeCreatedBetweenTheReadAndTheWrite), where a REAL UNIQUE violation
+// still answers its refusal: it asserts nothing about the message, so it survives any rewording the
+// driver ships.
+func TestCreateConfigClassifiesTheConstraintByCodeNotByText(t *testing.T) {
+	handle := openDB(t)
+	repo := newWorkflowConfigOf(t, handle)
+	first, _ := createCollisionConfigs(t)
+
+	if _, err := handle.Exec(uniqueTextTypeTrigger); err != nil {
+		t.Fatalf("crear el disparador que imita el texto de SQLite: %v", err)
+	}
+
+	created, err := repo.CreateConfig(context.Background(), first)
+	if err == nil {
+		t.Fatal("CreateConfig() = nil error; el disparador aborta el alta y no hubo colisión de nombre")
+	}
+	if created {
+		t.Fatal("CreateConfig() created=true sobre un alta que el motor abortó")
+	}
+	if !strings.Contains(err.Error(), "ticket_types.name") {
+		t.Fatalf("el error debe volver envuelto y conservar la causa, se leyó: %v", err)
 	}
 }
 

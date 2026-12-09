@@ -125,7 +125,8 @@ func NewRecordSaleLink(
 //
 // The history is the SECOND answer of this use case and not part of its durable
 // effect: when the append applied but the read-back failed, the result carries the
-// ticket and NO events (see the end of the method).
+// ticket and NO events, and its HistoryComplete flag is false (see the end of the
+// method).
 //
 // The authorization is TWO rules, and they answer different questions:
 //
@@ -219,11 +220,14 @@ func (uc *RecordSaleLink) Execute(
 		// The loss must stay DIAGNOSABLE, or a read outage would look like an empty
 		// history in production: the log line is the trace, and the answer carries the
 		// ticket the guarded write read — what the caller actually persisted — with no
-		// events rather than an invented or partial history.
+		// events rather than an invented or partial history. HistoryComplete=false is
+		// that state written down for the CALLER and not only for the log: the empty
+		// slice means "not read", which `len(Events) == 0` alone cannot say (backlog row
+		// R3-inline-1a).
 		log.Printf("crm-ai-business: historial del ticket %s no releído tras el envío del link: %v", ticket.ID, err)
-		return dto.SaleLinkResult{Ticket: updated}, nil
+		return dto.SaleLinkResult{Ticket: updated, HistoryComplete: false}, nil
 	}
-	return dto.SaleLinkResult{Ticket: updated, Events: events}, nil
+	return dto.SaleLinkResult{Ticket: updated, Events: events, HistoryComplete: true}, nil
 }
 
 // rejectStaleSaleLink phrases the rejection of a link the open-state guard refused.

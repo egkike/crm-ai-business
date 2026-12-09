@@ -70,18 +70,12 @@ SELECT default_address, default_lat, default_lng FROM clients WHERE id = ?`
 // extended result codes, so a UNIQUE violation is 2067 (SQLITE_CONSTRAINT |
 // (8 << 8)) and a primary-key violation is 1555 (SQLITE_CONSTRAINT | (6 << 8)).
 //
-// They are matched structurally (see sqliteCoder) instead of through an import
-// of the driver: this adapter must not depend on which SQLite binding the
-// composition root opened, and the message fallback below covers a driver that
-// reports only the primary code.
+// They are matched structurally (sqliteResultCode, owner.go) instead of through an
+// import of the driver: this adapter must not depend on which SQLite binding the
+// composition root opened.
 const (
 	sqliteConstraintUnique     = 2067
 	sqliteConstraintPrimaryKey = 1555
-
-	// sqliteUniqueMessage is the stable fragment every SQLite build uses for a
-	// UNIQUE violation. The message is only consulted to classify an error, and
-	// the classified error never reaches a caller (AGENTS.md boundary 2).
-	sqliteUniqueMessage = "UNIQUE constraint failed"
 )
 
 // ClientsRepo is the SQLite adapter of the registration seam: it answers the
@@ -427,24 +421,34 @@ type sqliteCoder interface {
 
 // isUniqueViolation reports whether err is a UNIQUE constraint violation of a
 // natural identifier, which is the only conflict the seam translates.
+//
+// The CLASS comes from the driver's extended result code and never from its text
+// (backlog rows R3-error-text-coupling and R1-owner-unique-phrasing-coupling):
+// 2067 is a uniqueness collision, 1555 is the primary key — the generated UUID,
+// never an identifier claim — and everything else (a CHECK, a NOT NULL, a
+// trigger's RAISE(ABORT) at 1811, a code a future driver adds) is not a collision
+// at all, so the caller keeps it as an internal error. A driver that reported only
+// the unextended SQLITE_CONSTRAINT would answer false here: the degradation is an
+// internal error, never a wrong claim about an identifier.
+//
+// WHICH identifier collided is not a question this function has to answer, and no
+// read is needed for it: the insert fills exactly ONE natural identifier column —
+// the channel that admitted the client, whose other column stays NULL — so
+// identifierTaken names the constraint from the channel, which is the caller's own
+// input.
 func isUniqueViolation(err error) bool {
-	var coder sqliteCoder
-	if errors.As(err, &coder) {
-		switch coder.Code() {
-		case sqliteConstraintUnique:
-			return true
-		case sqliteConstraintPrimaryKey:
-			// The generated UUID collided: never an identifier claim.
-			return false
-		}
-	}
-	if !strings.Contains(err.Error(), sqliteUniqueMessage) {
+	code, ok := sqliteResultCode(err)
+	if !ok {
 		return false
 	}
-	// A driver that reports only the primary code still names the violated
-	// column in its message; the internal id is the one conflict that is not an
-	// identifier claim.
-	return !strings.Contains(err.Error(), "clients.id")
+	switch code {
+	case sqliteConstraintUnique:
+		return true
+	case sqliteConstraintPrimaryKey:
+		// The generated UUID collided: never an identifier claim.
+		return false
+	}
+	return false
 }
 
 // constraintOf names the schema constraint a channel's uniqueness is enforced

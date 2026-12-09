@@ -3,10 +3,12 @@ package scheduler_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
 	"github.com/egkike/crm-ai-business/internal/scheduler"
 )
 
@@ -222,6 +224,42 @@ func TestNewMultiSweeperRequiresAtLeastOneRule(t *testing.T) {
 	}
 	if composite != nil {
 		t.Fatalf("NewMultiSweeper() devolvió un composite utilizable: %+v", composite)
+	}
+}
+
+// TestNewMultiSweeperRefusesANilRule pins the wiring rule over the two shapes a nil rule
+// takes: the nil interface, and the interface HOLDING a nil pointer.
+//
+// The second shape is the defect backlog row R3-002 (review-41a737441d4ac8aa) reported: an
+// interface value compares unequal to nil as soon as its dynamic type is set, so
+// `(*usecase.InactivitySweeper)(nil)` walked past a `sweeper == nil` check and panicked on the
+// first tick — inside the loop, once per pass, instead of at composition. No rule this package
+// runs is a real rule unless its VALUE is there, so the validation asks the value, not the
+// interface.
+func TestNewMultiSweeperRefusesANilRule(t *testing.T) {
+	// Two of the three values below are non-nil interfaces HOLDING a nil pointer — the shape a
+	// plain `== nil` cannot see; the first is the nil interface the check has always caught, kept
+	// here so the pair cannot regress.
+	cases := map[string]scheduler.Sweeper{
+		"la interfaz nula":        nil,
+		"el doble de prueba":      (*fakeSweeper)(nil),
+		"la regla de inactividad": (*usecase.InactivitySweeper)(nil),
+	}
+
+	for name, rule := range cases {
+		t.Run(name, func(t *testing.T) {
+			if rule != nil && !reflect.ValueOf(rule).IsNil() {
+				t.Fatalf("el caso no es un nulo tipado: %+v", rule)
+			}
+
+			composite, err := scheduler.NewMultiSweeper(rule)
+			if err == nil {
+				t.Fatalf("NewMultiSweeper() = %+v, nil; una regla que no existe debe rechazarse al componer, no paniquear en el tick", composite)
+			}
+			if composite != nil {
+				t.Fatalf("NewMultiSweeper() devolvió un composite utilizable: %+v", composite)
+			}
+		})
 	}
 }
 

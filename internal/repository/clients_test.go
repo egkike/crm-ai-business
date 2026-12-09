@@ -678,3 +678,69 @@ func TestCreateClientWithAddressKeepsTheIdentifierConflictTyped(t *testing.T) {
 		t.Fatalf("filas de clients = %d, se esperaba la fila previa y ninguna nueva", got)
 	}
 }
+
+// clientsUniqueText is SQLite's OWN spelling of a clients.email collision. The trigger below raises it
+// with an unrelated result code, which is what makes the assertion below impossible to satisfy by
+// reading the message.
+const clientsUniqueText = "UNIQUE constraint failed: clients.email"
+
+// clientsEmailGuardTrigger fails every INSERT of a client with the message above.
+const clientsEmailGuardTrigger = `CREATE TRIGGER clients_guard BEFORE INSERT ON clients
+BEGIN
+    SELECT RAISE(ABORT, 'UNIQUE constraint failed: clients.email');
+END`
+
+// TestClientInsertClassifiesTheConstraintByCodeNotByText pins backlog rows R3-error-text-coupling and
+// R1-owner-unique-phrasing-coupling on the registration seam: the third place that classified a
+// constraint by its wording, so a driver revision that reformulated `UNIQUE constraint failed` turned a
+// real collision into an internal error, and any failure that merely mentioned the phrase could be
+// reported to the client as "ya existe un cliente con ese dato".
+//
+// The failure here carries that exact phrase and the trigger's own result code (1811): the phrase is the
+// ONLY thing a message classifier could listen to, and it must stay an internal error with its cause
+// wrapped. That is why this case cannot pass by text matching. The complement is the collision suite in
+// this file (the email column, the lower(email) index and the phone cases), where a REAL UNIQUE violation
+// still answers *dto.IdentifierTakenError without any test spelling the driver's wording: those survive
+// any reformulation, because the classification reads the code.
+func TestClientInsertClassifiesTheConstraintByCodeNotByText(t *testing.T) {
+	cases := map[string]func(ctx context.Context, repo *repository.ClientsRepo) error{
+		"CreateClient": func(ctx context.Context, repo *repository.ClientsRepo) error {
+			return repo.CreateClient(ctx, dto.NewClient{
+				ID: uuid(1104), Channel: dto.ChannelEmail, Identifier: "nuevo@example.com", DisplayName: "Nuevo",
+			})
+		},
+		"CreateClientWithAddress": func(ctx context.Context, repo *repository.ClientsRepo) error {
+			return repo.CreateClientWithAddress(ctx, dto.NewClient{
+				ID: uuid(1105), Channel: dto.ChannelEmail, Identifier: "nuevo@example.com", DisplayName: "Nuevo",
+			}, usecase.ClientAddress{Address: "Av. Siempreviva 742"})
+		},
+	}
+
+	for name, insert := range cases {
+		t.Run(name, func(t *testing.T) {
+			handle := openDB(t)
+			repo, err := repository.NewClientsRepo(handle)
+			if err != nil {
+				t.Fatalf("NewClientsRepo() error inesperado: %v", err)
+			}
+			if _, err := handle.Exec(clientsEmailGuardTrigger); err != nil {
+				t.Fatalf("crear el disparador que imita el texto de SQLite: %v", err)
+			}
+
+			insertErr := insert(context.Background(), repo)
+			if insertErr == nil {
+				t.Fatal("el alta = nil error; el disparador aborta la escritura")
+			}
+			var taken *dto.IdentifierTakenError
+			if errors.As(insertErr, &taken) {
+				t.Fatalf("err = %v; el código del motor no es una violación de unicidad, así que su texto no puede convertirlo en un identificador tomado", insertErr)
+			}
+			if !strings.Contains(insertErr.Error(), clientsUniqueText) {
+				t.Fatalf("el error debe volver envuelto y conservar la causa, se leyó: %v", insertErr)
+			}
+			if got := countClients(t, handle); got != 0 {
+				t.Fatalf("filas de clients = %d, el alta abortada no puede dejar fila", got)
+			}
+		})
+	}
+}

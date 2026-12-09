@@ -615,8 +615,20 @@ type SaleLinkResult struct {
 	Ticket TicketRecord
 
 	// Events is the ticket's history, oldest first (the link event is the last
-	// one).
+	// one). It is EMPTY when HistoryComplete is false, and that empty slice means
+	// "could not be read", never "there are no events".
 	Events []TicketEventRecord
+
+	// HistoryComplete reports whether Events is the ticket's WHOLE history, which
+	// is what every normal answer carries.
+	//
+	// It is false in exactly one state: the append applied and reading the history
+	// back afterwards failed, so the durable effect happened (the event is in the
+	// history and the ticket's activity moved) but this answer could not see it.
+	// Ticket is returned either way — it is what the guarded write read — and a
+	// caller that needs the history must branch on this flag, because `len(Events) ==
+	// 0` cannot tell "no events yet" from "the read-back was lost".
+	HistoryComplete bool
 }
 
 // TransitionCommand is the input of the transition use case.

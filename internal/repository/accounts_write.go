@@ -84,7 +84,12 @@ func (r *AccountsRepo) CreateInternalAccount(ctx context.Context, account domain
 		account.ID, account.Email, account.PasswordHash, account.Role,
 		boolFlag(account.IsBookable), optionalInt(account.BufferMinutes), account.DisplayName)
 	if err != nil {
-		if mapped := mapOwnerConstraint(err); mapped != nil {
+		if mapped := mapAccountConstraint(ctx, r.db, err, accountIdentifiers{
+			WritesOwnerRole: account.Role == ownerRole,
+			Email:           &account.Email,
+			// Phone is nil: the insert writes phone NULL, which the column accepts any number
+			// of times, so this write cannot collide with another account's phone.
+		}); mapped != nil {
 			return mapped
 		}
 		return fmt.Errorf("repositorio de cuentas: crear la cuenta interna: %w", err)
@@ -104,8 +109,12 @@ func (r *AccountsRepo) UpdateInternalAccount(ctx context.Context, update domain.
 		update.Role, boolFlag(update.IsActive))
 	if err != nil {
 		// A role change that would mint a SECOND owner is the schema's refusal (RF18), and it
-		// arrives here as the same UNIQUE violation the bootstrap maps.
-		if mapped := mapOwnerConstraint(err); mapped != nil {
+		// arrives here as the same uniqueness collision the bootstrap maps. The statement writes
+		// no identifier — neither the address nor the phone — so the owner index is the only
+		// constraint it can collide with.
+		if mapped := mapAccountConstraint(ctx, r.db, err, accountIdentifiers{
+			WritesOwnerRole: update.Role == ownerRole,
+		}); mapped != nil {
 			return mapped
 		}
 		return fmt.Errorf("repositorio de cuentas: actualizar la cuenta interna: %w", err)

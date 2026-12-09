@@ -167,3 +167,20 @@ su dueño declarado, que es el estado honesto de una fila bloqueada en producto.
   commit local pre-squash) como `main`, y el writer lo detectó en vez de rodearlo. El `main` real de esta
   unidad es `2a15af6`.
   Conteos contados: `Abiertos 47`, `Aceptados 40`, `Cerrados 200 = 189 Fixed + 11 Obsolete`.
+- **L9 — L5 entregado y el barrido cerrado.** L5 pagó cinco filas: la clasificación de colisiones por **código
+  extendido** en **los tres** sitios (`workflow.go`, `owner.go` y `clients.go`) —`grep "UNIQUE constraint failed"`
+  en producción devuelve vacío—, el rechazo del **typed-nil** en `NewMultiSweeper`, la señal
+  `HistoryComplete` del historial perdido, y la aislación del fixture de banderas de la migración 11.
+  **Lo que el writer midió antes de diseñar** merece quedar: el código `2067` dice la CLASE pero no cuál de
+  las tres constraints de `accounts` saltó (las tres responden igual), así que la identidad sale de una
+  lectura de existencia por constraint, con el orden que el motor aplica —medido, no supuesto—.
+  **Balance contado del barrido**: la cola pasó de **67 a 45 filas abiertas**. Se pagaron **27** (7 en L1,
+  7 en L2, 4 en L3, 4 en L4, 5 en L5) y aparecieron **5 nuevas** —todas con dueño nombrado o fase, ninguna
+  en el limbo—, que es la prueba de que el mecanismo funciona: el trabajo genera deuda y ahora nace
+  clasificada. `Aceptados` 40, `Fixed` 194, `Obsolete` 11.
+  **Las 26 filas con dueño condicional** quedaron re-marcadas como **Segundo barrido post-F6** por decisión
+  del owner (2026-12-09): fase nombrada, no una pregunta abierta. Ninguna fila de `Abiertos` espera ya a
+  una unidad que no existe.
+  **Lo que no se pagó, con su razón**: cuatro decisiones de producto del owner (transferir la dirección en
+  una fusión, mostrar el canal de Hermes, reseteo de contraseña, observabilidad de la tendencia), la
+  migración 13 (rebuild con datos vivos) y las 26 del segundo barrido.

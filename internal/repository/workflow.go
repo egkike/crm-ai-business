@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/egkike/crm-ai-business/internal/domain"
 )
@@ -353,22 +352,18 @@ func (r *WorkflowConfigRepo) CreateConfig(ctx context.Context, cfg domain.Workfl
 	return true, nil
 }
 
-// typeNameConflict reports whether err is the UNIQUE violation of ticket_types.name, the one
+// typeNameConflict reports whether err is the uniqueness collision of ticket_types.name, the one
 // conflict the pure INSERT of a new type can carry a business meaning for.
 //
-// Both halves of SQLite's phrasing are required, the way mapOwnerConstraint needs them: the
-// statement prefix first, because a bare column token is not evidence of a collision, and then the
-// column or the index that names it. A primary-key collision (the generated id) is NOT this case
-// and stays an internal error.
+// It reads the driver's extended result code, never its text (backlog row R3-error-text-coupling):
+// SQLITE_CONSTRAINT_UNIQUE (2067) is the name column's own UNIQUE and is the only constraint of this
+// INSERT that can answer it. A collision of the generated id does NOT reach here — the driver reports
+// SQLITE_CONSTRAINT_PRIMARYKEY (1555) for a primary key, which is why it stays an internal error
+// instead of becoming a refusal. The phrase the driver wraps that code in is its own and may be
+// reformulated; nothing here depends on it.
 func typeNameConflict(err error) bool {
-	if err == nil {
-		return false
-	}
-	text := err.Error()
-	if !strings.Contains(text, sqliteUniqueMessage) {
-		return false
-	}
-	return strings.Contains(text, "ticket_types.name")
+	code, ok := sqliteResultCode(err)
+	return ok && code == sqliteConstraintUnique
 }
 
 // writeConfig writes the type-level half of a config and then replaces its states
