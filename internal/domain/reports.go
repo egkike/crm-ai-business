@@ -9,10 +9,12 @@ import (
 // operativo (tickets abiertos/overdue por tipo, área y SLA, actividad de clientes,
 // reincidencia, inactivos, ranking) + gráficos simples de tendencia semanal").
 //
-// F4 delivers the operational half only — open tickets by type, overdue tickets by
-// type and area, and the weekly trend of created and closed tickets — because the
-// loyalty metrics of RF12 have their own priority (Should, F5) and are owned by
-// another requirement (odd/tasks/internal-panel.md L55, decision 1).
+// F4 delivered the operational half — open tickets by type, overdue tickets by type and
+// area, and the weekly trend of created and closed tickets — because the loyalty metrics of
+// RF12 have their own priority (Should, F5) and are owned by another requirement
+// (odd/tasks/internal-panel.md L55, decision 1). F5 adds that half at the bottom of this file
+// (the loyalty report: recurrence, inactivity and the ranking of consumption) with its own
+// port, for a reason the port states: it is a question about CLIENTS, not about tickets.
 //
 // Why ONE narrow port and not a query builder: the dashboard renders four fixed
 // tables, and it asks for them with three purpose-named reads — the two overdue
@@ -196,6 +198,92 @@ type DashboardStore interface {
 	// An invalid query (nil zone, a From that is not a local Monday, Weeks outside
 	// 1..MaxReportWeeks) is rejected with an error and no result.
 	WeeklyTicketActivity(ctx context.Context, query WeeklyActivityQuery) ([]WeeklyActivity, error)
+}
+
+// --- RF12: the loyalty report (F5 T2) --------------------------------------
+//
+// The loyalty metrics RF17 names next to the operational ones — "reincidencia, inactivos,
+// ranking" — are a different question about different rows: the dashboard counts TICKETS,
+// this report counts CLIENTS. It therefore gets its own port instead of three more methods on
+// DashboardStore, and it reuses the trend's window carrier (WeeklyActivityQuery) because the
+// window it reads is the same shape and the same rule: a local Monday plus a count of weeks.
+
+// ClientActivity is one client row of the loyalty report: who the client is and how much they
+// used the business inside the window.
+//
+// The TWO measures are decision L7 (odd/tasks/loyalty-alerts.md) and not a redundancy:
+// Tickets counts CONTACT — every conversation of the product happens in a ticket, a pure
+// enquiry included — while Bookings counts ACTUAL USE of the service. A report with one
+// column alone cannot tell "asks a lot" from "buys a lot".
+type ClientActivity struct {
+	// ClientID is the internal UUID of the client, and the last term of every order this
+	// report answers: two clients with the same measures still have one order.
+	ClientID string
+
+	// DisplayName is the client's stored name, verbatim. The EMPTY string is meaningful —
+	// the schema defaults it to '' for a client that arrived through a channel that carried
+	// no name — and the screen is the layer that decides what an unnamed client reads as.
+	DisplayName string
+
+	// Identifier is the client's RAW stored natural identifier: the phone, or the e-mail when
+	// the row has no phone. Masking is the application layer's job (auth.MaskIdentifier), never
+	// the adapter's: a store that masked would make the raw value unavailable to any other
+	// reader, and one that formatted would turn a PII convention into a persistence contract.
+	Identifier string
+
+	// Tickets is how many tickets of the client were CREATED inside the window.
+	Tickets int
+
+	// Bookings is how many of the client's bookings START inside the window in state 'activa'.
+	// A cancelled or rescheduled turn is not consumption and is not counted.
+	Bookings int
+}
+
+// LoyaltyStore is the driven port of RF12's loyalty report (F5 T2, specs S1/S3/S7).
+//
+// Both reads answer the same carriers, the same measures and the SAME order — bookings
+// descending, then tickets descending, then client id ascending — because the recurrence table
+// and the ranking are two views of one measurement, and two orders would let the same business
+// read differently on two sections of one screen.
+//
+// # What the window is
+//
+// The window is the dashboard's (WeeklyActivityQuery): a local Monday plus a count of weeks,
+// cut in the business timezone. The adapter reads it as the half-open interval
+// [From, From + Weeks*7 days) — the same one the trend's statements bound — so the last
+// instant the trend would place in its last week is the last instant this report counts.
+//
+// # What neither read answers
+//
+// The INACTIVE section of the screen is deliberately NOT a method here: which clients have
+// been absent is InactivityStore.ListInactiveClients' question (F5 T1), derived from the whole
+// history rather than from a window, and a second derivation in this adapter would be a second
+// definition of "activity" that could disagree with the reminder's. The use case composes the
+// three sections out of the two ports.
+type LoyaltyStore interface {
+	// ListRecurringClients returns the clients with AT LEAST TWO tickets OR AT LEAST TWO
+	// bookings inside the window — the recurrence rule, filled with both counts.
+	//
+	// A client whose activity inside the window is one ticket and one booking is NOT
+	// recurring: it came once. An absorbed client (merged_into NOT NULL) is never reported,
+	// because it no longer resolves and the survivor carries its history.
+	//
+	// An empty database answers an empty slice, never an error, and an invalid window is
+	// rejected with an error and no result.
+	ListRecurringClients(ctx context.Context, query WeeklyActivityQuery) ([]ClientActivity, error)
+
+	// ListTopConsumers returns the ranking of consumption: the same carriers, the same order,
+	// bounded to limit rows.
+	//
+	// The ranking is every client with activity inside the window — a client with none is not a
+	// consumer of the window and would only pad the table with zeroes — while the recurrence
+	// threshold stays the recurrence read's: the ranking answers "who consumed most", not "who
+	// came back".
+	//
+	// limit is a ceiling and not a suggestion: a non-positive limit is a rejection (an unbounded
+	// read of every client of the business is not a ranking), and a limit above the population
+	// answers the whole list.
+	ListTopConsumers(ctx context.Context, query WeeklyActivityQuery, limit int) ([]ClientActivity, error)
 }
 
 // WeekStart returns the Monday that opens the ISO week of instant, as local
