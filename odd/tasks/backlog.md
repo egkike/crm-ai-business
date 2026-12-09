@@ -48,10 +48,16 @@
 > fila había quedado abierta después de su fix—. Ese mismo ciclo sumó **tres filas nuevas**: los
 > advisories no bloqueantes del review de T1 (`review-41a737441d4ac8aa`, R3-001/2/3), el cierre de
 > T2+T3 (`0a4531b`) sumó las tres del suyo (`review-2de1e4cc9f8d048f`) y el de T4 (`b5651af`) la suya
-> (`review-f6e6e9139de7d911`). Los conteos quedan `Abiertos 45`, `Aceptados 40`,
+> (`review-f6e6e9139de7d911`). Los conteos quedan `Abiertos 50`, `Aceptados 40`,
 > `Cerrados 205 = 194 Fixed + 11 Obsolete`.
 
-## Abiertos (45)
+## Abiertos (50)
+
+| R3-sentinel-order-asserted-not-proven | **Segundo barrido post-F6** — PRIMERO de la lista (decisión del owner 2026-12-09). La identidad del rechazo en `mapAccountConstraint` sale de lecturas de existencia, y el **orden** («owner gana sobre email, email sobre phone») está medido pero **no pineado por ningún test**. Si una versión del driver ordena distinto, una colisión de email durante el alta del Owner respondería «ya existe un owner» y el operador arreglaría el campo equivocado. Es un hueco de prueba que introdujo L5 al cambiar texto por orden: fix anotado, un test que fuerce dos constraints violadas a la vez y pina cuál gana |
+| R3-diagnostic-read-toctou | **Segundo barrido post-F6** — PRIMERO de la lista (decisión del owner 2026-12-09). Las lecturas de diagnóstico corren **después** del insert fallido: una fila que colisionaba al escribir puede borrarse antes de leer (el rechazo degrada a error interno) y una insertada en la ventana puede hacer match sin haber causado el fallo |
+| R3-read-failure-drops-sentinel | **Segundo barrido post-F6** — PRIMERO de la lista (decisión del owner 2026-12-09). Si la lectura de diagnóstico falla (contexto cancelado, fallo transitorio justo después del write fallido), el sentinel se pierde y un rechazo legible sale como error interno. Fail-closed y documentado, pero es una degradación visible respecto de la línea base |
+| R3-typename-unique-widened | **Segundo barrido post-F6** — PRIMERO de la lista (decisión del owner 2026-12-09). `typeNameConflict` acepta ahora **cualquier** 2067 (antes exigía además el token de la columna): la precisión descansa en que ese INSERT tiene un solo UNIQUE, y eso no está pineado. Si el alta de tipos suma otro índice UNIQUE, un 2067 suyo se reportaría como colisión de nombre |
+| R3-clients-message-fallback-removed | **Segundo barrido post-F6** — PRIMERO de la lista (decisión del owner 2026-12-09). Con un driver que reporte sólo `SQLITE_CONSTRAINT` sin código extendido, una colisión real de identificador degrada a error interno en vez del rechazo tipado. El driver fijado reporta códigos extendidos, así que es latente y fail-closed |
 
 | R3-create-readback-unverified | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). Tras un alta exitosa, la relectura de la config no está guardada contra un borrado concurrente del tipo: un create que responde «no encontrado» por el tipo que acaba de crear es una respuesta rara. La ventana ya existía en `Execute`. Fix anotado: tratar `found=false` de la relectura como el mismo caso que el historial perdido de `RecordSaleLink` |
 | R3-mcp-double-counts | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). El doble de `internal/mcp` conflaciona alta y upsert en un solo contador `upserts`; ningún test actual los distingue ahí, así que el riesgo es latente. Fix anotado: contadores separados como en los dobles de caso de uso y de web |

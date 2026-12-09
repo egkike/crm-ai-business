@@ -250,6 +250,9 @@ summary — the native lifecycle owns the mechanics; these rules bind the agent.
     a test, a `file:line`, or a refutation showing why the finding does not apply.
     **Before committing a unit that adds rows**, check that every new row's owner is valid by that
     rule: no review gate and no CI check catches a vague owner, so it is caught here or nowhere.
+    `bash .github/scripts/verify-backlog.sh` checks that, plus the section counts against the rows
+    they declare and duplicate `id + lineage` pairs, in one run; it is a manual tool, so running it
+    is part of the check — a green run is evidence of that run, never a guarantee for the next edit.
     **Phase closure sweeps its own rows**: before closing a phase, every row owned by a unit of
     that phase is either paid or re-owned with the reason written in the row — a phase does not
     close with rows written against it and never paid. An advisory that outlives one work unit
