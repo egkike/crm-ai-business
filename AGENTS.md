@@ -241,10 +241,20 @@ summary — the native lifecycle owns the mechanics; these rules bind the agent.
     reports is written to `odd/tasks/backlog.md` — id, review lineage, the claim summarized,
     the disposition — as part of the **next work unit's commit**. The literal "in the same
     commit as the work unit" is impossible for that unit's own advisories: the review runs
-    after its commit. Each row names either the unit that fixed it (with its slice) or the
-    unit that owns it, and the owning unit closes it in its own commit. An advisory that
-    outlives one work unit without a row here, or that lives only in session memory, is a
-    process defect — not a backlog item.
+    after its commit. Each row names a **valid owner** and the **phase** in which it will be
+    paid. A valid owner is one of: (a) a unit named by its task id in an open feature document
+    or in `odd/tasks/backlog-sweep.md`; (b) an explicit owner decision blocking the row; (c) an
+    accepted disposition written down in the row. **"The unit that touches X" is not an owner**:
+    it is a condition nobody is obliged to satisfy, and a row written that way is a process
+    defect, not a backlog item. The owning unit closes the row in its own commit with evidence —
+    a test, a `file:line`, or a refutation showing why the finding does not apply.
+    **Before committing a unit that adds rows**, check that every new row's owner is valid by that
+    rule: no review gate and no CI check catches a vague owner, so it is caught here or nowhere.
+    **Phase closure sweeps its own rows**: before closing a phase, every row owned by a unit of
+    that phase is either paid or re-owned with the reason written in the row — a phase does not
+    close with rows written against it and never paid. An advisory that outlives one work unit
+    without a row here, or that lives only in session memory, is a process defect — not a backlog
+    item.
 
 - **Structural claims are type-checked, not grepped.** Before asserting who implements a
   port or what a rename touches, locate the symbol with grep and confirm with gopls. Run
