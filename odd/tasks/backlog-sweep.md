@@ -99,3 +99,16 @@ su dueño declarado, que es el estado honesto de una fila bloqueada en producto.
   **Deuda de prosa saldada en el mismo commit**: el doc de `dto.SaleLinkResult.Events` ahora dice que el
   historial puede venir vacío y por qué el caller no debe reintentar.
   Conteos contados: `Abiertos 60`, `Aceptados 39`, `Cerrados 185 = 174 Fixed + 11 Obsolete`.
+- **L5** — **L2 entregado** (rama `chore/backlog-sweep-2`): las siete filas de cobertura, **verificadas
+  una por una antes de tocarlas** y ninguna obsoleta. Resultado honesto del lote: **ninguna era un
+  defecto** — las siete pasaron de entrada, porque el transporte y el esquema ya aplicaban esas reglas;
+  lo que faltaba era la suite que las mirara. Se reportó así, no como un fix.
+  Poder discriminante probado donde era posible: el caso del formulario de asignar falla contra la página
+  de staff («el documento no tiene un formulario que postee a /tickets/…/asignar»), y las razones reales
+  de los CHECK y las FK se leyeron de los errores del motor (`CHECK constraint failed: …`, `FOREIGN KEY
+  constraint failed`) antes de restaurar los tokens esperados.
+  Lo que se agregó: el formulario de ASIGNAR a la tabla de formularios, cuatro casos en la ruta comodín
+  (con «corrió exactamente un caso de uso, el suyo»), el par CSRF desigual en las **cinco** acciones del
+  editor con su 403 sin eco, el href exacto del detalle en el board, un subcaso por bandera de la
+  migración 11, el índice `clients_merged_into_idx` en `sqlite_master` y los dos caminos de FK.
+  Conteos contados: `Abiertos 54`, `Aceptados 39`, `Cerrados 192 = 181 Fixed + 11 Obsolete`.

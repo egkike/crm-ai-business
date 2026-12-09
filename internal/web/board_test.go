@@ -351,7 +351,12 @@ func TestBoardRendersTheCountTheRowsAndTheFourActions(t *testing.T) {
 		"2 tickets", // el conteo del predicado entero (B4)
 		// El cambio de estado se elige en el detalle del ticket: la fila enlaza ahí con los
 		// filtros de esta vista, y el POST de la transición sigue siendo el mismo.
-		"/tickets/11111111-1111-4111-8111-111111111111",
+		//
+		// El href se pide EXACTO, con el `href="/tickets/<id>"` completo: el prefijo
+		// `/tickets/<id>` a secas también lo satisfacen las acciones `/comentario` y `/tomar`
+		// de la misma fila, así que esa forma no probaba que el enlace al detalle exista (la
+		// forma exacta queda fijada, con los filtros, en ticket_test.go, en este mismo paquete).
+		`href="/tickets/11111111-1111-4111-8111-111111111111"`,
 		"/tickets/11111111-1111-4111-8111-111111111111/comentario",
 		"/tickets/11111111-1111-4111-8111-111111111111/tomar",
 		"Ventas",          // el nombre del área, no su UUID

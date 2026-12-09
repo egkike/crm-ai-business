@@ -63,6 +63,18 @@ func TestMigrationV11AddsClientMerge(t *testing.T) {
 			`UPDATE clients SET merged_into = ? WHERE id = ?`, uuidLike(9999), uuidLike(1100))
 	})
 
+	t.Run("el índice del marcador de absorbidos existe", func(t *testing.T) {
+		// The marker is read on every identity resolution and every panel list
+		// (`merged_into IS NULL`), so the index is part of the step, not an optimisation
+		// a later migration may or may not add: the file that creates the column has to
+		// create its index too, and this is what keeps that pair honest.
+		if got := queryValue(t, upgraded,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`,
+			"clients_merged_into_idx"); got != "1" {
+			t.Fatalf("falta el índice clients_merged_into_idx del marcador de absorbidos (count=%s)", got)
+		}
+	})
+
 	t.Run("el registro del merge exige sobreviviente y absorbido distintos", func(t *testing.T) {
 		mustExec(t, upgraded, `
 INSERT INTO client_merges (survivor_id, absorbed_id, actor, reason, tickets_moved, bookings_moved, alerts_moved, phone_transferred)
@@ -99,9 +111,53 @@ INSERT INTO client_merges (survivor_id, absorbed_id, actor, reason, tickets_move
 VALUES (?, ?, ?, ?, ?)`, uuidLike(1100), uuidLike(1103), uuidLike(500), "cuenta inválida", -1)
 	})
 
+	t.Run("las dos banderas de transferencia son booleanas", func(t *testing.T) {
+		// The transfer columns are FLAGS, not counters: they record what moved without
+		// writing the identifier into the audit row, so a value outside 0/1 would describe
+		// a merge that cannot exist. Each column is pinned on its own, because a CHECK that
+		// lost one of the two would otherwise hide behind the other.
+		mustExec(t, upgraded, `INSERT INTO clients (id, phone, display_name) VALUES (?, ?, ?)`,
+			uuidLike(1104), "+5491100001104", "Duplicado sin banderas")
+		mustFail(t, upgraded, "CHECK", `
+INSERT INTO client_merges (survivor_id, absorbed_id, actor, reason, phone_transferred)
+VALUES (?, ?, ?, ?, ?)`, uuidLike(1100), uuidLike(1104), uuidLike(500), "bandera fuera de rango", 2)
+		mustFail(t, upgraded, "CHECK", `
+INSERT INTO client_merges (survivor_id, absorbed_id, actor, reason, email_transferred)
+VALUES (?, ?, ?, ?, ?)`, uuidLike(1100), uuidLike(1104), uuidLike(500), "bandera fuera de rango", 2)
+	})
+
+	t.Run("el sobreviviente del registro tiene que existir", func(t *testing.T) {
+		// survivor_id is a real reference as well, and that is the half no case pinned:
+		// the UNIQUE above only exercises absorbed_id, so a record naming a survivor the
+		// database does not have would be history without an anchor. The absorbed row
+		// EXISTS on purpose, so the rejection can only be the survivor's reference.
+		mustExec(t, upgraded, `INSERT INTO clients (id, phone, display_name) VALUES (?, ?, ?)`,
+			uuidLike(1105), "+5491100001105", "Duplicado con sobreviviente fantasma")
+		mustFail(t, upgraded, "FOREIGN KEY", `
+INSERT INTO client_merges (survivor_id, absorbed_id, actor, reason)
+VALUES (?, ?, ?, ?)`, uuidLike(9999), uuidLike(1105), uuidLike(500), "sobreviviente inexistente")
+	})
+
 	t.Run("el sobreviviente no puede borrarse mientras tenga absorbidos", func(t *testing.T) {
 		// The whole feature rests on "never deleted": a merge record whose survivor
 		// vanished would describe history that no longer has an anchor.
 		mustFail(t, upgraded, "FOREIGN KEY", `DELETE FROM clients WHERE id = ?`, uuidLike(1100))
+	})
+
+	t.Run("el absorbido no puede borrarse mientras el registro del merge lo nombre", func(t *testing.T) {
+		// The other side of the same record: this deletion violates NO other reference
+		// (an absorbed row keeps its own outgoing marker, which a delete does not touch),
+		// so only client_merges.absorbed_id can be what rejects it.
+		mustFail(t, upgraded, "FOREIGN KEY", `DELETE FROM clients WHERE id = ?`, uuidLike(1101))
+	})
+
+	t.Run("el marcador de absorbido protege al sobreviviente", func(t *testing.T) {
+		// The column's own RESTRICT, isolated from client_merges: the survivor here is
+		// named by no merge record at all, so only merged_into can reject the deletion.
+		mustExec(t, upgraded, `INSERT INTO clients (id, phone, display_name) VALUES (?, ?, ?)`,
+			uuidLike(1106), "+5491100001106", "Sobreviviente sin registro")
+		mustExec(t, upgraded, `INSERT INTO clients (id, phone, display_name, merged_into) VALUES (?, ?, ?, ?)`,
+			uuidLike(1107), "+5491100001107", "Absorbido por el marcador", uuidLike(1106))
+		mustFail(t, upgraded, "FOREIGN KEY", `DELETE FROM clients WHERE id = ?`, uuidLike(1106))
 	})
 }
