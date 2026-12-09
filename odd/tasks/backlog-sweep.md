@@ -112,3 +112,13 @@ su dueño declarado, que es el estado honesto de una fila bloqueada en producto.
   editor con su 403 sin eco, el href exacto del detalle en el board, un subcaso por bandera de la
   migración 11, el índice `clients_merged_into_idx` en `sqlite_master` y los dos caminos de FK.
   Conteos contados: `Abiertos 54`, `Aceptados 39`, `Cerrados 192 = 181 Fixed + 11 Obsolete`.
+- **L6** — **La política se promueve al contrato** (`AGENTS.md`, regla 11). Hallazgo del owner: la
+  regla vivía sólo en este documento y en el issue #216, así que moría con el barrido. La regla 11
+  ahora define **dueño válido** —(a) unidad nombrada por su task id en un documento de feature abierto
+  o en este documento, (b) decisión del owner bloqueando la fila, (c) disposición aceptada escrita—,
+  declara que **«la unidad que toque X» no es un dueño**, exige el chequeo al commitear una unidad que
+  agrega filas («no hay gate de review ni CI que atrape un dueño vago») y obliga al **barrido de cierre
+  de fase**: una fase no cierra con filas escritas contra ella y nunca pagadas.
+  Lo que la regla **no** compra, dicho para que nadie lo lea como garantía: no hay enforcement
+  automático. Un script en `.github/scripts/` que valide dueños en las filas nuevas de un diff es una
+  unidad aparte, y todavía no hay un formato de dueño estable que valga la pena parsear.
