@@ -94,7 +94,7 @@ documentación en el mismo commit. La columna `Commit` se completa al entregar. 
 |---|---|---|---|---|
 | T1 | S1, S2, S5, S12, S13 | inline | — | **Regla de inactividad en el scheduler.** Puerto + adapter: lectura de clientes inactivos y alta de la alerta `inactividad` con dedupe por `(client_id, instante de actividad)` — sin columna nueva, el mismo patrón de `insertOverdueAlert`. La «actividad» se **deriva** (no hay `last_activity` en `clients`: `schema.go:460-467`) y la derivación se documenta en el contrato del puerto. Caso de uso con la regla del umbral (`business_profile.inactivity_days`, `schema.go:612`) y cableado en el tick único (`cmd/server/main.go:120`). Test observable: una sola alerta por cliente; actividad nueva + nuevo cruce del umbral ⇒ segunda alerta. Cierra la fila `inactivity-threshold-has-no-consumer` y la `dashboard-header-comment-stale` en este mismo commit. |
 | T2 | S1, S3, S7 | inline | — | **Lectura de reportes de fidelización.** Puerto + adapter para reincidencia, inactivos y ranking, con la misma ventana por semanas del tablero (`domain.MaxReportWeeks`, `reports.go:214`) y el mismo `ticketIsOpen` derivado (`repository/tickets.go:70`). **Las dos medidas (L7)**: cada fila de cliente lleva su cantidad de tickets y su cantidad de turnos, y el ranking ordena por turnos con desempate por tickets y luego por id. La sección de inactivos **consume el mismo `domain.InactivityStore.ListInactiveClients` de T1** — no se duplica la derivación de actividad. Caso de uso con `requireDashboardReader` (`usecase/dashboard.go:105`). Tests en las dos capas: borde de la ventana, cliente sin actividad, y el orden del ranking con desempate determinista. |
-| T3 | S3, S7 | inline | — | **Pantalla `/reportes/fidelizacion`.** Ruta nueva junto a `/reportes` (`handler.go:305`), plantilla autónoma como las demás (no hay layout base), tablas + barras simples de tendencia, estados vacíos, enlace desde `/reportes`. La tabla de reincidencia y la del ranking muestran **las dos columnas** —tickets y turnos— y dicen qué mide cada una (L7). Los identificadores de cliente salen enmascarados (`auth.MaskIdentifier`), nunca verbatim. Test de handler: 200 autenticado, 302 sin sesión, y estado vacío sin filas. |
+| T3 | S3, S7 | inline | — | **Pantalla `/reportes/fidelizacion`** — **se entrega en la misma unidad que T2**, porque una lectura de reporte sin pantalla es código muerto. Ruta nueva junto a `/reportes` (`handler.go:305`), plantilla autónoma como las demás (no hay layout base), tablas + barras simples de tendencia, estados vacíos, enlace desde `/reportes`. La tabla de reincidencia y la del ranking muestran **las dos columnas** —tickets y turnos— y dicen qué mide cada una (L7). Los identificadores de cliente salen enmascarados (`auth.MaskIdentifier`), nunca verbatim. Test de handler: 200 autenticado, 302 sin sesión, y estado vacío sin filas. |
 | T4 | S3, S7 | inline | — | **Export CSV/JSON por reporte.** RF17 pide export **por reporte**, así que cubre los cuatro del tablero y los tres de fidelización desde una allowlist estricta de nombres (nunca despacho por input libre). Encabezados `Content-Type`/`Content-Disposition` y guard de inyección de fórmulas en CSV (celdas que empiezan con `=`, `+`, `-`, `@`). Tests: ambos formatos por reporte, allowlist rechazando un nombre desconocido, y el guard de fórmula. |
 | T5 | S6, S9, S10 | inline | — | **Alerta `seguimiento-lead`.** Tickets de tipo 'venta' con el evento 'link enviado' (`domain/workflow.go:426-430`), sin transición terminal y pasado `business_profile.lead_followup_days` (`schema.go:613`) ⇒ una alerta cuyo target es la cuenta asignada; dedupe por `(ticket_id, instante del último evento)` para el «sin repetir hasta nueva actividad». Test observable: una sola alerta; ticket reabierto con actividad nueva vuelve a poder alertar. |
 | T6 | S8 | inline | — | **Cierre de F5.** DoD corrido end-to-end sobre el binario único (inactividad y seguimiento disparando una sola vez; los siete reportes exportando en los dos formatos), README/roadmap al día, `docs/demo.md` con la corrida, filas del backlog de la fase cerradas con evidencia `archivo:línea`. |
@@ -148,3 +148,27 @@ Filas del backlog que esta fase **no** cierra, con su razón: `merge-closes-only
   el candidato entra en el presupuesto de contexto del reviewer (~3,2k líneas) y la fase elige su
   forma de entrega al publicar (un PR por unidad). Si una unidad futura vuelve a pasar las ~800
   líneas, el corte es por capa (puerto+adapter / caso de uso+tick / docs) **antes** de commitear.
+- **L9** — **T1 entregada a `main`**: PR #209 squash-mergeada en `2ffe45b`, issue #208 cerrado por
+  el `Closes`, rama borrada. CI de `main` **verde sobre ese SHA exacto** (run 48352512344 y su run
+  de `main`: gofmt, vet, lint, `go build`, `go test -race`, sonda de techo sin `-race`, self-test
+  del guard de identificadores y el escaneo). Recibo `review-41a737441d4ac8aa` quemado antes del
+  merge; sus tres advisories (R3-001/2/3) entran al backlog en el commit de la unidad siguiente,
+  que es T2.
+- **L10** — **T2+T3 entregadas como una sola unidad** (lectura + pantalla, `feat/loyalty-reports`).
+  La lectura: `domain.LoyaltyStore` con `ClientActivity`, adapter con UN CTE `client_measures`
+  compartido por las dos sentencias (reincidencia ≥2 tickets o ≥2 turnos; ranking acotado), ventana
+  semiabierta que reusa `weeklyBounds` —una sola implementación de la regla del lunes—, `merged_into`
+  excluido, turnos sólo en `activa`. La pantalla: `GET /reportes/fidelizacion` con la dependencia
+  **obligatoria y validada** (16 literales de fixture tocados por decisión del padre: hacerla opcional
+  habría contradicho el advisory de T7) y las dos columnas de L7 con su leyenda.
+  **Desviación registrada**: 2312 líneas autoradas (1207 son tests). Se commitea **en dos capas**
+  —lectura y panel— porque una lectura sin pantalla es código muerto y las dos juntas no caben en una
+  rebanada de 400; el corte por capa es el que L8 dejó fijado.
+  **Decisiones que el padre acepta y deja escritas**: (a) el carrier vive en `usecase.LoyaltyReport`,
+  no en `dto.*` como el tablero, porque `internal/application/dto` no estaba en las superficies —
+  precedente `LoginResult`; si una unidad futura toca el panel de reportes, se mueve junto. (b)
+  `loyaltyBounds` reusa `weeklyBounds` y hereda su texto de rechazo, que nombra «la tendencia semanal»:
+  es una frase de cableado que ninguna persona lee, y duplicar la regla del lunes costaba más que
+  corregir el sustantivo en una unidad que ya toque `reports.go`. (c) El test del panel que prueba que
+  un identificador crudo no aparece pina el documento actual con el carrier ya enmascarado: la prueba
+  **fuerte** de la máscara es la del caso de uso, y así está declarado en la cabecera del test.

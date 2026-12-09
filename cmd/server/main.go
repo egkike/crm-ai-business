@@ -594,6 +594,19 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+	// El reporte de fidelización (F5 T2/T3, RF12): adaptador propio —reincidencia, inactivos y ranking con las
+	// dos medidas de L7— y un caso de uso que re-afirma la regla de rol, corta la ventana con la MISMA regla
+	// del tablero y enmascara cada identificador antes de que la vista lo vea. Tres puertos ya cableados:
+	// `inactivityRepo` es domain.InactivityStore (la derivación de actividad de T1 no se duplica),
+	// `profileRepo` trae el umbral de inactividad y `bookings` la zona del negocio.
+	loyaltyRepo, err := repository.NewLoyaltyRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	loyaltyReports, err := usecase.NewLoyaltyReports(loyaltyRepo, inactivityRepo, profileRepo, bookings)
+	if err != nil {
+		return app{}, err
+	}
 	// The compiled design layer, embedded in the binary. A tree without a build is a valid
 	// development state (documents render without a stylesheet); an AMBIGUOUS asset set —
 	// more than one CSS bundle, which is a half-published dist — refuses the start here.
@@ -678,6 +691,12 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 		// export CSV/JSON de F5 entra en este mismo struct, no en un campo nuevo de Dependencies.
 		Reports: &web.ReportsDependencies{
 			Dashboard: operationalDashboard,
+		},
+		// El reporte de fidelización (F5 T2/T3): un solo puerto —el caso de uso que re-afirma el rol de
+		// Owner/Admin, corta la ventana con la regla del tablero y enmascara los identificadores— y
+		// obligatorio como el resto: la ruta se monta siempre y un panel sin él no arranca.
+		Loyalty: &web.LoyaltyDependencies{
+			Report: loyaltyReports,
 		},
 	})
 	if err != nil {

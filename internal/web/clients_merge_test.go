@@ -147,6 +147,7 @@ func buildClientsPanel(t *testing.T, sessions *stubSessions, role auth.Role, cli
 		Settings: panelSettingsFakes(),
 		Clients:  clients,
 		Reports:  panelReportsFakes(),
+		Loyalty:  panelLoyaltyFakes(),
 	})
 }
 
@@ -263,6 +264,7 @@ func TestClientsScreenRefusesItsOwnPartialWiring(t *testing.T) {
 				Settings: panelSettingsFakes(),
 				Clients:  wiring,
 				Reports:  panelReportsFakes(),
+				Loyalty:  panelLoyaltyFakes(),
 			})
 			if err == nil {
 				t.Fatalf("NewHandler() = nil error, se espera el rechazo fail-closed del cableado parcial")

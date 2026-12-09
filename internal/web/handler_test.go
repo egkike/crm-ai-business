@@ -133,6 +133,7 @@ func buildPanel(t *testing.T, sessions *stubSessions, assets Assets) *Handler {
 		// compose at all.
 		Clients: panelClientsFakes(),
 		Reports: panelReportsFakes(),
+		Loyalty: panelLoyaltyFakes(),
 	})
 	if err != nil {
 		t.Fatalf("NewHandler() = %v", err)
@@ -684,6 +685,7 @@ func TestNewHandlerRefusesIncompleteWiring(t *testing.T) {
 		Settings: panelSettingsFakes(),
 		Clients:  panelClientsFakes(),
 		Reports:  panelReportsFakes(),
+		Loyalty:  panelLoyaltyFakes(),
 	}
 
 	cases := []struct {
@@ -698,6 +700,7 @@ func TestNewHandlerRefusesIncompleteWiring(t *testing.T) {
 		// that answers the Spanish 404 while the navigation still points at it.
 		{name: "sin pantalla de clientes", mutate: func(d *Dependencies) { d.Clients = nil }},
 		{name: "sin tablero operativo", mutate: func(d *Dependencies) { d.Reports = nil }},
+		{name: "sin reporte de fidelización", mutate: func(d *Dependencies) { d.Loyalty = nil }},
 	}
 
 	for _, tc := range cases {

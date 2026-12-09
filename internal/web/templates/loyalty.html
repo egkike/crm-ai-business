@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Reporte de fidelización · Panel interno</title>
+  {{if .Stylesheet}}<link rel="stylesheet" href="{{.Stylesheet}}">{{end}}
+</head>
+<body>
+  <main class="board">
+    <header class="board-header">
+      <h1 class="board-title">Reporte de fidelización</h1>
+      <p class="board-meta">Quiénes vuelven: los clientes recurrentes, los que hace tiempo no aparecen y el ranking de consumo.
+        Cada fila lleva sus dos medidas —<strong>tickets</strong> y <strong>turnos</strong>— porque son dos cosas distintas.</p>
+      <p class="card-meta"><a href="/reportes">← Volver al tablero operativo</a> · <a href="/">Ir al board de tickets</a></p>
+    </header>
+
+    {{if .Loyalty.Notice}}
+    <!-- La sentencia de la lectura que se rechazó: el rol (que la re-afirma el caso de uso) o el huso
+         sin configurar. Se renderiza tal cual y sin tablas: un rechazo no es un negocio vacío, y una
+         tabla en cero al lado de una negativa diría algo que nadie midió. -->
+    <div class="form-error" role="alert"><p>{{.Loyalty.Notice}}</p></div>
+    {{else}}
+    <!-- Lo que hace legible el período: el huso en el que se cortó la ventana y el instante único con
+         el que se midió todo el reporte. Los dos salen del caso de uso y acá no se convierten. -->
+    <p class="board-meta">
+      Ventana de <strong>{{.Loyalty.Weeks}}</strong> semanas cortada en <strong>{{.Loyalty.TimeZone}}</strong> ·
+      lectura del <time datetime="{{.Loyalty.GeneratedAt}}">{{.Loyalty.GeneratedAt}}</time>
+    </p>
+
+    <section class="board-tickets" aria-labelledby="recurring-title">
+      <h2 class="board-section-title" id="recurring-title">Clientes recurrentes</h2>
+      <table class="board-table">
+        <caption>Clientes con al menos dos contactos o dos turnos en la ventana, del que más turnos tiene al que menos.
+          <strong>Tickets</strong> mide todo contacto (una consulta también es un ticket); <strong>turnos</strong> mide el uso del servicio.</caption>
+        <thead>
+          <tr>
+            <th scope="col">Cliente</th>
+            <th scope="col">Tickets · todo contacto</th>
+            <th scope="col">Turnos · uso del servicio</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Loyalty.Recurring}}
+          <tr>
+            <td>
+              {{.DisplayName}}
+              <span class="card-meta">{{.Identifier}}</span>
+            </td>
+            <td class="board-count">
+              <meter min="0" max="{{$.Loyalty.MeasureMax}}" value="{{.Tickets}}" aria-hidden="true"></meter>
+              <span>{{.TicketsText}}</span>
+            </td>
+            <td class="board-count">
+              <meter min="0" max="{{$.Loyalty.MeasureMax}}" value="{{.Bookings}}" aria-hidden="true"></meter>
+              <span>{{.BookingsText}}</span>
+            </td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="3">Todavía no hay clientes recurrentes: nadie volvió dos veces dentro de la ventana.</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </section>
+
+    <section class="board-tickets" aria-labelledby="inactive-title">
+      <h2 class="board-section-title" id="inactive-title">Clientes inactivos</h2>
+      <table class="board-table">
+        <caption>Clientes sin actividad por más días que el umbral configurado en el perfil del negocio, del más antiguo al más reciente.
+          El cliente se nombra por su identificador interno: la inactividad se deriva del historial completo y no de una fila de cliente.</caption>
+        <thead>
+          <tr>
+            <th scope="col">Cliente</th>
+            <th scope="col">Última actividad</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{if .Loyalty.InactiveNotice}}
+          <tr>
+            <td colspan="2">{{.Loyalty.InactiveNotice}}</td>
+          </tr>
+          {{else}}
+          {{range .Loyalty.Inactive}}
+          <tr>
+            <td>{{.ClientID}}</td>
+            <td><time datetime="{{.ActivityAt}}">{{.ActivityAt}}</time></td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="2">Nadie cruzó el umbral de inactividad: todos los clientes tienen actividad dentro del plazo configurado.</td>
+          </tr>
+          {{end}}
+          {{end}}
+        </tbody>
+      </table>
+    </section>
+
+    <section class="board-tickets" aria-labelledby="ranking-title">
+      <h2 class="board-section-title" id="ranking-title">Ranking de consumo</h2>
+      <table class="board-table">
+        <caption>Los clientes que más consumieron en la ventana, ordenados por turnos, después por tickets.
+          <strong>Tickets</strong> mide todo contacto (una consulta también es un ticket); <strong>turnos</strong> mide el uso del servicio.</caption>
+        <thead>
+          <tr>
+            <th scope="col">Cliente</th>
+            <th scope="col">Tickets · todo contacto</th>
+            <th scope="col">Turnos · uso del servicio</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Loyalty.TopConsumers}}
+          <tr>
+            <td>
+              {{.DisplayName}}
+              <span class="card-meta">{{.Identifier}}</span>
+            </td>
+            <td class="board-count">
+              <meter min="0" max="{{$.Loyalty.MeasureMax}}" value="{{.Tickets}}" aria-hidden="true"></meter>
+              <span>{{.TicketsText}}</span>
+            </td>
+            <td class="board-count">
+              <meter min="0" max="{{$.Loyalty.MeasureMax}}" value="{{.Bookings}}" aria-hidden="true"></meter>
+              <span>{{.BookingsText}}</span>
+            </td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="3">Todavía no hay consumo registrado en la ventana: cuando un cliente tenga un ticket o un turno, aparece acá.</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </section>
+    {{end}}
+  </main>
+</body>
+</html>
