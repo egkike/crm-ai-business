@@ -90,6 +90,7 @@ func (f *fakeBusinessProfile) UpdateBusinessLoyalty(_ context.Context, loyalty d
 		return false, nil
 	}
 	f.profile.InactivityDays = loyalty.InactivityDays
+	f.profile.LeadFollowupDays = loyalty.LeadFollowupDays
 	return true, nil
 }
 
@@ -104,24 +105,25 @@ func profileFixture(t *testing.T) (*usecase.BusinessProfileAdmin, *fakeBusinessP
 	return admin, store
 }
 
-// configuredProfile is the profile of the suite: the business's public face, with a threshold, one
-// social link and a pair of coordinates.
+// configuredProfile is the profile of the suite: the business's public face, with its two loyalty
+// thresholds, one social link and a pair of coordinates.
 func configuredProfile() domain.BusinessProfile {
 	lat, lng := -34.6037, -58.3816
-	days := 30
+	days, followUp := 30, 7
 	return domain.BusinessProfile{
-		Name:           "Taller Kike",
-		Description:    "Reparación de bicicletas.",
-		Phone:          "+54 11 5555-1234",
-		Email:          "hola@taller.example",
-		WebsiteURL:     "https://taller.example",
-		OnlineStoreURL: "https://tienda.example",
-		SocialLinks:    map[string]string{"instagram": "https://instagram.com/taller"},
-		Address:        "Av. Siempre Viva 742",
-		Lat:            &lat,
-		Lng:            &lng,
-		MapsURL:        "https://maps.example/taller",
-		InactivityDays: &days,
+		Name:             "Taller Kike",
+		Description:      "Reparación de bicicletas.",
+		Phone:            "+54 11 5555-1234",
+		Email:            "hola@taller.example",
+		WebsiteURL:       "https://taller.example",
+		OnlineStoreURL:   "https://tienda.example",
+		SocialLinks:      map[string]string{"instagram": "https://instagram.com/taller"},
+		Address:          "Av. Siempre Viva 742",
+		Lat:              &lat,
+		Lng:              &lng,
+		MapsURL:          "https://maps.example/taller",
+		InactivityDays:   &days,
+		LeadFollowupDays: &followUp,
 	}
 }
 
@@ -163,6 +165,9 @@ func TestBusinessProfileReadAnswersTheStoredProfile(t *testing.T) {
 			if record.InactivityDays == nil || *record.InactivityDays != 30 {
 				t.Fatalf("umbral = %v, se esperaba 30", record.InactivityDays)
 			}
+			if record.LeadFollowupDays == nil || *record.LeadFollowupDays != 7 {
+				t.Fatalf("umbral de seguimiento = %v, se esperaba 7", record.LeadFollowupDays)
+			}
 			if len(record.Links) != 2 || record.Links[0].Network != "facebook" || record.Links[1].Network != "instagram" {
 				t.Fatalf("enlaces = %+v, se esperaban los dos ordenados por red", record.Links)
 			}
@@ -183,7 +188,7 @@ func TestBusinessProfileReadOfAnUnconfiguredInstallation(t *testing.T) {
 	if record.Configured {
 		t.Fatal("una instalación sin perfil se contestó como configurada")
 	}
-	if record.Name != "" || record.InactivityDays != nil || record.Links == nil {
+	if record.Name != "" || record.InactivityDays != nil || record.LeadFollowupDays != nil || record.Links == nil {
 		t.Fatalf("registro vacío = %+v, se esperaba todo vacío y la lista no nula", record)
 	}
 	if store.reads != 1 {
@@ -597,6 +602,82 @@ func TestBusinessProfileSaveLoyaltyRefusesTheBoundsOfTheColumn(t *testing.T) {
 			}
 			if len(store.loyalties) != 0 {
 				t.Fatalf("escrituras = %d, se esperaba ninguna", len(store.loyalties))
+			}
+		})
+	}
+}
+
+// TestBusinessProfileSaveLoyaltyWritesAndClearsTheLeadFollowUpThreshold pins RF23's threshold beside
+// RF12's: the section carries BOTH, each travels as its own nil-able pointer, and an empty field clears
+// only its own column — "no follow-up" must not turn off the inactivity reminder, and vice versa.
+func TestBusinessProfileSaveLoyaltyWritesAndClearsTheLeadFollowUpThreshold(t *testing.T) {
+	admin, store := profileFixture(t)
+	store.profile, store.found = configuredProfile(), true
+
+	record, err := admin.SaveLoyalty(context.Background(), adminOwner(), dto.BusinessLoyaltyInput{
+		InactivityDays:   intPointer(45),
+		LeadFollowupDays: intPointer(10),
+	})
+	if err != nil {
+		t.Fatalf("SaveLoyalty(45, 10) = %v, se esperaba el guardado", err)
+	}
+	if len(store.loyalties) != 1 {
+		t.Fatalf("escrituras = %d, se esperaba una", len(store.loyalties))
+	}
+	if stored := store.loyalties[0]; stored.InactivityDays == nil || *stored.InactivityDays != 45 {
+		t.Fatalf("umbral de inactividad guardado = %v, se esperaba 45", stored.InactivityDays)
+	}
+	if stored := store.loyalties[0]; stored.LeadFollowupDays == nil || *stored.LeadFollowupDays != 10 {
+		t.Fatalf("umbral de seguimiento guardado = %v, se esperaba 10", stored.LeadFollowupDays)
+	}
+	if record.LeadFollowupDays == nil || *record.LeadFollowupDays != 10 {
+		t.Fatalf("umbral de seguimiento contestado = %v, se esperaba 10", record.LeadFollowupDays)
+	}
+
+	// An empty follow-up field clears that column and leaves the inactivity threshold exactly as the
+	// same submission asked for it.
+	record, err = admin.SaveLoyalty(context.Background(), adminOwner(), dto.BusinessLoyaltyInput{
+		InactivityDays: intPointer(45),
+	})
+	if err != nil {
+		t.Fatalf("SaveLoyalty(45, vacío) = %v, se esperaba el borrado del seguimiento", err)
+	}
+	if store.loyalties[1].LeadFollowupDays != nil {
+		t.Fatalf("el seguimiento vacío se guardó como %d, se esperaba nil (NULL)", *store.loyalties[1].LeadFollowupDays)
+	}
+	if record.LeadFollowupDays != nil {
+		t.Fatalf("seguimiento contestado = %d, se esperaba nil", *record.LeadFollowupDays)
+	}
+	if record.InactivityDays == nil || *record.InactivityDays != 45 {
+		t.Fatalf("vaciar el seguimiento pisó el umbral de inactividad (%v)", record.InactivityDays)
+	}
+}
+
+// TestBusinessProfileSaveLoyaltyRefusesTheLeadFollowUpBounds pins the mirror of the inactivity bound
+// with its OWN sentence (the person has to know which of the two fields to fix), and the section's
+// all-or-nothing rule: a rejected follow-up writes neither threshold.
+func TestBusinessProfileSaveLoyaltyRefusesTheLeadFollowUpBounds(t *testing.T) {
+	for _, days := range []int{0, -7} {
+		t.Run(fmt.Sprintf("%d", days), func(t *testing.T) {
+			admin, store := profileFixture(t)
+			store.profile, store.found = configuredProfile(), true
+
+			_, err := admin.SaveLoyalty(context.Background(), adminOwner(), dto.BusinessLoyaltyInput{
+				InactivityDays:   intPointer(30),
+				LeadFollowupDays: intPointer(days),
+			})
+
+			assertSemanticCode(t, err, usecase.CodeInvalidBusinessProfile)
+			if got := err.Error(); !strings.Contains(got,
+				"el umbral de seguimiento de leads tiene que ser un número entero de días mayor que cero") {
+				t.Fatalf("sentencia = %q, se esperaba la del umbral de seguimiento", got)
+			}
+			if len(store.loyalties) != 0 {
+				t.Fatalf("escrituras = %d, se esperaba ninguna: la sección se rechaza entera", len(store.loyalties))
+			}
+			// The stored row is untouched: the inactivity threshold is still the fixture's.
+			if store.profile.InactivityDays == nil || *store.profile.InactivityDays != 30 {
+				t.Fatalf("el rechazo escribió: el umbral de inactividad quedó en %v", store.profile.InactivityDays)
 			}
 		})
 	}

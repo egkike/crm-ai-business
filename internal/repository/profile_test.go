@@ -306,6 +306,64 @@ func TestProfileRepoLoyaltyStoresAndClearsTheThreshold(t *testing.T) {
 	})
 }
 
+// TestProfileRepoLoyaltyOwnsBothThresholds pins the section's SECOND threshold: `lead_followup_days`
+// is read and written beside the inactivity one (that is what makes RF23's follow-up rule
+// configurable instead of a knob that lies), either can be cleared without dragging the other, and
+// the schema's own `NULL OR > 0` CHECK guards it the same way.
+func TestProfileRepoLoyaltyOwnsBothThresholds(t *testing.T) {
+	handle := openDB(t)
+	repo := newProfileOf(t, handle)
+	ctx := context.Background()
+	seedProfileRow(t, handle, "Taller Kike")
+
+	inactivity, followUp := 30, 7
+	if _, err := repo.UpdateBusinessLoyalty(ctx, domain.BusinessLoyalty{
+		InactivityDays: &inactivity, LeadFollowupDays: &followUp,
+	}); err != nil {
+		t.Fatalf("UpdateBusinessLoyalty(30, 7) error inesperado: %v", err)
+	}
+	profile, _, err := repo.LoadBusinessProfile(ctx)
+	if err != nil {
+		t.Fatalf("LoadBusinessProfile() error inesperado: %v", err)
+	}
+	if profile.InactivityDays == nil || *profile.InactivityDays != inactivity {
+		t.Fatalf("umbral de inactividad = %v, se esperaba %d", profile.InactivityDays, inactivity)
+	}
+	if profile.LeadFollowupDays == nil || *profile.LeadFollowupDays != followUp {
+		t.Fatalf("umbral de seguimiento = %v, se esperaba %d", profile.LeadFollowupDays, followUp)
+	}
+
+	// Clearing ONE of the two leaves the other exactly as it was: the section names both columns,
+	// so "no follow-up" must not take the inactivity reminder with it.
+	if _, err := repo.UpdateBusinessLoyalty(ctx, domain.BusinessLoyalty{InactivityDays: &inactivity}); err != nil {
+		t.Fatalf("UpdateBusinessLoyalty(30, nil) error inesperado: %v", err)
+	}
+	profile, _, err = repo.LoadBusinessProfile(ctx)
+	if err != nil {
+		t.Fatalf("LoadBusinessProfile() error inesperado: %v", err)
+	}
+	if profile.LeadFollowupDays != nil {
+		t.Fatalf("umbral de seguimiento = %d, se esperaba nil después de vaciarlo", *profile.LeadFollowupDays)
+	}
+	if profile.InactivityDays == nil || *profile.InactivityDays != inactivity {
+		t.Fatalf("vaciar el seguimiento pisó el umbral de inactividad (%v)", profile.InactivityDays)
+	}
+
+	// The new column carries the same bound, and a rejection writes nothing.
+	for _, invalid := range []int{0, -3} {
+		if _, err := repo.UpdateBusinessLoyalty(ctx, domain.BusinessLoyalty{
+			InactivityDays: &inactivity, LeadFollowupDays: &invalid,
+		}); err == nil {
+			t.Fatalf("UpdateBusinessLoyalty(seguimiento %d) = nil error; el CHECK del esquema lo rechaza", invalid)
+		}
+	}
+	if got := countRows(t, handle,
+		`SELECT COUNT(*) FROM business_profile
+		 WHERE id = 1 AND inactivity_days = 30 AND lead_followup_days IS NULL`); got != 1 {
+		t.Fatalf("el rechazo escribió el umbral de seguimiento (count=%d)", got)
+	}
+}
+
 // TestProfileRepoAddressRefusesTheRangesOfTheSchemaWithoutWriting pins the schema as the second
 // barrier of the coordinates: a value the use case would never send still fails at the write, and the
 // previously stored place is intact.

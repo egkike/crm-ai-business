@@ -38,12 +38,12 @@ const (
 	// selectBusinessProfile reads the columns RF16's screen shows. The list is explicit — never
 	// SELECT * — so a column added by a later migration cannot change what this reader answers.
 	//
-	// timezone, the three duration columns and lead_followup_days are deliberately ABSENT: the first
-	// two belong to other ports (domain.BusinessProfile documents it) and lead_followup_days has no
-	// reader yet.
+	// timezone and the three duration columns are deliberately ABSENT: they belong to other ports
+	// (domain.BusinessProfile documents it). lead_followup_days IS here since F5 T5: RF23's follow-up
+	// alert reads it, so it is a threshold this surface configures.
 	selectBusinessProfile = `
 SELECT name, description, phone, email, website_url, online_store_url, social_links,
-       address, lat, lng, maps_url, inactivity_days
+       address, lat, lng, maps_url, inactivity_days, lead_followup_days
 FROM business_profile WHERE id = 1`
 
 	// saveBusinessIdentity upserts the identity-and-channels section: creating the row when it does
@@ -76,12 +76,14 @@ SET address = ?, lat = ?, lng = ?, maps_url = ?,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = 1`
 
-	// updateBusinessLoyalty writes RF12's threshold. A nil InactivityDays is bound as NULL, which
-	// CLEARS the threshold: the schema's CHECK accepts `NULL OR > 0`, so "no reminders" is a state
-	// the column can hold and no number can express.
+	// updateBusinessLoyalty writes the loyalty section: RF12's inactivity threshold AND RF23's lead
+	// follow-up threshold, in ONE statement because they are one section and one submission. A nil
+	// value of either is bound as NULL, which CLEARS that threshold — the schema's CHECK accepts
+	// `NULL OR > 0`, so "no reminders" is a state the column can hold and no number can express —
+	// while the other column keeps exactly what the same submission asked for.
 	updateBusinessLoyalty = `
 UPDATE business_profile
-SET inactivity_days = ?,
+SET inactivity_days = ?, lead_followup_days = ?,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = 1`
 )
@@ -110,8 +112,8 @@ func NewProfileRepo(handle *sql.DB) (*ProfileRepo, error) {
 //
 // The nullable columns come back as NULL-aware values and the entity's zero value means "not
 // configured": phone, email, both URLs, the address and the map link are empty strings, the two
-// coordinates and the threshold are nil, and the social map is empty (never nil, so a caller can
-// range over it).
+// coordinates and the two loyalty thresholds are nil, and the social map is empty (never nil, so a
+// caller can range over it).
 func (r *ProfileRepo) LoadBusinessProfile(ctx context.Context) (domain.BusinessProfile, bool, error) {
 	var (
 		name, description          string
@@ -121,11 +123,12 @@ func (r *ProfileRepo) LoadBusinessProfile(ctx context.Context) (domain.BusinessP
 		address, mapsURL           sql.NullString
 		lat, lng                   sql.NullFloat64
 		inactivityDays             sql.NullInt64
+		leadFollowupDays           sql.NullInt64
 	)
 
 	err := r.db.QueryRowContext(ctx, selectBusinessProfile).Scan(
 		&name, &description, &phone, &email, &websiteURL, &onlineStoreURL, &socialLinks,
-		&address, &lat, &lng, &mapsURL, &inactivityDays,
+		&address, &lat, &lng, &mapsURL, &inactivityDays, &leadFollowupDays,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		// No profile row yet: the business never configured it, which is a state and not a failure.
@@ -162,6 +165,10 @@ func (r *ProfileRepo) LoadBusinessProfile(ctx context.Context) (domain.BusinessP
 	if inactivityDays.Valid {
 		days := int(inactivityDays.Int64)
 		profile.InactivityDays = &days
+	}
+	if leadFollowupDays.Valid {
+		days := int(leadFollowupDays.Int64)
+		profile.LeadFollowupDays = &days
 	}
 	return profile, true, nil
 }
@@ -219,15 +226,13 @@ func (r *ProfileRepo) UpdateBusinessAddress(ctx context.Context, address domain.
 	return affected > 0, nil
 }
 
-// UpdateBusinessLoyalty writes RF12's threshold, reporting found=false (and writing nothing) when
-// the profile row does not exist yet. A nil value stores NULL and clears the threshold.
+// UpdateBusinessLoyalty writes the loyalty section — both thresholds, RF12's and RF23's — reporting
+// found=false (and writing nothing) when the profile row does not exist yet. A nil value stores NULL
+// and clears that threshold; the other column keeps the value the same submission carried.
 func (r *ProfileRepo) UpdateBusinessLoyalty(ctx context.Context, loyalty domain.BusinessLoyalty) (bool, error) {
-	var days any
-	if loyalty.InactivityDays != nil {
-		days = *loyalty.InactivityDays
-	}
+	inactivity, followUp := nullableDays(loyalty.InactivityDays), nullableDays(loyalty.LeadFollowupDays)
 
-	result, err := r.db.ExecContext(ctx, updateBusinessLoyalty, days)
+	result, err := r.db.ExecContext(ctx, updateBusinessLoyalty, inactivity, followUp)
 	if err != nil {
 		return false, fmt.Errorf("repositorio del perfil del negocio: guardar el umbral de fidelización: %w", err)
 	}
@@ -236,6 +241,15 @@ func (r *ProfileRepo) UpdateBusinessLoyalty(ctx context.Context, loyalty domain.
 		return false, fmt.Errorf("repositorio del perfil del negocio: contar el umbral escrito: %w", err)
 	}
 	return affected > 0, nil
+}
+
+// nullableDays maps an optional threshold onto its column: nil is NULL ("not configured"), never 0,
+// which the schema's CHECK refuses.
+func nullableDays(days *int) any {
+	if days == nil {
+		return nil
+	}
+	return *days
 }
 
 // parseSocialLinks reads the stored JSON object map. A document that is not an object of strings is

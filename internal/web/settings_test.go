@@ -3598,24 +3598,25 @@ func buildProfilePanelForRole(t *testing.T, settings *SettingsDependencies, role
 }
 
 // profileRecordFixture is the configured profile the suite reads: the business's public face, with one
-// social link, a pair of coordinates and a threshold.
+// social link, a pair of coordinates and the two loyalty thresholds.
 func profileRecordFixture() dto.BusinessProfileRecord {
 	lat, lng := -34.6037, -58.3816
-	days := 30
+	days, followUp := 30, 7
 	return dto.BusinessProfileRecord{
-		Configured:     true,
-		Name:           "Taller Kike",
-		Description:    "Reparación de bicicletas.",
-		Phone:          "+54 11 5555-1234",
-		Email:          "hola@taller.example",
-		WebsiteURL:     "https://taller.example",
-		OnlineStoreURL: "https://tienda.example",
-		Links:          []dto.BusinessLink{{Network: "instagram", URL: "https://instagram.com/taller"}},
-		Address:        "Av. Siempre Viva 742",
-		Lat:            &lat,
-		Lng:            &lng,
-		MapsURL:        "https://maps.example/taller",
-		InactivityDays: &days,
+		Configured:       true,
+		Name:             "Taller Kike",
+		Description:      "Reparación de bicicletas.",
+		Phone:            "+54 11 5555-1234",
+		Email:            "hola@taller.example",
+		WebsiteURL:       "https://taller.example",
+		OnlineStoreURL:   "https://tienda.example",
+		Links:            []dto.BusinessLink{{Network: "instagram", URL: "https://instagram.com/taller"}},
+		Address:          "Av. Siempre Viva 742",
+		Lat:              &lat,
+		Lng:              &lng,
+		MapsURL:          "https://maps.example/taller",
+		InactivityDays:   &days,
+		LeadFollowupDays: &followUp,
 	}
 }
 
@@ -3658,9 +3659,13 @@ func profileAddressSubmission(fields map[string]string) url.Values {
 	return form
 }
 
-// profileLoyaltySubmission is one loyalty section from the form.
-func profileLoyaltySubmission(days string) url.Values {
-	form := boardForm(map[string]string{formProfileInactivityDays: days})
+// profileLoyaltySubmission is one loyalty section from the form: the two thresholds, each as the digits
+// the person typed. An empty string is a field left empty, which is how that column is CLEARED.
+func profileLoyaltySubmission(inactivity, followUp string) url.Values {
+	form := boardForm(map[string]string{
+		formProfileInactivityDays:   inactivity,
+		formProfileLeadFollowupDays: followUp,
+	})
 	form.Set(formProfileAction, actionSaveLoyalty)
 	return form
 }
@@ -3692,8 +3697,8 @@ func TestProfileRendersTheThreeSections(t *testing.T) {
 			`value="instagram"`, `value="https://instagram.com/taller"`, `value="https://maps.example/taller"`,
 			// Las coordenadas rendidas como el número que se guardó, no con ceros de relleno.
 			`value="-34.6037"`, `value="-58.3816"`,
-			// El umbral, y una fila vacía para una red nueva.
-			`value="30"`,
+			// Los dos umbrales de la sección, cada uno en su campo, y una fila vacía para una red nueva.
+			`value="30"`, `name="dias_seguimiento_lead"`, `value="7"`,
 			// Los tres botones de la ruta, uno por sección.
 			`value="identidad"`, `value="direccion"`, `value="fidelidad"`,
 		} {
@@ -3721,6 +3726,7 @@ func TestProfileRendersTheThreeSections(t *testing.T) {
 		for _, want := range []string{
 			"Taller Kike", "hola@taller.example", "Av. Siempre Viva 742",
 			"-34.6037, -58.3816", "cada 30 días sin actividad",
+			"aviso al vendedor pasados 7 días sin actividad",
 			"Solo el Owner configura el perfil del negocio",
 		} {
 			if !strings.Contains(body, want) {
@@ -3729,7 +3735,10 @@ func TestProfileRendersTheThreeSections(t *testing.T) {
 		}
 		// Y no hay un solo formulario de escritura: la página no le ofrece lo que el caso de uso le va a
 		// rechazar.
-		for _, unwanted := range []string{`action="/settings/perfil"`, `value="identidad"`, `name="dias_inactividad"`} {
+		for _, unwanted := range []string{
+			`action="/settings/perfil"`, `value="identidad"`, `name="dias_inactividad"`,
+			`name="dias_seguimiento_lead"`,
+		} {
 			if strings.Contains(body, unwanted) {
 				t.Fatalf("el documento del admin ofrece %q, que no puede usar", unwanted)
 			}
@@ -3896,7 +3905,7 @@ func TestProfileSavesAndClearsTheLoyaltySection(t *testing.T) {
 	read.record = profileRecordFixture()
 	panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
 
-	rec := post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), profileLoyaltySubmission("45"))
+	rec := post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), profileLoyaltySubmission("45", "7"))
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST fidelización = %d, se espera 303", rec.Code)
 	}
@@ -3904,12 +3913,122 @@ func TestProfileSavesAndClearsTheLoyaltySection(t *testing.T) {
 		t.Fatalf("escrituras = %+v, se esperaba el umbral 45", loyalty.inputs)
 	}
 
-	rec = post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), profileLoyaltySubmission(""))
+	rec = post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), profileLoyaltySubmission("", ""))
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST fidelización vacío = %d, se espera 303", rec.Code)
 	}
 	if len(loyalty.inputs) != 2 || loyalty.inputs[1].InactivityDays != nil {
 		t.Fatalf("escrituras = %+v, se esperaba nil para vaciar el umbral", loyalty.inputs)
+	}
+}
+
+// TestProfileSavesTheLeadFollowUpThreshold pins the section's second field in both directions: the
+// stored digits are rendered back into their own input, a submission carries BOTH thresholds (they are
+// one section, so one save names the two columns), and an empty follow-up reaches the use case as nil —
+// the column's NULL, which is how the follow-up rule is turned off without touching the reminder.
+func TestProfileSavesTheLeadFollowUpThreshold(t *testing.T) {
+	settings, read, _, _, loyalty := profileSettings()
+	read.record = profileRecordFixture()
+	panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+	rec := get(panel, pathSettingsProfile, "127.0.0.1:3002", authenticated())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, se espera 200", pathSettingsProfile, rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, `name="dias_seguimiento_lead"`) {
+		t.Fatalf("la sección no ofrece el umbral de seguimiento; el cuerpo es\n%s", body)
+	}
+
+	rec = post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), profileLoyaltySubmission("45", "10"))
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST fidelización = %d, se espera 303", rec.Code)
+	}
+	if len(loyalty.inputs) != 1 {
+		t.Fatalf("escrituras = %d, se esperaba una", len(loyalty.inputs))
+	}
+	if saved := loyalty.inputs[0]; saved.LeadFollowupDays == nil || *saved.LeadFollowupDays != 10 {
+		t.Fatalf("carrier = %+v, se esperaba el umbral de seguimiento 10", saved)
+	}
+	if saved := loyalty.inputs[0]; saved.InactivityDays == nil || *saved.InactivityDays != 45 {
+		t.Fatalf("carrier = %+v, se esperaba el umbral de inactividad 45 en la misma sección", saved)
+	}
+
+	rec = post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), profileLoyaltySubmission("45", ""))
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST fidelización con el seguimiento vacío = %d, se espera 303", rec.Code)
+	}
+	if len(loyalty.inputs) != 2 || loyalty.inputs[1].LeadFollowupDays != nil {
+		t.Fatalf("escrituras = %+v, se esperaba nil para vaciar el seguimiento", loyalty.inputs)
+	}
+	if loyalty.inputs[1].InactivityDays == nil || *loyalty.inputs[1].InactivityDays != 45 {
+		t.Fatalf("vaciar el seguimiento arrastró el recordatorio: %+v", loyalty.inputs[1])
+	}
+}
+
+// loyaltyThresholdStore is the domain.BusinessProfileStore double of the end-to-end loyalty test. It is
+// the STORE and not the use case, because the rejection this test pins is the USE CASE's: the panel's
+// form, the transport's parsing and the bound rule have to run together for "the stored row is
+// unchanged" to mean anything.
+type loyaltyThresholdStore struct {
+	stored domain.BusinessProfile
+	writes []domain.BusinessLoyalty
+}
+
+func (s *loyaltyThresholdStore) LoadBusinessProfile(context.Context) (domain.BusinessProfile, bool, error) {
+	return s.stored, true, nil
+}
+
+func (s *loyaltyThresholdStore) SaveBusinessIdentity(context.Context, domain.BusinessIdentity) error {
+	return nil
+}
+
+func (s *loyaltyThresholdStore) UpdateBusinessAddress(context.Context, domain.BusinessAddress) (bool, error) {
+	return true, nil
+}
+
+func (s *loyaltyThresholdStore) UpdateBusinessLoyalty(_ context.Context, loyalty domain.BusinessLoyalty) (bool, error) {
+	s.writes = append(s.writes, loyalty)
+	s.stored.InactivityDays, s.stored.LeadFollowupDays = loyalty.InactivityDays, loyalty.LeadFollowupDays
+	return true, nil
+}
+
+// TestProfileRefusesALeadFollowUpThresholdThatCannotBeZero pins the panel-to-use-case path of a value the
+// schema refuses: zero and a negative number come back as the document (200) with the use case's own
+// Spanish sentence, and the stored row keeps its thresholds because the section is rejected WHOLE.
+func TestProfileRefusesALeadFollowUpThresholdThatCannotBeZero(t *testing.T) {
+	for _, days := range []string{"0", "-2"} {
+		t.Run(days, func(t *testing.T) {
+			settings, read, _, _, _ := profileSettings()
+			read.record = profileRecordFixture()
+			inactivity, followUp := 30, 7
+			store := &loyaltyThresholdStore{stored: domain.BusinessProfile{
+				Name: "Taller Kike", InactivityDays: &inactivity, LeadFollowupDays: &followUp,
+			}}
+			admin, err := usecase.NewBusinessProfileAdmin(store)
+			if err != nil {
+				t.Fatalf("NewBusinessProfileAdmin() error inesperado: %v", err)
+			}
+			settings.ProfileLoyalty = admin
+			panel := buildProfilePanelForRole(t, settings, auth.RoleOwner)
+
+			rec := post(panel, pathSettingsProfile, "127.0.0.1:3002", boardCookies(), profileLoyaltySubmission("40", days))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST fidelización con %q = %d, se espera 200 con la frase", days, rec.Code)
+			}
+			want := "el umbral de seguimiento de leads tiene que ser un número entero de días mayor que cero"
+			if !strings.Contains(rec.Body.String(), want) {
+				t.Fatalf("el documento no dice %q; el cuerpo es\n%s", want, rec.Body.String())
+			}
+			if len(store.writes) != 0 {
+				t.Fatalf("escrituras = %+v, se esperaba ninguna: la sección se rechaza entera", store.writes)
+			}
+			if store.stored.InactivityDays == nil || *store.stored.InactivityDays != 30 {
+				t.Fatalf("el rechazo escribió: el recordatorio quedó en %v", store.stored.InactivityDays)
+			}
+			if store.stored.LeadFollowupDays == nil || *store.stored.LeadFollowupDays != 7 {
+				t.Fatalf("el rechazo escribió: el seguimiento quedó en %v", store.stored.LeadFollowupDays)
+			}
+		})
 	}
 }
 
@@ -3961,8 +4080,16 @@ func TestProfileRefusesTheTextsItCannotRead(t *testing.T) {
 		},
 		{
 			name: "umbral que no es un entero",
-			form: profileLoyaltySubmission("treinta"),
+			form: profileLoyaltySubmission("treinta", "7"),
 			want: msgProfileDaysInvalid,
+			stored: func(_ *stubBusinessAddressSave, loyalty *stubBusinessLoyaltySave) int {
+				return len(loyalty.inputs)
+			},
+		},
+		{
+			name: "umbral de seguimiento que no es un entero",
+			form: profileLoyaltySubmission("30", "una semana"),
+			want: msgProfileLeadFollowupDaysInvalid,
 			stored: func(_ *stubBusinessAddressSave, loyalty *stubBusinessLoyaltySave) int {
 				return len(loyalty.inputs)
 			},
@@ -4138,7 +4265,7 @@ func TestProfileWriteFailureIs500(t *testing.T) {
 		},
 		{
 			name: "fidelización",
-			form: profileLoyaltySubmission("30"),
+			form: profileLoyaltySubmission("30", "7"),
 			break_: func(_ *stubBusinessIdentitySave, _ *stubBusinessAddressSave, loyalty *stubBusinessLoyaltySave) {
 				loyalty.err = errors.New("disco lleno")
 			},

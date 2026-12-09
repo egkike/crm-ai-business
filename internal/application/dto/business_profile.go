@@ -60,6 +60,12 @@ type BusinessProfileRecord struct {
 
 	// InactivityDays is RF12's threshold; nil is "no reminder configured".
 	InactivityDays *int
+
+	// LeadFollowupDays is RF23's threshold: a sale ticket whose seller sent the purchase link and
+	// that has seen no activity for more days than this earns one follow-up alert for the assigned
+	// account. Nil is the column's NULL — "no follow-up configured" — the same distinction
+	// InactivityDays makes.
+	LeadFollowupDays *int
 }
 
 // BusinessIdentityInput is the identity-and-channels section as the form submits it
@@ -95,10 +101,17 @@ type BusinessAddressInput struct {
 	MapsURL string
 }
 
-// BusinessLoyaltyInput is the loyalty section: RF12's inactivity threshold.
+// BusinessLoyaltyInput is the loyalty section: RF12's inactivity threshold and RF23's lead
+// follow-up threshold.
 //
-// Nil is the column's NULL and means "no reminder configured" — the same distinction the schema
-// makes — so the form can CLEAR a threshold instead of being unable to unset one.
+// Nil is the column's NULL and means "no reminder configured" / "no follow-up configured" — the
+// same distinction the schema makes — so the form can CLEAR a threshold instead of being unable to
+// unset one. The two thresholds travel together because they are ONE section and one submission:
+// the store writes both columns in a single statement, so a carrier that named only one of them
+// would silently clear the other on every save.
 type BusinessLoyaltyInput struct {
 	InactivityDays *int
+
+	// LeadFollowupDays is RF23's lead follow-up threshold; nil is "no follow-up configured".
+	LeadFollowupDays *int
 }

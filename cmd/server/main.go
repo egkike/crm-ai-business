@@ -568,6 +568,18 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+	// El seguimiento de leads (F5 T5, RF23): adaptador propio —la lectura es la HISTORIA del ticket de venta
+	// (tipo 'venta' por su id interno, abierto por la regla derivada de la configuración, con el evento 'link
+	// enviado' y un vendedor asignado) y no la del cliente— y un barrido que lee el umbral de la MISMA fila de
+	// perfil que el de inactividad. Sin umbral configurado la pasada termina en cero: no es un fallo.
+	leadFollowUpRepo, err := repository.NewLeadFollowUpRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	leadFollowUpSweeper, err := usecase.NewLeadFollowUpSweeper(leadFollowUpRepo, profileRepo)
+	if err != nil {
+		return app{}, err
+	}
 	businessProfile, err := usecase.NewBusinessProfileAdmin(profileRepo)
 	if err != nil {
 		return app{}, err
@@ -708,10 +720,10 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	// where the deferred !committed branch still closes the handle, instead of a
 	// future call site swallowing it as a log line.
 	//
-	// El tick único corre TODAS las reglas (F5 T1): vencidos e inactividad. El compuesto vive en el paquete
-	// del lazo —los casos de uso nunca importan el scheduler— y garantiza que una regla rota no silencie a
-	// la otra: cada una corre igual y los fallos vuelven unidos.
-	sweepAll, err := scheduler.NewMultiSweeper(sweepAlerts, inactivitySweeper)
+	// El tick único corre TODAS las reglas (F5): vencidos, inactividad y seguimiento de leads. El compuesto vive
+	// en el paquete del lazo —los casos de uso nunca importan el scheduler— y garantiza que una regla rota no
+	// silencie a las otras: cada una corre igual y los fallos vuelven unidos.
+	sweepAll, err := scheduler.NewMultiSweeper(sweepAlerts, inactivitySweeper, leadFollowUpSweeper)
 	if err != nil {
 		return app{}, fmt.Errorf("armar el servidor: %w", err)
 	}
