@@ -33,6 +33,23 @@ import (
 // The dedupe key (ticket_id, activity_at) is the no-spam rule and the re-arming rule
 // in one sentence, exactly like the inactivity reminder's.
 
+// writtenEventInstant reads the instant the HISTORY ROW carries, straight from the
+// column the insert stamped, and not through the ticket port. The scan compares
+// against this column, so the end-to-end pin has to build its expectation from the
+// WRITE — a read-back that reformats or reserializes the carrier would otherwise
+// break the pin for a reason that has nothing to do with RF23's wiring
+// (review R3-003).
+func writtenEventInstant(t *testing.T, handle *sql.DB, ticketID, kind string) string {
+	t.Helper()
+	var instant string
+	if err := handle.QueryRow(
+		`SELECT created_at FROM ticket_events WHERE ticket_id = ? AND kind = ?`, ticketID, kind,
+	).Scan(&instant); err != nil {
+		t.Fatalf("leer el instante escrito del evento %q de %s: %v", kind, ticketID, err)
+	}
+	return instant
+}
+
 // leadFollowUpCutoff is the instant the scans compare against: the comparison is
 // strict (activity < cutoff), so a ticket whose last event lands exactly here is not
 // stale yet.
@@ -492,8 +509,9 @@ func TestInsertLeadFollowUpAlertRefusesAnotherKind(t *testing.T) {
 //
 // The event is therefore recorded THROUGH the use case over the real adapters, and the
 // scan is asked afterwards with a cutoff past the write: the ticket must come back.
-// The window's instant is read from the history the producer wrote, so the alert is
-// measured from the very event registered here.
+// The expectation is built from the instant the WRITE stamped (read from the column it
+// went into), never from the carrier the read-back produced: the pin is about the two
+// halves agreeing, not about a serialization format.
 func TestRecordSaleLinkFeedsTheFollowUpScan(t *testing.T) {
 	fixture := newLeadFollowUpFixture(t)
 	ctx := context.Background()
@@ -551,7 +569,10 @@ func TestRecordSaleLinkFeedsTheFollowUpScan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListStaleSaleTickets() error inesperado: %v", err)
 	}
-	want := []string{ticketID + "@" + uuid(90) + "=" + events[0].CreatedAt}
+	// The instant the producer's write landed in the column, which is exactly what the
+	// scan projects as the activity of the ticket.
+	writtenInstant := writtenEventInstant(t, fixture.handle, ticketID, saleLinkEventKind)
+	want := []string{ticketID + "@" + uuid(90) + "=" + writtenInstant}
 	if got := stalePairs(selected); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("candidatos = %v, se esperaba %v (el evento del caso de uso es el que el barrido lee)", got, want)
 	}

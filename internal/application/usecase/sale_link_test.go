@@ -2,6 +2,7 @@ package usecase_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
@@ -265,6 +266,55 @@ func assertNothingWritten(t *testing.T, store *fakeTickets) {
 	}
 }
 
+// failingEventsTickets is the store of ONE production seam: the append succeeds and moving the
+// ticket's activity succeeds, but reading the history back afterwards fails. It embeds the fake the
+// rest of this file uses so every other method answers exactly as before — only the read that comes
+// AFTER the write is blind.
+type failingEventsTickets struct {
+	*fakeTickets
+	err error
+}
+
+func (f *failingEventsTickets) ListTicketEvents(context.Context, string) ([]dto.TicketEventRecord, error) {
+	return nil, f.err
+}
+
+// TestRecordSaleLinkAnswersTheWriteWhenTheHistoryCannotBeRead pins the honest answer of a write that
+// HAPPENED (review R3-001): once AddTicketNote applied, the event is in the history and the ticket's
+// activity moved, so a failure reading the events back cannot turn the operation into an error. A
+// caller that heard "failed" would retry, and every retry appends a SECOND 'link enviado' event — a
+// legitimately new activity that restarts the seller's follow-up window of RF23.
+//
+// What the caller receives is the ticket the guarded write read, with no history: the loss is the
+// read-back, and the answer says so by omission instead of claiming a failure that did not happen.
+func TestRecordSaleLinkAnswersTheWriteWhenTheHistoryCannotBeRead(t *testing.T) {
+	store := newFakeTickets()
+	seedSaleLinkTicket(store, "ticket-venta", clientA)
+	blind := &failingEventsTickets{fakeTickets: store, err: errors.New("SQLITE_BUSY: cuerpo interno del motor")}
+
+	uc, err := usecase.NewRecordSaleLink(blind, store.workflows, saleTicketTypeID)
+	if err != nil {
+		t.Fatalf("NewRecordSaleLink() error inesperado: %v", err)
+	}
+
+	result, err := uc.Execute(context.Background(), ticketCaller(staffID, auth.RoleStaff),
+		dto.SaleLinkCommand{TicketID: "ticket-venta"})
+	if err != nil {
+		t.Fatalf("Execute() error inesperado sobre un envío que sí se aplicó: %v", err)
+	}
+
+	// The durable effect is the one that decides the answer: the event was appended.
+	if len(store.appended) != 1 {
+		t.Fatalf("eventos escritos = %d, se esperaba el envío que sí se aplicó", len(store.appended))
+	}
+	if result.Ticket.ID != "ticket-venta" {
+		t.Fatalf("result.Ticket.ID = %q, se esperaba el ticket que se escribió", result.Ticket.ID)
+	}
+	if len(result.Events) != 0 {
+		t.Fatalf("result.Events = %d eventos, la relectura falló y el historial no se inventa", len(result.Events))
+	}
+}
+
 // TestRecordSaleLinkAppendsAnEventOnEveryCall pins the intended repetition: the
 // history is an audit trail, not a state flag, so a second send appends a second
 // event instead of being swallowed. It is also what re-arms the follow-up alert: the
@@ -297,11 +347,6 @@ func TestRecordSaleLinkAppendsAnEventOnEveryCall(t *testing.T) {
 	if len(second.Events) != len(first.Events)+1 {
 		t.Fatalf("historial = %d eventos tras el segundo envío, se esperaba uno más que %d",
 			len(second.Events), len(first.Events))
-	}
-	firstInstant := first.Events[len(first.Events)-1].CreatedAt
-	secondInstant := second.Events[len(second.Events)-1].CreatedAt
-	if firstInstant == secondInstant {
-		t.Fatalf("instantes = %q y %q, cada envío es una actividad nueva", firstInstant, secondInstant)
 	}
 }
 

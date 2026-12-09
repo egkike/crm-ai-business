@@ -49,7 +49,10 @@
           <tr>
             <td>
               {{.DisplayName}}
-              <span class="card-meta">{{.Identifier}}</span>
+              <!-- La línea del identificador sólo existe si hay identificador: un cliente que llegó
+                   por un canal sin teléfono ni email no tiene ninguno, y el export compone su celda
+                   sin paréntesis. Una línea vacía diría que el dato existe y está en blanco. -->
+              {{if .Identifier}}<span class="card-meta">{{.Identifier}}</span>{{end}}
             </td>
             <td class="board-count">
               <meter min="0" max="{{$.Loyalty.MeasureMax}}" value="{{.Tickets}}" aria-hidden="true"></meter>
@@ -91,7 +94,8 @@
           <tr>
             <td>
               {{.DisplayName}}
-              <span class="card-meta">{{.Identifier}}</span>
+              <!-- Misma regla que las otras dos tablas: sin identificador no hay línea. -->
+              {{if .Identifier}}<span class="card-meta">{{.Identifier}}</span>{{end}}
             </td>
             <td><time datetime="{{.ActivityAt}}">{{.ActivityAt}}</time></td>
           </tr>
@@ -123,7 +127,8 @@
           <tr>
             <td>
               {{.DisplayName}}
-              <span class="card-meta">{{.Identifier}}</span>
+              <!-- Misma regla que las otras dos tablas: sin identificador no hay línea. -->
+              {{if .Identifier}}<span class="card-meta">{{.Identifier}}</span>{{end}}
             </td>
             <td class="board-count">
               <meter min="0" max="{{$.Loyalty.MeasureMax}}" value="{{.Tickets}}" aria-hidden="true"></meter>

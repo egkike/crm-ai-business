@@ -470,7 +470,10 @@ type TicketView struct {
 	// Ticket is the stored ticket.
 	Ticket TicketRecord
 
-	// Events is the ticket's history, oldest first.
+	// Events is the ticket's history, oldest first. It is EMPTY when the append
+	// succeeded but the history could not be read back: the write is durable, so the
+	// result still answers it and the caller must not retry (a retry would append a
+	// second event for the same link).
 	Events []TicketEventRecord
 }
 

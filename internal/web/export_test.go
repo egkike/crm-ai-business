@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"sort"
@@ -328,6 +329,68 @@ func TestExportNeedsASession(t *testing.T) {
 	if len(dashboard.queries) != 0 || len(report.callers) != 0 {
 		t.Fatalf("el export leyó sin sesión: tablero %v, fidelización %v", dashboard.queries, report.callers)
 	}
+}
+
+// --- the refusal's two statuses --------------------------------------------
+
+// TestExportGivesEachRefusalOfTheReadItsStatus pins the two branches of renderExportRefusal that a
+// read can reach (AGENTS.md boundary contract 2): the role refusal of the rule that phrased it is a
+// 403 and travels with its own sentence, and any other failure of the read is the panel's one 500 —
+// never an empty file dressed up as "nothing happened", and never the store's text.
+//
+// Both cases drive the ROUTE over the same doubles the rest of this file uses: the answer comes from
+// the mapping under exportRefusalStatus, so a status that drifts is caught here and not in a unit
+// test of the switch.
+func TestExportGivesEachRefusalOfTheReadItsStatus(t *testing.T) {
+	t.Run("un rechazo de rol es el 403 de su regla", func(t *testing.T) {
+		dashboard := scriptedDashboard()
+		report := scriptedLoyalty()
+		// The session resolves as staff: the refusal is the use case's guard, kept wired in the double
+		// so the sentence and the code are the ones the rule that refused actually produced.
+		panel := buildExportPanel(t, dashboard, report, auth.RoleStaff)
+
+		rec := get(panel, exportPath(exportSlugRanking, exportFormatCSV), "127.0.0.1:3002", boardCookies())
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("GET %s con rol staff = %d, se espera 403", exportPath(exportSlugRanking, exportFormatCSV), rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, loyaltyRoleRefusal) {
+			t.Fatalf("el rechazo no es la sentencia de la regla %q; el cuerpo es\n%s", loyaltyRoleRefusal, body)
+		}
+		// A refused read is not a file: no attachment, no content type of an export.
+		if got := rec.Header().Get("Content-Disposition"); got != "" {
+			t.Fatalf("un rechazo viaja como descarga: Content-Disposition = %q", got)
+		}
+		if got := rec.Header().Get("Content-Type"); got == exportCSVContentType || got == exportJSONContentType {
+			t.Fatalf("un rechazo viaja con el Content-Type de un export: %q", got)
+		}
+		// The refusal is the READ's: the rule was asked and it answered.
+		if len(report.callers) != 1 || report.callers[0].Role != auth.RoleStaff {
+			t.Fatalf("los callers que llegaron al caso de uso = %v, se espera uno con rol staff", report.callers)
+		}
+	})
+
+	t.Run("un fallo que no es semántico es el 500 del panel", func(t *testing.T) {
+		report := scriptedLoyalty()
+		// The read that could not be done: not a business answer, so the person gets the panel's
+		// generic sentence and the store's text never leaves the log.
+		report.err = errors.New("SQLITE_BUSY: cuerpo interno del motor")
+		panel := buildExportPanel(t, scriptedDashboard(), report, auth.RoleOwner)
+
+		rec := get(panel, exportPath(exportSlugRanking, exportFormatCSV), "127.0.0.1:3002", boardCookies())
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("GET %s con el store roto = %d, se espera 500", exportPath(exportSlugRanking, exportFormatCSV), rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, msgInternal) {
+			t.Fatalf("el rechazo no es el mensaje genérico del panel; el cuerpo es\n%s", body)
+		}
+		if strings.Contains(body, "SQLITE_BUSY") {
+			t.Fatalf("el rechazo filtró el error interno; el cuerpo es\n%s", body)
+		}
+	})
 }
 
 // --- the formula guard -----------------------------------------------------

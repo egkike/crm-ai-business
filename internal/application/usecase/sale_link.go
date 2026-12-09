@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
@@ -122,6 +123,10 @@ func NewRecordSaleLink(
 // Execute appends the 'link enviado' event and returns the ticket with its updated
 // history.
 //
+// The history is the SECOND answer of this use case and not part of its durable
+// effect: when the append applied but the read-back failed, the result carries the
+// ticket and NO events (see the end of the method).
+//
 // The authorization is TWO rules, and they answer different questions:
 //
 //   - the ROLE: an internal caller (owner, admin or staff) — sharing the purchase
@@ -203,7 +208,20 @@ func (uc *RecordSaleLink) Execute(
 
 	events, err := uc.tickets.ListTicketEvents(ctx, ticket.ID)
 	if err != nil {
-		return dto.SaleLinkResult{}, fmt.Errorf("tickets: leer el historial del ticket: %w", err)
+		// The append already applied: the event is in the history and the ticket's
+		// activity moved with it. Answering an error here would tell the caller that a
+		// WRITE FAILED which did happen, and a caller that retries appends a SECOND
+		// 'link enviado' event — a legitimately new activity, so nothing dedupes it and
+		// the seller's follow-up window of RF23 restarts (review R3-001). It is the
+		// same non-fatal seam rule the creation and the transition already apply: the
+		// durable effect lands first and the loss is the reading, not the write.
+		//
+		// The loss must stay DIAGNOSABLE, or a read outage would look like an empty
+		// history in production: the log line is the trace, and the answer carries the
+		// ticket the guarded write read — what the caller actually persisted — with no
+		// events rather than an invented or partial history.
+		log.Printf("crm-ai-business: historial del ticket %s no releído tras el envío del link: %v", ticket.ID, err)
+		return dto.SaleLinkResult{Ticket: updated}, nil
 	}
 	return dto.SaleLinkResult{Ticket: updated, Events: events}, nil
 }

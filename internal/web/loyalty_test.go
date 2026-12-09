@@ -344,6 +344,34 @@ func TestLoyaltyDocumentNamesTheInactiveClientByItsPerson(t *testing.T) {
 	}
 }
 
+// TestLoyaltyDocumentOmitsTheIdentifierLineWhenThereIsNone pins the composition rule the two
+// surfaces share (review R3-inline-2): a client that arrived through a channel with no phone and no
+// e-mail has NO identifier, and the document must not draw its empty line. The export already
+// composes the same cell without parentheses (see exportClientCell), so an empty `card-meta` line
+// here would be the screen claiming a datum the file does not have.
+func TestLoyaltyDocumentOmitsTheIdentifierLineWhenThereIsNone(t *testing.T) {
+	report := scriptedLoyalty()
+	// The second recurring client is the one whose channel carried no identifier at all.
+	report.report.Recurring[1].Identifier = ""
+	panel := buildLoyaltyPanel(t, report, auth.RoleOwner)
+
+	rec := get(panel, pathLoyaltyReports, "127.0.0.1:3002", boardCookies())
+
+	body := rec.Body.String()
+	if strings.Contains(body, `<span class="card-meta"></span>`) {
+		t.Fatalf("el documento dibuja la línea del identificador vacía; el cuerpo es\n%s", body)
+	}
+	// The identifier line is drawn for the three rows that HAVE one: the first recurring client,
+	// the inactive one and the ranking row.
+	if got := strings.Count(body, `<span class="card-meta">`); got != 3 {
+		t.Fatalf("el documento dibuja %d líneas de identificador, se esperan 3 (las filas que sí tienen)", got)
+	}
+	// What is missing is the identifier, never the client.
+	if !strings.Contains(body, "cliente sin nombre") {
+		t.Fatalf("la fila del cliente sin identificador desapareció; el cuerpo es\n%s", body)
+	}
+}
+
 // TestLoyaltyDocumentRendersAnEmptyBusiness pins the empty state: a business with no loyalty data
 // yet still reads as a page — the three headings with their empty tables and their honest reason —
 // instead of a blank document or a broken one.
