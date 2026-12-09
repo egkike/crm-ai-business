@@ -1,0 +1,150 @@
+# loyalty-alerts — F5
+
+Fase 5 del PRD (`docs/PRD.md` §7, «Fase 5: loyalty-alerts», Estimación M): el sistema recupera
+clientes inactivos y reporta la salud del negocio. Los `S#` de abajo citan el PRD **verbatim**;
+no se parafrasea ni se agrega nada que el PRD no pida.
+
+## Specs
+
+### S1 — RF12, descripción (`docs/PRD.md:555-558`)
+
+> reportes de reincidencia, clientes inactivos y ranking de consumo;
+> recordatorio automático de inactividad (umbral configurable en `business_profile`)
+> genera una alerta pendiente que Hermes entrega al cliente por su canal.
+
+### S2 — RF12, criterio de aceptación (`docs/PRD.md:562-564`)
+
+> Dado un cliente sin actividad por encima del umbral configurado, cuando corre el
+> scheduler, entonces se genera una única alerta de inactividad (sin spam: no repite
+> hasta que haya actividad nueva y vuelva a cruzar el umbral).
+
+Es el **único** criterio Gherkin de RF12: los reportes de reincidencia/inactivos/ranking de S1
+no traen criterios propios; su contrato observable se pineará por lo que S3 enumera.
+
+### S3 — RF17, descripción (`docs/PRD.md:592-595`)
+
+> dashboard operativo (tickets abiertos/overdue por tipo, área y SLA,
+> actividad de clientes, reincidencia, inactivos, ranking) + export CSV/JSON por
+> reporte + gráficos simples de tendencia semanal.
+
+### S4 — RF17, prioridad (`docs/PRD.md:596`)
+
+> Must (F4 base / F5 fidelización + export)
+
+### S5 — Fase 5, entregable 1 (`docs/PRD.md:851`)
+
+> Recordatorios automáticos de inactividad (umbral configurable) como alertas pendientes.
+
+### S6 — Fase 5, entregable 2 (`docs/PRD.md:852-853`)
+
+> Seguimiento de leads: alerta `seguimiento-lead` al vendedor asignado si no hay compra
+> confirmada tras el umbral configurable.
+
+### S7 — Fase 5, entregable 3 (`docs/PRD.md:854-855`)
+
+> Reportes de fidelización (reincidencia, inactivos, ranking) + export CSV/JSON + gráficos
+> simples en el panel.
+
+### S8 — Fase 5, Definition of Done (`docs/PRD.md:859`)
+
+> RF12 y RF17 completos verificados (incluido no-spam del recordatorio).
+
+### S9 — RF23, criterio de aceptación del seguimiento de leads (`docs/PRD.md:700-702`)
+
+> Dado un ticket 'venta' con link enviado y sin compra confirmada pasado el umbral,
+> cuando corre el scheduler, entonces genera una única alerta `seguimiento-lead` al
+> vendedor asignado (sin repetir hasta nueva actividad).
+
+### S10 — RF23, prioridad, parte que cae en F5 (`docs/PRD.md:689`)
+
+> Must (F1 doctrina en skill base, F2 plantilla 'venta', F5 seguimiento-lead)
+
+### S11 — §3.7, tipos de alerta (`docs/PRD.md:273`)
+
+> tipo (overdue/on-enter/on-exit/inactividad/nuevo-ticket/posible-duplicado/seguimiento-lead),
+> target (cliente o account), estado (pending/sent), payload
+
+### S12 — §3.7, perfil del negocio, config de fidelización (`docs/PRD.md:264`)
+
+> config de fidelización (umbral de inactividad, umbral de seguimiento de leads)
+
+### S13 — Contrato de entrega de alertas (ya implementado en F2; lo consumen S2 y S9)
+
+Prioridad del RF que define las alertas pendientes (`docs/PRD.md:551`):
+
+> Must (F2 esqueleto, F5 inactividad)
+
+Criterios de aceptación (`docs/PRD.md:553-559`):
+
+> Dada una alerta pendiente, cuando Hermes consulta y entrega, entonces queda
+> `sent` y no se re-entrega en la siguiente pasada.
+>
+> Dado Hermes caído 2 horas, cuando vuelve, entonces recibe todas las alertas
+> acumuladas en orden, sin duplicados.
+
+No se reimplementa: se pinea como invariante de regresión de las dos alertas nuevas.
+
+## Tasks
+
+Cada tarea es una unidad de trabajo revisable (~≤400 líneas cambiadas) con sus tests y su
+documentación en el mismo commit. La columna `Commit` se completa al entregar. La migración 13
+**no** es una tarea de esta fase: va como candidata propia con su verificador (L5).
+
+| ID | Specs | Ruta | Commit | Tarea |
+|---|---|---|---|---|
+| T1 | S1, S2, S5, S12, S13 | inline | — | **Regla de inactividad en el scheduler.** Puerto + adapter: lectura de clientes inactivos y alta de la alerta `inactividad` con dedupe por `(client_id, instante de actividad)` — sin columna nueva, el mismo patrón de `insertOverdueAlert`. La «actividad» se **deriva** (no hay `last_activity` en `clients`: `schema.go:460-467`) y la derivación se documenta en el contrato del puerto. Caso de uso con la regla del umbral (`business_profile.inactivity_days`, `schema.go:612`) y cableado en el tick único (`cmd/server/main.go:120`). Test observable: una sola alerta por cliente; actividad nueva + nuevo cruce del umbral ⇒ segunda alerta. Cierra la fila `inactivity-threshold-has-no-consumer` y la `dashboard-header-comment-stale` en este mismo commit. |
+| T2 | S1, S3, S7 | inline | — | **Lectura de reportes de fidelización.** Puerto + adapter para reincidencia, inactivos y ranking, con la misma ventana por semanas del tablero (`domain.MaxReportWeeks`, `reports.go:214`) y el mismo `ticketIsOpen` derivado (`repository/tickets.go:70`). **Las dos medidas (L7)**: cada fila de cliente lleva su cantidad de tickets y su cantidad de turnos, y el ranking ordena por turnos con desempate por tickets y luego por id. La sección de inactivos **consume el mismo `domain.InactivityStore.ListInactiveClients` de T1** — no se duplica la derivación de actividad. Caso de uso con `requireDashboardReader` (`usecase/dashboard.go:105`). Tests en las dos capas: borde de la ventana, cliente sin actividad, y el orden del ranking con desempate determinista. |
+| T3 | S3, S7 | inline | — | **Pantalla `/reportes/fidelizacion`.** Ruta nueva junto a `/reportes` (`handler.go:305`), plantilla autónoma como las demás (no hay layout base), tablas + barras simples de tendencia, estados vacíos, enlace desde `/reportes`. La tabla de reincidencia y la del ranking muestran **las dos columnas** —tickets y turnos— y dicen qué mide cada una (L7). Los identificadores de cliente salen enmascarados (`auth.MaskIdentifier`), nunca verbatim. Test de handler: 200 autenticado, 302 sin sesión, y estado vacío sin filas. |
+| T4 | S3, S7 | inline | — | **Export CSV/JSON por reporte.** RF17 pide export **por reporte**, así que cubre los cuatro del tablero y los tres de fidelización desde una allowlist estricta de nombres (nunca despacho por input libre). Encabezados `Content-Type`/`Content-Disposition` y guard de inyección de fórmulas en CSV (celdas que empiezan con `=`, `+`, `-`, `@`). Tests: ambos formatos por reporte, allowlist rechazando un nombre desconocido, y el guard de fórmula. |
+| T5 | S6, S9, S10 | inline | — | **Alerta `seguimiento-lead`.** Tickets de tipo 'venta' con el evento 'link enviado' (`domain/workflow.go:426-430`), sin transición terminal y pasado `business_profile.lead_followup_days` (`schema.go:613`) ⇒ una alerta cuyo target es la cuenta asignada; dedupe por `(ticket_id, instante del último evento)` para el «sin repetir hasta nueva actividad». Test observable: una sola alerta; ticket reabierto con actividad nueva vuelve a poder alertar. |
+| T6 | S8 | inline | — | **Cierre de F5.** DoD corrido end-to-end sobre el binario único (inactividad y seguimiento disparando una sola vez; los siete reportes exportando en los dos formatos), README/roadmap al día, `docs/demo.md` con la corrida, filas del backlog de la fase cerradas con evidencia `archivo:línea`. |
+
+Filas del backlog que esta fase **no** cierra, con su razón: `merge-closes-only-absorbed-duplicate-alerts`
+(cuelga del productor de `posible-duplicado`, que F5 no cablea) y `trend-skips-non-canonical-silently`
+(necesita decisión de producto antes de tocar la tendencia).
+
+## Log
+
+- **L1** (owner, verbatim): «Dale... luz verde para F5»
+- **L2** — Autorización y alcance previos: el hand-off `crm-ai-business/handoff` (Engram obs.
+  1886, rev. 18) fija «**PRÓXIMO — F5**: RF12 (fidelización: reincidencia, inactivos, ranking)
+  y RF17 completo (export CSV/JSON y métricas), con la migración 13 como candidata propia y
+  con su verificador. Empezar por el borrador del issue.» El owner dio luz verde sobre ese
+  alcance, presentado y aceptado en la sesión de apertura.
+- **L3** — Diferencia detectada al leer el PRD: la Fase 5 lista **tres** entregables y el
+  hand-off nombraba dos. El tercero —«Seguimiento de leads: alerta `seguimiento-lead` al
+  vendedor asignado» (S6)— es canon del PRD y su prioridad lo asigna a F5 (S10), así que entra
+  al alcance; no es una decisión abierta ni un agregado del agente. Queda registrado acá
+  porque agranda la fase y el owner puede partirlo en dos candidatos.
+- **L4** — Decisión del owner (2026-12-08, misma sesión), ante la diferencia de L3: **«F5
+  completa: inactividad + reportes/export + seguimiento-lead»**. Un solo issue y una sola rama
+  para la fase; un PR por unidad de trabajo. El scheduler lleva sus dos reglas juntas
+  —inactividad (S2) y `seguimiento-lead` (S9)— sobre el mismo tick y con el mismo invariante de
+  no-spam pineado para las dos.
+- **L5** — Alcance negativo verificado, no supuesto: **F5 no necesita migración.**
+  `business_profile` ya declara los dos umbrales —`inactivity_days` (`internal/db/schema.go:612`)
+  y `lead_followup_days` (`:613`)— y la tabla `alerts` ya admite los siete `kind` del PRD
+  (`:992`). La migración 13 (rebuild de `accounts`/`business_profile`/`ticket_types`, UNIQUE de
+  nombre de tipo, CHECK de nombre de área) sigue siendo candidata propia, fuera de este
+  documento.
+- **L6** — Superficies medidas antes de descomponer (exploración read-only sobre `main @ 29d4e6d`):
+  el scheduler sólo produce `overdue` (`usecase/alerts.go:339`); `inactividad` y
+  `seguimiento-lead` están declarados y **nunca** producidos (`domain/ports.go:328,340`); no hay
+  lectura de actividad por cliente, ni puerto de reincidencia/ranking, ni handler de export en
+  `internal/web`. `internal/web/dashboard.go:78` ya reserva el lugar del export de F5.
+- **L7** — Decisión del owner (2026-12-08) sobre la unidad de medida que RF12 no define: **«las
+  dos medidas, declaradas en la pantalla»**. La reincidencia y el ranking llevan cantidad de
+  tickets **y** cantidad de turnos en columnas separadas, y el orden del ranking es por turnos
+  con desempate por tickets y luego por id. Motivo: tickets mide contacto (todo contacto genera
+  ticket, incluida la consulta) y turnos mide uso del servicio; un reporte con una sola de las
+  dos columnas deja al owner sin poder distinguir «consulta mucho» de «compra mucho».
+- **L8** — **T1 entregada** en `7fd3664`: puerto `domain.InactivityStore`, adapter
+  `repository.InactivityRepo`, `usecase.InactivitySweeper`, `scheduler.MultiSweeper` y el cableado en
+  `cmd/server`. Tests en las tres capas (29 en total, 18 nuevos) y barrido medido en **~25,2 ms**
+  sobre 2k clientes / 4k tickets / 8k eventos / 2k turnos. Cierra `inactivity-threshold-has-no-consumer`
+  y `dashboard-header-comment-stale`. **Desviación registrada**: la unidad pesó **1615 líneas**
+  autoradas en un commit contra la rebanada de ~400 de AGENTS.md — 790 de ellas son los dos
+  archivos de test, y el resto es una sola regla de negocio. No se partió en commits artificiales:
+  el candidato entra en el presupuesto de contexto del reviewer (~3,2k líneas) y la fase elige su
+  forma de entrega al publicar (un PR por unidad). Si una unidad futura vuelve a pasar las ~800
+  líneas, el corte es por capa (puerto+adapter / caso de uso+tick / docs) **antes** de commitear.

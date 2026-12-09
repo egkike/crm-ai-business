@@ -503,6 +503,83 @@ type AlertStore interface {
 	MarkAlertSent(ctx context.Context, id string) (alert Alert, found bool, err error)
 }
 
+// InactiveClient is one client the inactivity rule must consider: who it is and
+// the instant its derived activity happened.
+type InactiveClient struct {
+	// ClientID is the internal UUID of the client.
+	ClientID string
+
+	// ActivityAt is the DERIVED activity instant, in the schema's layout (ISO-8601
+	// UTC, milliseconds, trailing Z). It is part of the alert's dedupe key, so it is
+	// compared as a string against the stored payload and never reformatted.
+	ActivityAt string
+}
+
+// InactivityStore is the driven port of RF12's inactivity reminder (PRD §3.7
+// `alerts`, kind 'inactividad').
+//
+// It is a separate port from AlertStore on purpose: the reminder's READ is a
+// question about the business's history (who has not been seen for a while) and
+// its dedupe key is that history's own instant, so the two halves belong to the
+// rule that consumes them rather than to the generic queue.
+//
+// # The derived activity instant
+//
+// There is no `last_activity` column, and there is not going to be one: a stored
+// timestamp would have to be re-stamped by every writer that touches a client's
+// history (a ticket created, a ticket updated, an event appended, a booking made,
+// an appointment moved), and a single missed writer would resurrect a reminder for
+// a client who is present.
+//
+// The activity of a client is therefore DERIVED, and it is the GREATEST of:
+//
+//   - `clients.created_at`,
+//   - the client's `tickets.created_at` and `tickets.updated_at`,
+//   - `ticket_events.created_at` of that client's tickets,
+//   - `bookings.created_at` of that client,
+//   - `bookings.starts_at` of that client's bookings in state 'activa' — an
+//     appointment already on the calendar is engagement even when it is still in
+//     the FUTURE (the client booked it, and the business is expecting them).
+//
+// Registration is the FLOOR: a client with no history at all is judged by
+// `clients.created_at`, so nobody is born already inactive and the rule never
+// needs a special case for the row it just created.
+//
+// # Who is never a candidate
+//
+// Clients with `merged_into IS NOT NULL` are EXCLUDED: an absorbed row no longer
+// resolves (RF3's soft merge), so it can never be delivered to and must never
+// produce a reminder. The survivor of the merge carries the history that matters.
+type InactivityStore interface {
+	// ListInactiveClients returns the clients whose derived activity instant is
+	// STRICTLY before cutoff, oldest activity first (ties broken by client id, so the
+	// order is deterministic).
+	//
+	// A client whose activity lands exactly ON the cutoff is NOT inactive: the rule is
+	// "more than the configured days without activity", and the boundary belongs to
+	// the client, not to the reminder.
+	ListInactiveClients(ctx context.Context, cutoff string) ([]InactiveClient, error)
+
+	// InsertInactivityAlert enqueues one inactivity reminder, reporting created=false
+	// when one already exists for the same (client_id, activity_at), pending OR sent.
+	//
+	// The dedupe lives HERE — in the statement that writes the row — for the reason
+	// the overdue insert applies it: a scan and an insert separated by a round trip
+	// can both observe "no alert yet" and enqueue the same reminder twice.
+	//
+	// The key is the client PLUS the activity instant, and that pair is what makes
+	// the no-spam rule and the re-arming rule the same sentence:
+	//
+	//   - a client that STAYS inactive is never re-alerted, because its derived
+	//     instant does not move while nothing happens;
+	//   - a client that becomes active again and LATER crosses the threshold a second
+	//     time IS alerted again, because the new activity produced a new instant.
+	//
+	// Keying on the client alone would silence the second absence forever; keying on
+	// nothing would spam every tick.
+	InsertInactivityAlert(ctx context.Context, alert Alert, activityAt string) (created bool, err error)
+}
+
 // --- F3: bookings on bookable staff (RF10) ---------------------------------
 //
 // The three ports below are what the booking use cases of T3/T5 consume: the

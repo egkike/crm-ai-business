@@ -34,7 +34,9 @@ import (
 // short enough that an alert accumulated during a restart is delivered promptly.
 const DefaultTick = time.Minute
 
-// Sweeper is the one job a tick runs (satisfied by *usecase.AlertSweeper).
+// Sweeper is the one job a tick runs (satisfied by *usecase.AlertSweeper and
+// *usecase.InactivitySweeper, and composed by MultiSweeper when the process runs more
+// than one rule).
 //
 // It returns how many alerts the pass CREATED, which is what a log line needs (a
 // deduped candidate is not news), and an error that stops neither the loop nor the
@@ -42,6 +44,61 @@ const DefaultTick = time.Minute
 type Sweeper interface {
 	// Sweep runs one full pass over everything the tick is responsible for.
 	Sweep(ctx context.Context) (created int, err error)
+}
+
+// MultiSweeper is the composite of the tick: every rule the process runs, behind the
+// one Sweeper the loop knows.
+//
+// It exists because F5 adds a second tick-driven rule (the inactivity reminder) beside
+// the overdue sweep, and one broken rule must not silence the other: a database hiccup
+// in one statement would otherwise stop the alerts the other rule still has to
+// produce, which is the opposite of RF11's "las alertas se acumulan".
+//
+// Sweep therefore runs EVERY rule on every tick, in the order they were wired, sums
+// the counts they created and returns errors.Join of their failures — every failure is
+// reported (the log names all of them), and a rule that failed simply contributes
+// what it created before failing.
+//
+// It lives here and not in internal/application/usecase for the dependency rule: the
+// use cases must never import the scheduler, so the package that owns the loop owns
+// the composition of its jobs too.
+type MultiSweeper struct {
+	sweepers []Sweeper
+}
+
+// NewMultiSweeper validates and composes the rules of one tick. No rule at all is a
+// wiring error (a tick that runs nothing forever is not a configuration anyone wants),
+// and so is a nil rule inside the list: both are caught where they are constructed,
+// not on the first pass.
+func NewMultiSweeper(sweepers ...Sweeper) (*MultiSweeper, error) {
+	if len(sweepers) == 0 {
+		return nil, errors.New("scheduler: el barrido compuesto requiere al menos una regla")
+	}
+	for index, sweeper := range sweepers {
+		if sweeper == nil {
+			return nil, fmt.Errorf("scheduler: la regla %d del barrido compuesto es nula", index+1)
+		}
+	}
+	// The slice is copied so a caller that keeps mutating its own cannot change which
+	// rules a running loop executes.
+	return &MultiSweeper{sweepers: append([]Sweeper(nil), sweepers...)}, nil
+}
+
+// Sweep runs every rule, sums what they created and joins their failures.
+//
+// A rule that fails does not abort the pass: the remaining rules still run, because the
+// alerts they produce are unrelated to the failure and the business needs them. The
+// joined error reaches AlertSweeper.record, which logs it and keeps the cadence.
+func (m *MultiSweeper) Sweep(ctx context.Context) (created int, err error) {
+	failures := make([]error, 0, len(m.sweepers))
+	for _, sweeper := range m.sweepers {
+		ruleCreated, ruleErr := sweeper.Sweep(ctx)
+		created += ruleCreated
+		if ruleErr != nil {
+			failures = append(failures, ruleErr)
+		}
+	}
+	return created, errors.Join(failures...)
 }
 
 // AlertSweeper is the loop itself: the interval, the job and the record of what the
