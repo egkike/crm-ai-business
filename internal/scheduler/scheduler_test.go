@@ -204,3 +204,108 @@ func TestTickSurvivesAPanic(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// This block pins the COMPOSITE tick (odd/tasks/loyalty-alerts.md, T1): the loop runs
+// more than one rule since F5 — the overdue sweep and the inactivity reminder — and
+// the composite is what keeps one broken rule from silencing the other. It owns no
+// business rule either: the Sweeper port stays the only thing the loop knows.
+
+// errBrokenRule is the failure a broken rule reports.
+var errBrokenRule = errors.New("scheduler: regla rota")
+
+// TestNewMultiSweeperRequiresAtLeastOneRule pins the wiring rule: a composite with no
+// sweeper is a wiring error, not a tick that runs nothing forever.
+func TestNewMultiSweeperRequiresAtLeastOneRule(t *testing.T) {
+	composite, err := scheduler.NewMultiSweeper()
+	if err == nil {
+		t.Fatal("NewMultiSweeper() debía fallar (sin barridos no hay nada que correr)")
+	}
+	if composite != nil {
+		t.Fatalf("NewMultiSweeper() devolvió un composite utilizable: %+v", composite)
+	}
+}
+
+// TestMultiSweepRunsEveryRuleEvenWhenOneFails pins the whole point of the composite:
+// every rule runs on every tick, the created counts are summed, and the failures come
+// back JOINED — one broken rule must not silence the other, which is the RF11 promise
+// that alerts keep accumulating while part of the system is unhappy.
+func TestMultiSweepRunsEveryRuleEvenWhenOneFails(t *testing.T) {
+	broken := newFakeSweeper()
+	broken.created = 0
+	broken.failWith = errBrokenRule
+
+	overdue := newFakeSweeper()
+	overdue.created = 3
+
+	inactivity := newFakeSweeper()
+	inactivity.created = 2
+
+	composite, err := scheduler.NewMultiSweeper(broken, overdue, inactivity)
+	if err != nil {
+		t.Fatalf("NewMultiSweeper() error inesperado: %v", err)
+	}
+
+	created, err := composite.Sweep(context.Background())
+	if err == nil {
+		t.Fatal("Sweep() = nil error, el fallo de una regla debe reportarse")
+	}
+	if !errors.Is(err, errBrokenRule) {
+		t.Fatalf("error = %v, se esperaba el fallo de la regla rota", err)
+	}
+	if created != 5 {
+		t.Fatalf("creadas = %d, se esperaban las 5 de las reglas que sí corrieron", created)
+	}
+	for name, rule := range map[string]*fakeSweeper{"rota": broken, "vencidos": overdue, "inactividad": inactivity} {
+		if rule.count() != 1 {
+			t.Fatalf("la regla %q corrió %d veces, una regla rota no puede saltar a las demás", name, rule.count())
+		}
+	}
+}
+
+// TestMultiSweepJoinsEveryFailure pins the error shape: several broken rules report
+// every failure (errors.Is finds each one), never just the first — "record and keep
+// ticking" needs the log to name all of them.
+func TestMultiSweepJoinsEveryFailure(t *testing.T) {
+	first := newFakeSweeper()
+	first.created = 0
+	first.failWith = errBrokenRule
+
+	secondFailure := errors.New("scheduler: segunda regla rota")
+	second := newFakeSweeper()
+	second.created = 0
+	second.failWith = secondFailure
+
+	composite, err := scheduler.NewMultiSweeper(first, second)
+	if err != nil {
+		t.Fatalf("NewMultiSweeper() error inesperado: %v", err)
+	}
+
+	created, err := composite.Sweep(context.Background())
+	if created != 0 {
+		t.Fatalf("creadas = %d, ninguna regla creó nada", created)
+	}
+	if !errors.Is(err, errBrokenRule) || !errors.Is(err, secondFailure) {
+		t.Fatalf("error = %v, se esperaban los dos fallos unidos", err)
+	}
+}
+
+// TestMultiSweeperSatisfiesThePort pins that the composite is itself a Sweeper, which
+// is what lets the loop take it where it took the overdue sweep: the composite lives
+// in this package precisely so internal/application/usecase never imports it.
+func TestMultiSweeperSatisfiesThePort(t *testing.T) {
+	rule := newFakeSweeper()
+	composite, err := scheduler.NewMultiSweeper(rule)
+	if err != nil {
+		t.Fatalf("NewMultiSweeper() error inesperado: %v", err)
+	}
+
+	// Through the port only: this is what the loop does with it.
+	var sweeper scheduler.Sweeper = composite
+	created, err := sweeper.Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep() error inesperado: %v", err)
+	}
+	if created != rule.created {
+		t.Fatalf("creadas = %d, se esperaba lo que creó su única regla (%d)", created, rule.created)
+	}
+}

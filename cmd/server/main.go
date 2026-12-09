@@ -192,9 +192,10 @@ type app struct {
 	// (PANEL_PORT).
 	panel http.Handler
 
-	// sweeper is the overdue sweep the scheduler ticks (RF11); never nil when the
-	// composition succeeded.
-	sweeper *usecase.AlertSweeper
+	// sweeper is what the scheduler ticks (RF11): the composite of the tick's rules
+	// — the overdue sweep and, since F5, the inactivity reminder. Never nil when the
+	// composition succeeded; the loop only knows the scheduler.Sweeper port.
+	sweeper scheduler.Sweeper
 }
 
 // buildMCPHandler composes the application: SQLite (canonical DDL + migrations), the
@@ -552,6 +553,21 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+	// El recordatorio de inactividad (F5 T1, RF12): el adaptador vive junto a los otros repositories y no
+	// dentro de alertas porque su LECTURA es otra pregunta —quién no ha vuelto, derivado del historial—
+	// aunque escriba en la misma cola; sus dos mitades (actividad derivada y dedupe por (cliente,
+	// instante)) se aplican en la sentencia que escribe, no en un round trip en medio.
+	inactivityRepo, err := repository.NewInactivityRepo(handle)
+	if err != nil {
+		return app{}, err
+	}
+	// El barrido de inactividad comparte el tick con el de vencidos y lee el umbral de la fila única de
+	// business_profile (`profileRepo` satisface domain.BusinessProfileStore). Un umbral NULL no es un
+	// fallo: la pasada termina en cero porque el negocio no pidió recordatorios.
+	inactivitySweeper, err := usecase.NewInactivitySweeper(inactivityRepo, profileRepo)
+	if err != nil {
+		return app{}, err
+	}
 	businessProfile, err := usecase.NewBusinessProfileAdmin(profileRepo)
 	if err != nil {
 		return app{}, err
@@ -672,11 +688,19 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	// composition commits — an invalid cadence must refuse the whole start here,
 	// where the deferred !committed branch still closes the handle, instead of a
 	// future call site swallowing it as a log line.
-	if _, err := scheduler.NewAlertSweeper(sweepAlerts, tick); err != nil {
+	//
+	// El tick único corre TODAS las reglas (F5 T1): vencidos e inactividad. El compuesto vive en el paquete
+	// del lazo —los casos de uso nunca importan el scheduler— y garantiza que una regla rota no silencie a
+	// la otra: cada una corre igual y los fallos vuelven unidos.
+	sweepAll, err := scheduler.NewMultiSweeper(sweepAlerts, inactivitySweeper)
+	if err != nil {
+		return app{}, fmt.Errorf("armar el servidor: %w", err)
+	}
+	if _, err := scheduler.NewAlertSweeper(sweepAll, tick); err != nil {
 		return app{}, fmt.Errorf("armar el servidor: %w", err)
 	}
 	committed = true
-	return app{handler: handler, panel: panel, sweeper: sweepAlerts}, nil
+	return app{handler: handler, panel: panel, sweeper: sweepAll}, nil
 }
 
 // logBusinessTimezone emits the one startup line of RF10's business timezone
