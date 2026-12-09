@@ -60,8 +60,8 @@ type Dependencies struct {
 	// a construction error, never a degraded server.
 	Catalog *CatalogDependencies
 
-	// Tickets carries the five RF5 use cases (create, my list, internal list,
-	// note, transition). Nil means "this handler has no ticket tools"; a
+	// Tickets carries the six RF5 use cases (create, my list, internal list,
+	// note, transition, sale link). Nil means "this handler has no ticket tools"; a
 	// partially filled Tickets is a construction error, never a degraded server.
 	Tickets *TicketDependencies
 
@@ -114,7 +114,7 @@ func NewHandler(deps Dependencies) (http.Handler, error) {
 // Access).
 //
 // The default set is register_client plus, when the matching Dependencies field is
-// wired, the three RF4 catalog tools, the five RF5 ticket tools, the three RF6
+// wired, the three RF4 catalog tools, the six RF5 ticket tools, the three RF6
 // administration tools, the six RF7 area tools, the two RF11 alert tools, the five RF10
 // booking tools and the four RF10 schedule administration tools; the composition root
 // decides which surfaces exist in this handler, and the registry decides who may see each

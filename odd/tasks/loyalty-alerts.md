@@ -227,3 +227,12 @@ Filas del backlog que esta fase **no** cierra, con su razón: `merge-closes-only
   volumen no lo cubre y ningún índice nuevo entra en esta fase. Y **la regla está inerte hasta T5b**.
   **Atomicidad a respetar**: los dos umbrales son una sola sentencia — un carrier de fidelidad con un
   solo campo pondría en NULL la otra columna.
+- **L15** — **T5 entregada a `main`** (`5f30313`, PR #212, CI de `main` verde sobre ese SHA). Recibo
+  `review-80aea524c52728dc` quemado. Sus dos advisories con destino nombrado: el **riesgo de volumen**
+  del scan se mide en T6 (y si no entra, fila de índice para la migración 13) y la **inercia** de la
+  regla la cierra T5b.
+- **L16** — **T5b entregada**: `dto.TicketEventKindSaleLink = "link enviado"` como única ortografía, `usecase.RecordSaleLink` con **rol interno obligatorio** y la visibilidad RF8 para internos, y la herramienta MCP `mark_sale_link_sent` como puerto **obligatorio** del grupo de tickets (un puerto nil ahora impide construir el handler: es la ausencia que volvería a dejar inerte la regla). Con esto la regla de T5 es **alcanzable de punta a punta**.
+  **Corrección de una instrucción del padre**: el gate del caso de uso había que espejar `add_ticket_note`, pero una nota la puede escribir un cliente sobre su propio ticket (re-engagement) mientras que registrar el link de venta es una operación del negocio; con el espejo, un cliente podía reiniciar el reloj de seguimiento del vendedor. Ahora el rol es interno y la visibilidad sigue aplicando, con **dos tests separados** (ROL y VISIBILIDAD) para que ninguno quede vacuo.
+  **Evidencia de las tres RED por reversión temporal**: volver el gate a `requireTicketReader` hace fallar el test de rol; quitar el registro de la herramienta hace fallar los del transporte; renombrar la constante a `link-enviado` deja el scan sin candidatos. Todas restauradas y verificadas.
+  **Deuda de prosa que esta unidad NO podía saldar y el padre corrigió en el mismo commit**: `internal/mcp/handler.go` decía «five RF5 use cases/tools»; ahora son seis.
+  **Tamaño**: 964 líneas netas en un commit, 1.6× la guía; registrado, no partido (partirlo dejaría el caso de uso inalcanzable o la herramienta sin respaldo).

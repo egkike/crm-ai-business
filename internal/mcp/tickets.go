@@ -16,7 +16,8 @@ import (
 
 // This file declares the RF5 ticket tools: create_ticket, list_my_tickets and
 // add_ticket_note for every resolved role, plus list_tickets and transition_ticket
-// for the internal team.
+// for the internal team, and mark_sale_link_sent — the producer of RF23's
+// 'link enviado' event, also for the internal team.
 //
 // The registry is the single source of truth for both halves of RF2: what
 // tools/list announces and what tools/call executes. Declaring Access here is
@@ -25,9 +26,9 @@ import (
 //
 // The S2 criterion drives the split: a client-role caller sees the tools of the
 // client channel — open a ticket, read my own, append a message to my open one —
-// and NEVER the internal queue (list_tickets) or the state machine
-// (transition_ticket). Both are not only hidden from its tools/list, they are
-// refused before a handler runs.
+// and NEVER the internal queue (list_tickets), the state machine
+// (transition_ticket) or the sale-link record (mark_sale_link_sent). All three are
+// not only hidden from its tools/list, they are refused before a handler runs.
 
 const (
 	// createTicketToolName is the RF5 creation: "todo contacto con motivo de
@@ -49,6 +50,11 @@ const (
 	// transitionTicketToolName is the staff transition. It is the tool RF9's
 	// Telegram flow will call in F2.
 	transitionTicketToolName = "transition_ticket"
+
+	// markSaleLinkSentToolName is the producer of RF23's 'link enviado' event: the
+	// sale flow tells the CRM that the purchase link of the item travelled to the
+	// client, which is the trigger the lead follow-up rule measures from.
+	markSaleLinkSentToolName = "mark_sale_link_sent"
 )
 
 // The argument names of the five tools, shared by the schemas and the decoders so
@@ -158,6 +164,18 @@ var (
     }
   },
   "required": ["ticket_id", "state"],
+  "additionalProperties": false
+}`)
+
+	markSaleLinkSentInputSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "ticket_id": {
+      "type": "string",
+      "description": "Identificador interno (UUID) del ticket de venta abierto sobre el que se envió el link del ítem."
+    }
+  },
+  "required": ["ticket_id"],
   "additionalProperties": false
 }`)
 
@@ -457,6 +475,44 @@ func transitionTicketTool(transition TicketTransition) Tool {
 	}
 }
 
+// markSaleLinkSentTool declares the producer of RF23's 'link enviado' event.
+//
+// Access: the three internal roles, and NOT the client. Sharing the purchase link of
+// an item is the business's step of the sale flow, so a client is refused here before a
+// handler runs — and, independently, by the use case — instead of being allowed to
+// write an event that restarts the follow-up window of the seller assigned to the
+// ticket.
+func markSaleLinkSentTool(mark TicketSaleLink) Tool {
+	return Tool{
+		Definition: &gomcp.Tool{
+			Name: markSaleLinkSentToolName,
+			Description: "Registra que el link directo del ítem se compartió con la persona, en su ticket de venta abierto. " +
+				"Llamala justo después de enviarle el link: el envío queda auditado en el historial del ticket y es lo que permite que el vendedor asignado reciba el seguimiento del lead si la persona no responde. " +
+				"Sólo se registra en un ticket de tipo venta y abierto; cada envío agrega un evento nuevo.",
+			InputSchema:  markSaleLinkSentInputSchema,
+			OutputSchema: ticketOutputSchema,
+		},
+		Access: Access{Roles: []auth.Role{auth.RoleOwner, auth.RoleAdmin, auth.RoleStaff}},
+		Handler: func(ctx context.Context, req *gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
+			caller, err := resolvedCaller(ctx, markSaleLinkSentToolName)
+			if err != nil {
+				return nil, err
+			}
+
+			command, err := decodeMarkSaleLinkSentArgs(rawArguments(req))
+			if err != nil {
+				return nil, err
+			}
+
+			result, err := mark.Execute(ctx, caller, command)
+			if err != nil {
+				return nil, err
+			}
+			return encodedResult(newTicketOutput(result.Ticket, result.Events))
+		},
+	}
+}
+
 // ticketListHandler adapts a list use case to the tool handler.
 func ticketListHandler(list ticketLister, toolName string) gomcp.ToolHandler {
 	return func(ctx context.Context, req *gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
@@ -574,6 +630,29 @@ func decodeTicketListArgs(raw json.RawMessage, toolName string) (dto.TicketQuery
 		}
 	}
 	return query, nil
+}
+
+// decodeMarkSaleLinkSentArgs validates the sale-link arguments. The command carries the
+// ticket and nothing else: who sent the link is the resolved caller, never a field of
+// the body.
+func decodeMarkSaleLinkSentArgs(raw json.RawMessage) (dto.SaleLinkCommand, error) {
+	arguments, err := argumentObject(raw, markSaleLinkSentToolName)
+	if err != nil {
+		return dto.SaleLinkCommand{}, err
+	}
+
+	var command dto.SaleLinkCommand
+	for key, value := range arguments {
+		switch key {
+		case argTicketID:
+			if err := json.Unmarshal(value, &command.TicketID); err != nil {
+				return dto.SaleLinkCommand{}, invalidArguments("ticket_id debe ser un texto.")
+			}
+		default:
+			return dto.SaleLinkCommand{}, invalidArguments(markSaleLinkSentToolName + " no acepta parámetros adicionales.")
+		}
+	}
+	return command, nil
 }
 
 // decodeAddTicketNoteArgs validates the note arguments.
@@ -732,13 +811,19 @@ type (
 		Execute(ctx context.Context, caller auth.Caller, note dto.TicketNote) (dto.TicketNoteResult, error)
 	}
 
+	// TicketSaleLink is the sale-link port (mark_sale_link_sent): the producer of
+	// RF23's 'link enviado' event, the one the lead follow-up rule reads.
+	TicketSaleLink interface {
+		Execute(ctx context.Context, caller auth.Caller, cmd dto.SaleLinkCommand) (dto.SaleLinkResult, error)
+	}
+
 	// TicketTransition is the transition port (transition_ticket).
 	TicketTransition interface {
 		Execute(ctx context.Context, caller auth.Caller, cmd dto.TransitionCommand) (dto.TransitionTicketResult, error)
 	}
 )
 
-// TicketDependencies are the five RF5 ticket ports, wired as a whole.
+// TicketDependencies are the six RF5 ticket ports, wired as a whole.
 type TicketDependencies struct {
 	// Create backs create_ticket (every resolved role).
 	Create TicketCreate
@@ -754,6 +839,12 @@ type TicketDependencies struct {
 
 	// Transition backs transition_ticket (internal roles).
 	Transition TicketTransition
+
+	// SaleLink backs mark_sale_link_sent (internal roles). It is a REQUIRED port like
+	// the other five: the tool is the only producer of RF23's 'link enviado' event, and
+	// a composition root that could omit it would silently re-inert the lead follow-up
+	// rule — the defect this producer exists to close.
+	SaleLink TicketSaleLink
 }
 
 // errTicketPartiallyWired is the construction refusal of a partial ticket set: a
@@ -761,7 +852,7 @@ type TicketDependencies struct {
 // set the composition root never intended, and the gap would only surface per
 // request.
 var errTicketPartiallyWired = errors.New(
-	"transporte MCP: los tickets se declaran completos: se requieren creación, listado propio, listado interno, nota y transición")
+	"transporte MCP: los tickets se declaran completos: se requieren creación, listado propio, listado interno, nota, transición y registro del link de venta")
 
 // newTicketTools builds the RF5 tools from their ports. A nil
 // TicketDependencies means the composition root did not wire the tickets, which is
@@ -770,7 +861,8 @@ func newTicketTools(deps *TicketDependencies) ([]Tool, error) {
 	if deps == nil {
 		return nil, nil
 	}
-	if deps.Create == nil || deps.ListMine == nil || deps.ListAll == nil || deps.AddNote == nil || deps.Transition == nil {
+	if deps.Create == nil || deps.ListMine == nil || deps.ListAll == nil || deps.AddNote == nil ||
+		deps.Transition == nil || deps.SaleLink == nil {
 		return nil, errTicketPartiallyWired
 	}
 
@@ -780,5 +872,6 @@ func newTicketTools(deps *TicketDependencies) ([]Tool, error) {
 		addTicketNoteTool(deps.AddNote),
 		listTicketsTool(deps.ListAll),
 		transitionTicketTool(deps.Transition),
+		markSaleLinkSentTool(deps.SaleLink),
 	}, nil
 }

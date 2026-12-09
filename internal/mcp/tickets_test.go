@@ -389,6 +389,10 @@ func newTicketsFixture(t *testing.T) *ticketsFixture {
 	if err != nil {
 		t.Fatalf("NewTransitionTicket() error inesperado: %v", err)
 	}
+	saleLink, err := usecase.NewRecordSaleLink(store, store.workflows, ventaTicketTypeID)
+	if err != nil {
+		t.Fatalf("NewRecordSaleLink() error inesperado: %v", err)
+	}
 
 	handler, err := mcp.NewHandler(mcp.Dependencies{
 		CallerResolver: ports.resolver,
@@ -400,6 +404,7 @@ func newTicketsFixture(t *testing.T) *ticketsFixture {
 			ListAll:    listAll,
 			AddNote:    addNote,
 			Transition: transition,
+			SaleLink:   saleLink,
 		},
 	})
 	if err != nil {
