@@ -97,6 +97,7 @@ documentación en el mismo commit. La columna `Commit` se completa al entregar. 
 | T3 | S3, S7 | inline | — | **Pantalla `/reportes/fidelizacion`** — **se entrega en la misma unidad que T2**, porque una lectura de reporte sin pantalla es código muerto. Ruta nueva junto a `/reportes` (`handler.go:305`), plantilla autónoma como las demás (no hay layout base), tablas + barras simples de tendencia, estados vacíos, enlace desde `/reportes`. La tabla de reincidencia y la del ranking muestran **las dos columnas** —tickets y turnos— y dicen qué mide cada una (L7). Los identificadores de cliente salen enmascarados (`auth.MaskIdentifier`), nunca verbatim. Test de handler: 200 autenticado, 302 sin sesión, y estado vacío sin filas. |
 | T4 | S3, S7 | inline | — | **Export CSV/JSON por reporte.** RF17 pide export **por reporte**, así que cubre los cuatro del tablero y los tres de fidelización desde una allowlist estricta de nombres (nunca despacho por input libre). Encabezados `Content-Type`/`Content-Disposition` y guard de inyección de fórmulas en CSV (celdas que empiezan con `=`, `+`, `-`, `@`). Tests: ambos formatos por reporte, allowlist rechazando un nombre desconocido, y el guard de fórmula. |
 | T5 | S6, S9, S10 | inline | — | **Alerta `seguimiento-lead`.** Tickets de tipo 'venta' con el evento 'link enviado' (`domain/workflow.go:426-430`), sin transición terminal y pasado `business_profile.lead_followup_days` (`schema.go:613`) ⇒ una alerta cuyo target es la cuenta asignada; dedupe por `(ticket_id, instante del último evento)` para el «sin repetir hasta nueva actividad». Test observable: una sola alerta; ticket reabierto con actividad nueva vuelve a poder alertar. |
+| T5b | S9, S6 | inline | — | **Productor del evento `link enviado`** — hallazgo de T5: el vocabulario de eventos es abierto (`internal/application/dto/ticket.go:191`) pero **sólo se escriben `creado`, `nota`, `transicion` y `asignacion`**; ningún camino del producto registra el evento que RF23 exige («comparte el link directo del ítem y registra el evento 'link enviado' en el ticket de venta»). Sin productor, la alerta de T5 nace muerta igual que el umbral: una herramienta MCP que registre ese evento sobre un ticket de tipo 'venta' (asignado, con su RBAC y su test), definiendo `dto.TicketEventKindSaleLink = "link enviado"` como única ortografía. Es un agregado, no un cambio de contrato. |
 | T6 | S8 | inline | — | **Cierre de F5.** DoD corrido end-to-end sobre el binario único (inactividad y seguimiento disparando una sola vez; los siete reportes exportando en los dos formatos), README/roadmap al día, `docs/demo.md` con la corrida, filas del backlog de la fase cerradas con evidencia `archivo:línea`. |
 
 Filas del backlog que esta fase **no** cierra, con su razón: `merge-closes-only-absorbed-duplicate-alerts`
@@ -196,3 +197,33 @@ Filas del backlog que esta fase **no** cierra, con su razón: `merge-closes-only
   fijaba; queda escrita acá.
   **Tamaño**: 1148 líneas autoradas en un commit (759 ejecutables). No hay corte por capa natural —código
   y tests de la misma unidad—, así que excede la guía sin partirse; queda registrado.
+- **L13** — **T4 entregada a `main`** (`b5651af`, PR #211, CI de `main` verde sobre ese SHA) y **hallazgo
+  que cambia el alcance de T5**: ningún código escribe el evento `link enviado`. Verificado por el writer
+  y confirmado por el padre: el vocabulario es abierto (`internal/application/dto/ticket.go:191`) pero
+  sólo se almacenan `creado`, `nota`, `transicion` y `asignacion`, y el seed del workflow no siembra
+  `ticket_events`. RF23 exige que Hermes «registra el evento 'link enviado' en el ticket de venta», así
+  que la alerta de T5 habría nacido muerta igual que el umbral de inactividad antes de T1. Se agrega
+  **T5b**: una herramienta MCP que registra ese evento, con `dto.TicketEventKindSaleLink` como única
+  ortografía. Es un agregado (no cambia contrato existente) y queda dentro del alcance que el owner
+  autorizó como «F5 completa», porque sin él el DoD de la fase no se puede verificar de punta a punta.
+  **Decisión de superficie registrada**: T5 necesita `internal/application/dto/business_profile.go`
+  (los carriers del panel), que no estaba en sus superficies; el writer paró en vez de entregar media
+  sección —guardar `fidelidad` habría puesto en NULL la otra columna— y el padre extendió la superficie.
+- **L14** — **T5 entregada**: `domain.LeadFollowUpStore` + adapter `repository.lead_followup.go` +
+  `usecase.LeadFollowUpSweeper` + la tercera regla en `NewMultiSweeper`, y el **umbral de punta a punta**
+  (`dto` carriers, `domain.BusinessProfile/BusinessLoyalty`, `profile.go` lectura y UPDATE parcial,
+  validación del caso de uso y campo nuevo en `/settings/perfil` con sus dos sentencias en español).
+  El tipo 'venta' se identifica por **`db.TicketTypeVentaID`**, no por nombre editable: primer import de
+  producción de `internal/db` desde `repository`, verificado acíclico con `go list` y `go build`. El
+  literal del evento se lee inline como `link enviado`, con la constante reservada a T5b.
+  **Decisiones escritas en el puerto**: la ventana se mide desde el **último evento de cualquier tipo**
+  (un evento es actividad; un vendedor que registra una nota está trabajando el ticket), y **sin
+  asignado no hay alerta** (fail-closed: el esquema exige target e inventarlo apuntaría a quien no
+  corresponde). `tickets.updated_at` queda fuera de la ventana a propósito.
+  **Desviación registrada**: 1789 líneas en un commit. El corte en dos capas que propuso el writer no
+  reduce el candidato —la mitad de la regla sola son ~1200 líneas— y el presupuesto de contexto del
+  reviewer lo cubre; se commitea entero.
+  **Riesgo a medir en T6**: `selectStaleSaleTickets` agrupa toda la tabla `ticket_events` por tick; el
+  volumen no lo cubre y ningún índice nuevo entra en esta fase. Y **la regla está inerte hasta T5b**.
+  **Atomicidad a respetar**: los dos umbrales son una sola sentencia — un carrier de fidelidad con un
+  solo campo pondría en NULL la otra columna.

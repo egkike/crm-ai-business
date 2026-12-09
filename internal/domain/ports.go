@@ -580,6 +580,81 @@ type InactivityStore interface {
 	InsertInactivityAlert(ctx context.Context, alert Alert, activityAt string) (created bool, err error)
 }
 
+// StaleSaleTicket is one sale ticket the lead follow-up rule must consider: which ticket it is, who
+// sells it and the instant its history last moved.
+type StaleSaleTicket struct {
+	// TicketID is the internal UUID of the ticket.
+	TicketID string
+
+	// AccountID is the internal account the ticket is ASSIGNED to, and therefore the recipient of the
+	// follow-up. It is never empty: the port excludes the unassigned pool (see LeadFollowUpStore).
+	AccountID string
+
+	// ActivityAt is the ticket's MOST RECENT EVENT instant, in the schema's layout (ISO-8601 UTC,
+	// milliseconds, trailing Z). It is part of the alert's dedupe key, so it is compared as a string
+	// against the stored payload and never reformatted.
+	ActivityAt string
+}
+
+// LeadFollowUpStore is the driven port of RF23's lead follow-up alert (PRD §3.7 `alerts`, kind
+// 'seguimiento-lead'): the sale tickets that went quiet after a purchase link was sent, and the
+// insert with its dedupe.
+//
+// It is a separate port from AlertStore and from InactivityStore for the reason the inactivity one
+// already documents: the follow-up's READ is a question about a ticket's own history, and its dedupe
+// key is that history's own instant, so both halves belong to the rule that consumes them.
+//
+// # Who is a candidate, and why each clause is there
+//
+// The rule is RF23's criterion (S9): "Dado un ticket 'venta' con link enviado y sin compra
+// confirmada pasado el umbral, cuando corre el scheduler, entonces genera una única alerta
+// `seguimiento-lead` al vendedor asignado (sin repetir hasta nueva actividad)". Read as clauses:
+//
+//   - the ticket's TYPE is the seeded 'venta' type, keyed on its internal ID and never on its
+//     name: the name is editable from the panel, and a rename must not silently stop the rule.
+//   - the ticket is still OPEN by the CONFIGURATION-derived rule — a state with at least one
+//     outgoing transition, `(t.ticket_type_id, t.state) IN (SELECT ticket_type_id, from_state FROM
+//     ticket_transitions)` — and never `closed_at IS NULL`: the F1 rows carry no closed_at, so that
+//     column would read a finished sale as open.
+//   - it carries at least one 'link enviado' event, the event the sale flow records when Hermes
+//     shares the purchase link. A sale ticket nobody sent a link for is not a lead waiting for a
+//     follow-up.
+//   - it is ASSIGNED to an account. An unassigned ticket produces NO alert, fail-closed: the schema
+//     CHECKs that an alert carries a target, and inventing one (the area, the client) would address
+//     the wrong person. The same rule ticketAlertTarget applies for tickets.
+//
+// # The window is measured from the last EVENT, not from the link
+//
+// The instant is the ticket's most recent event of ANY kind, and the window is measured from it.
+// The criterion says "sin repetir hasta nueva actividad", and in this product an event IS activity:
+// a seller who logs a note or moves the ticket is working it, so the clock starts over. Measuring
+// from the link event instead would alert a seller who is demonstrably still on the sale.
+type LeadFollowUpStore interface {
+	// ListStaleSaleTickets returns the sale tickets whose most recent event instant is STRICTLY
+	// before cutoff, oldest activity first (ties broken by ticket id, so the order is
+	// deterministic).
+	//
+	// A ticket whose activity lands exactly ON the cutoff is NOT stale: the rule is "more than the
+	// configured days without activity", and the boundary belongs to the ticket, not to the alert.
+	ListStaleSaleTickets(ctx context.Context, cutoff string) ([]StaleSaleTicket, error)
+
+	// InsertLeadFollowUpAlert enqueues one follow-up alert, reporting created=false when one already
+	// exists for the same (ticket_id, activity_at), pending OR sent.
+	//
+	// The dedupe lives HERE — in the statement that writes the row — for the reason the inactivity
+	// insert applies it: a scan and an insert separated by a round trip can both observe "no alert
+	// yet" and enqueue the same follow-up twice.
+	//
+	// The key is the ticket PLUS the activity instant, and that pair is what makes the no-spam rule
+	// and the re-arming rule the same sentence: a ticket that stays quiet is never re-alerted (its
+	// instant does not move), while a ticket that sees activity and later crosses the threshold a
+	// second time IS alerted again (the new activity produced a new instant).
+	//
+	// The alert is always written PENDING (the column's default) and targets the ACCOUNT: the sweep
+	// never sends anything (S13), and Hermes is the one that delivers.
+	InsertLeadFollowUpAlert(ctx context.Context, alert Alert, ticketID, activityAt string) (created bool, err error)
+}
+
 // --- F3: bookings on bookable staff (RF10) ---------------------------------
 //
 // The three ports below are what the booking use cases of T3/T5 consume: the
@@ -847,10 +922,11 @@ type BusinessTimezoneStore interface {
 //     of the zone, and a second one would eventually disagree with the first.
 //   - service_min/onsite_min/delivery_min (and the compatibility alias) belong to
 //     BookingProfileStore: they are RF10's booking defaults, not contact data.
-//   - lead_followup_days is NOT here because nothing reads it yet (RF12's inactivity reminder
-//     is the alert that exists; the lead follow-up alert is F5). A settings field that
-//     configures a rule nothing applies is a knob that lies, so the column stays unread until
-//     the unit that consumes it lands.
+//   - lead_followup_days IS here, because an alert reads it: RF23's follow-up rule
+//     (`LeadFollowUpStore` below) judges a sale ticket against it, so the threshold is a
+//     configuration the product applies and the panel must be able to edit. Until T5 it was
+//     excluded for the opposite reason — a settings field that configures a rule nothing applies
+//     is a knob that lies.
 //
 // SocialLinks is the schema's JSON object map (network → URL, "instagram" → "https://…")
 // materialized: the entity never carries a JSON document, and the adapter is what marshals
@@ -892,6 +968,12 @@ type BusinessProfile struct {
 	// earns one inactivity reminder. Nil is the column's NULL — "no reminder configured" — and
 	// the schema keeps it distinct from any positive number.
 	InactivityDays *int
+
+	// LeadFollowupDays is RF23's threshold: a sale ticket whose seller sent the purchase link and
+	// that has had no activity for more days than this earns one follow-up alert for the assigned
+	// account. Nil is the column's NULL — "no follow-up configured" — the same distinction
+	// InactivityDays makes.
+	LeadFollowupDays *int
 }
 
 // BusinessIdentity is the identity-and-channels section of the profile (RF16: "perfil del
@@ -921,10 +1003,15 @@ type BusinessAddress struct {
 	MapsURL string
 }
 
-// BusinessLoyalty is the loyalty section of the profile, which today is RF12's inactivity
-// threshold and nothing else (see BusinessProfile for why lead_followup_days is absent).
+// BusinessLoyalty is the loyalty section of the profile: RF12's inactivity threshold and RF23's
+// lead follow-up threshold. The two travel together because they are one section and one submission
+// (see BusinessProfileStore for why the write names both columns).
 type BusinessLoyalty struct {
+	// InactivityDays is RF12's threshold; nil clears it (the column's NULL).
 	InactivityDays *int
+
+	// LeadFollowupDays is RF23's threshold; nil clears it (the column's NULL).
+	LeadFollowupDays *int
 }
 
 // BusinessProfileStore is the driven port of the business profile (PRD §3.7
@@ -934,7 +1021,8 @@ type BusinessLoyalty struct {
 //
 // The write is PER SECTION and each one is a partial UPDATE of the single row: the identity
 // write names the seven identity columns, the address write names address/lat/lng/maps_url, and
-// the loyalty write names inactivity_days. Nothing here is a read-modify-write of the whole row.
+// the loyalty write names inactivity_days and lead_followup_days. Nothing here is a
+// read-modify-write of the whole row.
 //
 // That is the safe choice, and it is safe for a reason a read-modify-write is not: the panel
 // edits one section per submission, so a whole-row write would carry a snapshot of the OTHER
@@ -942,7 +1030,7 @@ type BusinessLoyalty struct {
 // `setup --timezone` would have its column silently rolled back. A partial UPDATE touches only
 // the columns its section owns, so no section can overwrite another section's edit, and SQLite
 // still validates every CHECK of the resulting row (the lat/lng ranges, json_valid on
-// social_links, inactivity_days > 0) on the write.
+// social_links, both loyalty thresholds > 0) on the write.
 //
 // A rejected section writes NOTHING: the use case validates the whole section before calling,
 // and each method here is a single statement (the identity one is a single INSERT … ON CONFLICT
@@ -970,8 +1058,8 @@ type BusinessProfileStore interface {
 	UpdateBusinessAddress(ctx context.Context, address BusinessAddress) (found bool, err error)
 
 	// UpdateBusinessLoyalty writes the loyalty section and reports found=false when the profile
-	// row does not exist yet, in which case nothing was written. A nil InactivityDays stores
-	// NULL, which CLEARS the threshold — the schema's "no reminder configured" — and is distinct
-	// from any positive number.
+	// row does not exist yet, in which case nothing was written. Both thresholds are written by the
+	// same statement: a nil InactivityDays or LeadFollowupDays stores NULL, which CLEARS that
+	// threshold — the schema's "no reminder configured" — and is distinct from any positive number.
 	UpdateBusinessLoyalty(ctx context.Context, loyalty BusinessLoyalty) (found bool, err error)
 }

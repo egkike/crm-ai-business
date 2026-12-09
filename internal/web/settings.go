@@ -200,8 +200,9 @@ type (
 		SaveAddress(ctx context.Context, caller auth.Caller, address dto.BusinessAddressInput) (dto.BusinessProfileRecord, error)
 	}
 
-	// BusinessLoyaltyWriter is RF12's inactivity threshold, which is the loyalty section this slice exposes.
-	// The empty value CLEARS it, so "no reminders" is a state the Owner can choose.
+	// BusinessLoyaltyWriter is the loyalty section: RF12's inactivity threshold and RF23's lead
+	// follow-up one, which travel together because the store writes both columns in one statement. The
+	// empty value CLEARS its threshold, so "no reminders" is a state the Owner can choose.
 	// *usecase.BusinessProfileAdmin satisfies it.
 	BusinessLoyaltyWriter interface {
 		SaveLoyalty(ctx context.Context, caller auth.Caller, loyalty dto.BusinessLoyaltyInput) (dto.BusinessProfileRecord, error)
@@ -2707,7 +2708,8 @@ const (
 	// actionSaveAddress is the address section: the place, its optional coordinates and the map link.
 	actionSaveAddress = "direccion"
 
-	// actionSaveLoyalty is RF12's inactivity threshold.
+	// actionSaveLoyalty is the loyalty section: RF12's inactivity threshold and RF23's lead follow-up
+	// one.
 	actionSaveLoyalty = "fidelidad"
 )
 
@@ -2728,15 +2730,22 @@ const (
 	formProfileLng            = "lng"
 	formProfileMapsURL        = "mapa_url"
 	formProfileInactivityDays = "dias_inactividad"
+
+	// formProfileLeadFollowupDays is the second threshold of the same section: the days after which a
+	// sale ticket that went quiet earns a follow-up for its seller.
+	formProfileLeadFollowupDays = "dias_seguimiento_lead"
 )
 
-// The two refusals this transport owns, because they are about the FORM and not about the business: a
-// coordinate whose text is not a number and a threshold whose text is not an integer. Every rule about
-// the VALUE (the ranges, the pair, `> 0`) is the use case's sentence and is not restated here.
+// The refusals this transport owns, because they are about the FORM and not about the business: a
+// coordinate whose text is not a number and a threshold whose text is not an integer (one sentence per
+// threshold, so the person knows which field to fix). Every rule about the VALUE (the ranges, the pair,
+// `> 0`) is the use case's sentence and is not restated here.
 const (
 	msgProfileLatitudeInvalid  = "la latitud tiene que ser un número decimal con punto, por ejemplo -34.6037."
 	msgProfileLongitudeInvalid = "la longitud tiene que ser un número decimal con punto, por ejemplo -58.3816."
 	msgProfileDaysInvalid      = "el umbral de inactividad tiene que ser un número entero de días, sin decimales."
+
+	msgProfileLeadFollowupDaysInvalid = "el umbral de seguimiento de leads tiene que ser un número entero de días, sin decimales."
 )
 
 // profileView is everything the profile document renders. It is built by the handler and read by the
@@ -2794,10 +2803,11 @@ type profileAddressForm struct {
 	MapsURL string
 }
 
-// profileLoyaltyForm is the loyalty section's state: the threshold's digits, or empty for "no reminder
+// profileLoyaltyForm is the loyalty section's state: each threshold's digits, or empty for "no reminder
 // configured" — the column's NULL.
 type profileLoyaltyForm struct {
-	InactivityDays string
+	InactivityDays   string
+	LeadFollowupDays string
 }
 
 // profileDraft is the section a submission typed, on its way back into the document after a refusal. A
@@ -3072,12 +3082,21 @@ func profileAddressOf(record dto.BusinessProfileRecord) profileAddressForm {
 	}
 }
 
-// profileLoyaltyOf seeds the loyalty form: the NULL of the column is an empty field.
+// profileLoyaltyOf seeds the loyalty form: the NULL of each column is an empty field.
 func profileLoyaltyOf(record dto.BusinessProfileRecord) profileLoyaltyForm {
-	if record.InactivityDays == nil {
-		return profileLoyaltyForm{}
+	return profileLoyaltyForm{
+		InactivityDays:   profileDaysText(record.InactivityDays),
+		LeadFollowupDays: profileDaysText(record.LeadFollowupDays),
 	}
-	return profileLoyaltyForm{InactivityDays: strconv.Itoa(*record.InactivityDays)}
+}
+
+// profileDaysText renders one optional threshold for the form: nil (the column's NULL) is the empty
+// field, which is also how the person CLEARS it.
+func profileDaysText(days *int) string {
+	if days == nil {
+		return ""
+	}
+	return strconv.Itoa(*days)
 }
 
 // profileCoordinateText renders an optional coordinate for the form.
@@ -3171,21 +3190,46 @@ func profileAddressFromForm(form url.Values) (profileAddressForm, dto.BusinessAd
 	}, ""
 }
 
-// profileLoyaltyFromForm reads the threshold: the page's form, the carrier and the sentence of a text
-// that is not an integer. An empty field is nil — the column's NULL — which is how the threshold is
-// CLEARED.
+// profileLoyaltyFromForm reads the loyalty section: the page's form, the carrier and the sentence of a
+// text that is not an integer. An empty field is nil — the column's NULL — which is how each threshold
+// is CLEARED.
+//
+// The two fields are read independently, and a refusal names which one failed: the section is one
+// submission, so echoing it back with the wrong sentence would leave the person guessing.
 func profileLoyaltyFromForm(form url.Values) (profileLoyaltyForm, dto.BusinessLoyaltyInput, string) {
-	typed := profileLoyaltyForm{InactivityDays: form.Get(formProfileInactivityDays)}
+	typed := profileLoyaltyForm{
+		InactivityDays:   form.Get(formProfileInactivityDays),
+		LeadFollowupDays: form.Get(formProfileLeadFollowupDays),
+	}
 
-	digits := strings.TrimSpace(typed.InactivityDays)
+	inactivity, refusal := profileDaysField(typed.InactivityDays, msgProfileDaysInvalid)
+	if refusal != "" {
+		return typed, dto.BusinessLoyaltyInput{}, refusal
+	}
+	followUp, refusal := profileDaysField(typed.LeadFollowupDays, msgProfileLeadFollowupDaysInvalid)
+	if refusal != "" {
+		return typed, dto.BusinessLoyaltyInput{}, refusal
+	}
+
+	return typed, dto.BusinessLoyaltyInput{
+		InactivityDays:   inactivity,
+		LeadFollowupDays: followUp,
+	}, ""
+}
+
+// profileDaysField reads one optional threshold. It refuses the text that is not an integer and nothing
+// else: the bound (`> 0`) is the use case's rule, and restating it here would be a second owner of the
+// same decision.
+func profileDaysField(raw, refusal string) (*int, string) {
+	digits := strings.TrimSpace(raw)
 	if digits == "" {
-		return typed, dto.BusinessLoyaltyInput{}, ""
+		return nil, ""
 	}
 	days, err := strconv.Atoi(digits)
 	if err != nil {
-		return typed, dto.BusinessLoyaltyInput{}, msgProfileDaysInvalid
+		return nil, refusal
 	}
-	return typed, dto.BusinessLoyaltyInput{InactivityDays: &days}, ""
+	return &days, ""
 }
 
 // profileDecimalField reads one optional decimal. It refuses the text that is not a number and nothing

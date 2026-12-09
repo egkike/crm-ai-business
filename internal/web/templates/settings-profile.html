@@ -166,11 +166,17 @@
           <input id="perfil-dias" name="dias_inactividad" type="text" inputmode="numeric" value="{{.Profile.Loyalty.InactivityDays}}" placeholder="30" autocomplete="off">
           <span class="help">Cada cuántos días sin actividad de un cliente se genera un recordatorio. Se envía una sola vez hasta que el cliente vuelva a tener actividad. Dejalo vacío para no enviar recordatorios.</span>
         </div>
-        <button type="submit" name="accion" value="fidelidad" class="button-primary">Guardar umbral</button>
+        <div class="field">
+          <label for="perfil-dias-seguimiento">Seguimiento de leads</label>
+          <input id="perfil-dias-seguimiento" name="dias_seguimiento_lead" type="text" inputmode="numeric" value="{{.Profile.Loyalty.LeadFollowupDays}}" placeholder="7" autocomplete="off">
+          <span class="help">Pasados estos días sin actividad en un ticket de venta con el link enviado, se avisa al vendedor asignado. Se envía una sola vez hasta que el ticket vuelva a tener actividad. Dejalo vacío para no enviar seguimientos.</span>
+        </div>
+        <button type="submit" name="accion" value="fidelidad" class="button-primary">Guardar umbrales</button>
       </form>
       {{else}}
       <dl class="profile-readonly">
         <dt>Recordatorio de inactividad</dt><dd>{{if .Profile.Loyalty.InactivityDays}}cada {{.Profile.Loyalty.InactivityDays}} días sin actividad{{else}}sin configurar{{end}}</dd>
+        <dt>Seguimiento de leads</dt><dd>{{if .Profile.Loyalty.LeadFollowupDays}}aviso al vendedor pasados {{.Profile.Loyalty.LeadFollowupDays}} días sin actividad{{else}}sin configurar{{end}}</dd>
       </dl>
       {{end}}
     </section>

@@ -48,8 +48,9 @@ import (
 //   - messenger_platform / messenger_id: the schema deferred those columns on purpose
 //     (ddlBusinessProfile: the channel pairing lives in Hermes' runtime configuration), so there is
 //     nothing to edit.
-//   - lead_followup_days: the column exists and nothing reads it. RF12's lead follow-up alert is F5,
-//     and a settings field that configures a rule nothing applies is a knob that lies.
+//   - The loyalty section carries the business's TWO scheduler thresholds (RF12's inactivity reminder
+//     and RF23's lead follow-up) and nothing else; both are read by their own sweep and neither is
+//     stored anywhere but `business_profile`.
 
 const (
 	// maxBusinessNameLen bounds the business name. The column has no CHECK, so this is the only
@@ -188,11 +189,13 @@ func (uc *BusinessProfileAdmin) SaveAddress(ctx context.Context, caller auth.Cal
 	return uc.reload(ctx)
 }
 
-// SaveLoyalty writes RF12's inactivity threshold.
+// SaveLoyalty writes the loyalty section: RF12's inactivity threshold and RF23's lead follow-up one.
 //
-// An empty field stores NULL and CLEARS the threshold — "no reminder configured" — which the schema
-// keeps distinct from any positive number: a business that does not want reminders must be able to
-// say so, and 0 would be a value the column refuses.
+// An empty field stores NULL and CLEARS that threshold — "no reminder configured" — which the schema
+// keeps distinct from any positive number: a business that does not want one of the two reminders must
+// be able to say so, and 0 would be a value the columns refuse. The two values travel together because
+// the store writes both columns in ONE statement: a submission that carried only one of them would
+// silently clear the other.
 func (uc *BusinessProfileAdmin) SaveLoyalty(ctx context.Context, caller auth.Caller, input dto.BusinessLoyaltyInput) (dto.BusinessProfileRecord, error) {
 	if err := requireProfileOwner(caller); err != nil {
 		return dto.BusinessProfileRecord{}, err
@@ -239,19 +242,20 @@ func profileRecord(profile domain.BusinessProfile) dto.BusinessProfileRecord {
 	sort.Slice(links, func(i, j int) bool { return links[i].Network < links[j].Network })
 
 	return dto.BusinessProfileRecord{
-		Configured:     true,
-		Name:           profile.Name,
-		Description:    profile.Description,
-		Phone:          profile.Phone,
-		Email:          profile.Email,
-		WebsiteURL:     profile.WebsiteURL,
-		OnlineStoreURL: profile.OnlineStoreURL,
-		Links:          links,
-		Address:        profile.Address,
-		Lat:            profile.Lat,
-		Lng:            profile.Lng,
-		MapsURL:        profile.MapsURL,
-		InactivityDays: profile.InactivityDays,
+		Configured:       true,
+		Name:             profile.Name,
+		Description:      profile.Description,
+		Phone:            profile.Phone,
+		Email:            profile.Email,
+		WebsiteURL:       profile.WebsiteURL,
+		OnlineStoreURL:   profile.OnlineStoreURL,
+		Links:            links,
+		Address:          profile.Address,
+		Lat:              profile.Lat,
+		Lng:              profile.Lng,
+		MapsURL:          profile.MapsURL,
+		InactivityDays:   profile.InactivityDays,
+		LeadFollowupDays: profile.LeadFollowupDays,
 	}
 }
 
@@ -352,15 +356,26 @@ func validateBusinessAddress(input dto.BusinessAddressInput) (domain.BusinessAdd
 	return address, nil
 }
 
-// validateBusinessLoyalty applies the threshold's bound: the schema declares `NULL OR > 0` and
-// nothing else, so a ceiling here would be a product decision nobody made. Nil (the empty field)
-// means "no reminder configured".
+// validateBusinessLoyalty applies the two thresholds' bound: the schema declares `NULL OR > 0` for both
+// columns and nothing else, so a ceiling here would be a product decision nobody made. Nil (the empty
+// field) means "not configured".
+//
+// Each threshold names itself in its own sentence: the person reading the section has to know which of
+// the two fields to fix, and the two rules are independent — a valid inactivity threshold does not
+// excuse a zero-day follow-up. A rejection refuses the SECTION, so neither column is written.
 func validateBusinessLoyalty(input dto.BusinessLoyaltyInput) (domain.BusinessLoyalty, error) {
 	if input.InactivityDays != nil && *input.InactivityDays <= 0 {
 		return domain.BusinessLoyalty{}, invalidBusinessProfileError(
 			"el umbral de inactividad tiene que ser un número entero de días mayor que cero; dejalo vacío para no enviar recordatorios.")
 	}
-	return domain.BusinessLoyalty{InactivityDays: input.InactivityDays}, nil
+	if input.LeadFollowupDays != nil && *input.LeadFollowupDays <= 0 {
+		return domain.BusinessLoyalty{}, invalidBusinessProfileError(
+			"el umbral de seguimiento de leads tiene que ser un número entero de días mayor que cero; dejalo vacío para no enviar seguimientos.")
+	}
+	return domain.BusinessLoyalty{
+		InactivityDays:   input.InactivityDays,
+		LeadFollowupDays: input.LeadFollowupDays,
+	}, nil
 }
 
 // validateSocialLinks turns the submitted rows into the stored map. The empty row the form always

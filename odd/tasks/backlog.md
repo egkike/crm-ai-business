@@ -46,12 +46,14 @@
 > unidad —`inactivity-threshold-has-no-consumer`, que T1 cumplió, y `dashboard-header-comment-stale`,
 > cuyo fix ya estaba aplicado desde T8 S3 en `internal/application/usecase/dashboard.go:22-28` y cuya
 > fila había quedado abierta después de su fix—. Ese mismo ciclo sumó **tres filas nuevas**: los
-> advisories no bloqueantes del review de T1 (`review-41a737441d4ac8aa`, R3-001/2/3), y el cierre de
-> T2+T3 (`0a4531b`) sumó las tres del suyo (`review-2de1e4cc9f8d048f`). Los conteos
-> quedan `Abiertos 60`, `Aceptados 39`, `Cerrados 177 = 166 Fixed + 11 Obsolete`.
+> advisories no bloqueantes del review de T1 (`review-41a737441d4ac8aa`, R3-001/2/3), el cierre de
+> T2+T3 (`0a4531b`) sumó las tres del suyo (`review-2de1e4cc9f8d048f`) y el de T4 (`b5651af`) la suya
+> (`review-f6e6e9139de7d911`). Los conteos quedan `Abiertos 61`, `Aceptados 39`,
+> `Cerrados 177 = 166 Fixed + 11 Obsolete`.
 
-## Abiertos (60)
+## Abiertos (61)
 
+| R3-001 (review-f6e6e9139de7d911) | Los estados de rechazo del export tienen dos ramas sin test: la suite cubre 400 (allowlist, `?semanas` ilegible) y 409 (sección de inactivos no medida), pero **ninguna prueba recorre un rechazo de rol (403) ni un fallo no semántico (500)** por `renderExportRefusal` / `exportRefusalStatus`, así que los dos mapeos del endpoint nuevo quedan sin probar. Severidad **WARNING** | **Barrido de deuda post-F5** — dueño nombrado (unidad con fase, según la política nueva: nada de «la unidad que toque X»). Fix anotado: dos casos en `export_test.go` —un caller con rol denegado y un store que falla— afirmando el código de estado y que el cuerpo no filtra el error interno |
 | R3-001 (review-2de1e4cc9f8d048f) | `loyaltyBounds` reusa `weeklyBounds` y hereda su texto de rechazo, que nombra «la tendencia semanal» mientras sirve al reporte de fidelidad: si la ventana fuera inválida, el operador leería una frase sobre la pantalla equivocada. El caso de uso arma la ventana con constantes declaradas, así que el camino es **inalcanzable en producción** — defecto de cableado, no de comportamiento | **La unidad que vuelva a tocar `internal/repository/reports.go`**. Fix anotado: parametrizar el sustantivo del rechazo, o mover la validación de la ventana a un helper que nombre su pantalla, en vez de duplicar la regla del lunes |
 | R3-002 (review-2de1e4cc9f8d048f) | `ListTopConsumers` rechaza un límite no positivo con un error plano que el caso de uso envuelve como fallo interno (colapsa al 500 del panel). Es correcto para la constante interna de hoy (`usecase.LoyaltyTopLimit=10`, pineada en `loyalty_reports_test.go:392-397`), pero el contrato del adapter (`internal/domain/reports.go:283-287`) presenta el rechazo como regla de negocio: si un caller futuro pasara un límite propio, la negativa saldría como 500 genérico en vez de un rechazo redactado | **La unidad que haga configurable el límite del ranking**. Fix anotado: rechazo semántico en español desde el caso de uso, o documentar en el puerto que el límite es interno y que el rechazo es error de programación |
 | R3-003 (review-2de1e4cc9f8d048f) | `newLoyaltyView` calcula un solo `MeasureMax` para la reincidencia y el ranking, así que una barra del ranking puede verse casi vacía aunque esa fila lidere el ranking; es determinismo visual que la leyenda no explica. Ningún conteo se mueve y las dos tablas siguen ordenadas: es legibilidad | **La unidad que toque la presentación del panel de reportes**. Fix anotado: explicar el rango único en la leyenda del documento, o dar a cada tabla su propio rango y decir cuál es |
