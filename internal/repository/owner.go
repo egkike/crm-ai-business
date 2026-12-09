@@ -49,7 +49,13 @@ func (r *OwnerRepo) CreateOwner(ctx context.Context, owner domain.OwnerRegistrat
 	_, err := r.db.ExecContext(ctx, insertOwner,
 		owner.ID, owner.Phone, owner.Email, owner.PasswordHash, owner.DisplayName)
 	if err != nil {
-		if mapped := mapOwnerConstraint(err); mapped != nil {
+		if mapped := mapAccountConstraint(ctx, r.db, err, accountIdentifiers{
+			// The statement's role is the literal 'owner', so the single-owner index is one of
+			// the constraints this write can collide with.
+			WritesOwnerRole: true,
+			Email:           &owner.Email,
+			Phone:           &owner.Phone,
+		}); mapped != nil {
 			return mapped
 		}
 		return fmt.Errorf("repositorio del owner: crear la cuenta: %w", err)
@@ -57,35 +63,112 @@ func (r *OwnerRepo) CreateOwner(ctx context.Context, owner domain.OwnerRegistrat
 	return nil
 }
 
-// mapOwnerConstraint classifies a SQLite UNIQUE violation by the constraint the message
-// names, or answers nil when err is not a UNIQUE violation.
+// accountIdentifiers are the values one accounts statement writes, so the read behind
+// mapAccountConstraint can only report a collision the statement could have caused: an address an
+// UPDATE does not set is never the reason it failed.
+type accountIdentifiers struct {
+	// WritesOwnerRole reports that the statement sets role = 'owner', the only value the partial
+	// UNIQUE index accounts_single_owner_uniq covers. A statement that writes any other role can
+	// never collide with it.
+	WritesOwnerRole bool
+
+	// Email is the address the statement writes, or nil when it writes none. Phone is the same for
+	// the phone column, whose NULL a statement may write any number of times.
+	Email *string
+	Phone *string
+}
+
+// mapAccountConstraint translates the driver failure of an accounts write into the sentinel that
+// names WHICH collision a person caused, or answers nil when the failure is not one (the caller then
+// keeps it as an internal error).
 //
-// Matching on the message is deliberate and narrow, and it needs both halves: SQLite phrases a
-// uniqueness failure as `UNIQUE constraint failed` and then names the column for a column
-// constraint (`accounts.role`, `accounts.phone`, `accounts.email`) or the index for an index
-// over an expression (`accounts_email_lower_uniq`). Both spellings are accepted so a future
-// schema change from one to the other does not silently degrade a person-readable rejection
-// into an internal error. The phrasing is required first because a column token on its own is
-// not evidence of a collision: a wrapper, a CHECK, or any other driver message that happens to
-// mention the token would otherwise be reported to the operator as one — the leak the
-// sanitization boundary this file documents exists to prevent.
-func mapOwnerConstraint(err error) error {
-	if err == nil {
+// The CLASS comes from the driver's extended result code and never from its text: 2067
+// (SQLITE_CONSTRAINT_UNIQUE) is a uniqueness collision, and everything else — a CHECK, a NOT NULL,
+// the primary key's own 1555, a trigger's RAISE(ABORT) at 1811, or any code a future driver adds —
+// is not. The driver wraps that code in a phrase of its own — `constraint failed: <the constraint it
+// names> (<code>)` — which it owns and may reformulate, and which is the reason this classifier used
+// to degrade a real collision into an internal error (backlog row R1-owner-unique-phrasing-coupling).
+// Nothing here reads it, and nothing in this package depends on it.
+//
+// The extended code says uniqueness collided but NOT which constraint did: this schema has three
+// (accounts.phone, the lower(email) index, and the single-owner partial index), all three answer
+// 2067, and they carry three different sentences to the operator. The identity therefore comes from
+// the DATA — one read per constraint, asking the same predicate the index enforces about the value
+// the statement carried. The order below is the order the operator should read them in (RF18 decides
+// who may operate at all, then the address, then the phone) and it is also the order this schema's
+// engine applies them — measured on this table: when the owner index collides it is the one reported,
+// whatever else collides at the same time, and the e-mail index is reported ahead of the phone. A
+// simultaneous collision therefore keeps answering the sentence it answered before, and the answer no
+// longer moves if a future engine reorders its own checks.
+//
+// A diagnostic read that fails answers no sentinel: the caller wraps the ORIGINAL failure, so an
+// unavailable read costs the diagnosis, never a wrong claim about which field to change.
+func mapAccountConstraint(ctx context.Context, handle *sql.DB, err error, written accountIdentifiers) error {
+	code, ok := sqliteResultCode(err)
+	if !ok || code != sqliteConstraintUnique {
 		return nil
 	}
-	text := err.Error()
-	if !strings.Contains(text, "UNIQUE constraint failed") {
-		return nil
+
+	if written.WritesOwnerRole {
+		matched, readErr := accountsRowMatches(ctx, handle, `SELECT 1 FROM accounts WHERE role = 'owner'`)
+		if readErr != nil {
+			return nil
+		}
+		if matched {
+			return domain.ErrOwnerAlreadyExists
+		}
 	}
-	switch {
-	case strings.Contains(text, "accounts_single_owner_uniq"),
-		strings.Contains(text, "accounts.role"):
-		return domain.ErrOwnerAlreadyExists
-	case strings.Contains(text, "accounts_email_lower_uniq"),
-		strings.Contains(text, "accounts.email"):
-		return domain.ErrIdentifierInAccountEmail
-	case strings.Contains(text, "accounts.phone"):
-		return domain.ErrIdentifierInAccountPhone
+	if written.Email != nil {
+		matched, readErr := accountsRowMatches(ctx, handle,
+			`SELECT 1 FROM accounts WHERE lower(email) = lower(?)`, *written.Email)
+		if readErr != nil {
+			return nil
+		}
+		if matched {
+			return domain.ErrIdentifierInAccountEmail
+		}
 	}
+	if written.Phone != nil {
+		matched, readErr := accountsRowMatches(ctx, handle,
+			`SELECT 1 FROM accounts WHERE phone = ?`, *written.Phone)
+		if readErr != nil {
+			return nil
+		}
+		if matched {
+			return domain.ErrIdentifierInAccountPhone
+		}
+	}
+
+	// Uniqueness collided and no identifier this statement wrote is taken: the constraint is one this
+	// adapter cannot name (a primary key reports its own code; a rule added later would not), so it
+	// stays an internal error instead of borrowing a sentence about the wrong field.
 	return nil
+}
+
+// sqliteResultCode answers the driver's extended result code of err, and ok=false when the chain
+// carries no SQLite result code at all.
+//
+// The match is structural (sqliteCoder, clients.go) instead of an import of modernc.org/sqlite: the
+// engine binding belongs to internal/db, and an adapter that imported its driver would re-point the
+// whole persistence layer at one binding. The codes themselves are the ones clients.go declares.
+func sqliteResultCode(err error) (int, bool) {
+	var coder sqliteCoder
+	if !errors.As(err, &coder) {
+		return 0, false
+	}
+	return coder.Code(), true
+}
+
+// accountsRowMatches reports whether the diagnostic read found a row. Its statements are existence
+// predicates only — they write nothing and leave no state behind.
+func accountsRowMatches(ctx context.Context, handle *sql.DB, query string, args ...any) (bool, error) {
+	var one int
+	err := handle.QueryRowContext(ctx, query, args...).Scan(&one)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("repositorio de cuentas: clasificar el conflicto de unicidad: %w", err)
+	}
+	return true, nil
 }

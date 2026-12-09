@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"reflect"
 	"sync"
 	"time"
 )
@@ -70,18 +71,40 @@ type MultiSweeper struct {
 // wiring error (a tick that runs nothing forever is not a configuration anyone wants),
 // and so is a nil rule inside the list: both are caught where they are constructed,
 // not on the first pass.
+//
+// "Nil" includes the typed nil an interface HIDES (backlog row R3-002,
+// review-41a737441d4ac8aa): `(*usecase.InactivitySweeper)(nil)` is an interface value with
+// a dynamic type, so it compares unequal to nil while its method set dereferences a nil
+// receiver — the tick would panic once per pass. The check therefore inspects the value
+// behind the interface, which is the only thing that knows whether a rule exists.
 func NewMultiSweeper(sweepers ...Sweeper) (*MultiSweeper, error) {
 	if len(sweepers) == 0 {
 		return nil, errors.New("scheduler: el barrido compuesto requiere al menos una regla")
 	}
 	for index, sweeper := range sweepers {
-		if sweeper == nil {
+		if sweeperIsNil(sweeper) {
 			return nil, fmt.Errorf("scheduler: la regla %d del barrido compuesto es nula", index+1)
 		}
 	}
 	// The slice is copied so a caller that keeps mutating its own cannot change which
 	// rules a running loop executes.
 	return &MultiSweeper{sweepers: append([]Sweeper(nil), sweepers...)}, nil
+}
+
+// sweeperIsNil reports whether the rule is missing, in either of the two shapes it can take:
+// the nil interface, and the interface whose dynamic value is a nil pointer (or a nil map,
+// channel, function or slice — a rule implemented as one of those).
+func sweeperIsNil(sweeper Sweeper) bool {
+	if sweeper == nil {
+		return true
+	}
+	value := reflect.ValueOf(sweeper)
+	switch value.Kind() {
+	case reflect.Pointer, reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
+	}
 }
 
 // Sweep runs every rule, sums what they created and joins their failures.

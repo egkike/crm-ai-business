@@ -2,8 +2,12 @@ package repository_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/egkike/crm-ai-business/internal/domain"
 	"github.com/egkike/crm-ai-business/internal/repository"
 )
 
@@ -137,5 +141,46 @@ func TestAccountsRepoAccountDisplayNames(t *testing.T) {
 func TestNewAccountsRepoRequiresItsHandle(t *testing.T) {
 	if _, err := repository.NewAccountsRepo(nil); err == nil {
 		t.Fatal("NewAccountsRepo(nil) = nil error, se espera el rechazo fail-closed")
+	}
+}
+
+// uniqueEmailMessage is the text SQLite's OWN uniqueness failure of the address carries, spelled the
+// way the driver spells it today. The trigger below raises it with an unrelated result code.
+const uniqueEmailMessage = "UNIQUE constraint failed: accounts.email"
+
+// TestCreateOwnerClassifiesTheConstraintByCodeNotByText pins backlog row
+// R1-owner-unique-phrasing-coupling where the coupling was: the classifier keyed on the exact English
+// phrase `UNIQUE constraint failed`, so a driver that reformulated it turned a real collision into an
+// internal error, and an unrelated failure that merely mentioned the phrase could be reported to the
+// operator as one of the three identifier collisions.
+//
+// The failure here carries that exact phrase and the trigger's own result code (1811): the phrase is
+// the ONLY thing a message classifier could listen to, and it must stay an internal error. So this case
+// cannot pass by text matching. The complement is the rest of the suite — TestCreateOwnerRefusesASecondOwner,
+// TestCreateOwnerReportsATakenIdentifier and the accounts-write cases — where a REAL UNIQUE violation
+// still answers its sentinel without any test spelling the driver's wording: those survive any
+// reformulation, because the classification reads the code.
+func TestCreateOwnerClassifiesTheConstraintByCodeNotByText(t *testing.T) {
+	handle := openDB(t)
+	repo := newOwnerRepoOf(t, handle)
+	if _, err := handle.Exec(fmt.Sprintf(ownerGuardTrigger, uniqueEmailMessage)); err != nil {
+		t.Fatalf("crear el disparador que imita el texto de SQLite: %v", err)
+	}
+
+	err := repo.CreateOwner(context.Background(), ownerRegistration())
+	if err == nil {
+		t.Fatal("CreateOwner() = nil error; el disparador aborta el alta")
+	}
+	for _, sentinel := range []error{
+		domain.ErrOwnerAlreadyExists,
+		domain.ErrIdentifierInAccountEmail,
+		domain.ErrIdentifierInAccountPhone,
+	} {
+		if errors.Is(err, sentinel) {
+			t.Fatalf("CreateOwner() = %v; el código del motor no es una violación de unicidad, así que su texto no puede convertirlo en %v", err, sentinel)
+		}
+	}
+	if !strings.Contains(err.Error(), uniqueEmailMessage) {
+		t.Fatalf("el error debe volver envuelto y conservar la causa, se leyó: %v", err)
 	}
 }
