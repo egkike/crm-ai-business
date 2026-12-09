@@ -345,6 +345,13 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
+	// The producer of RF23's 'link enviado' event (odd/tasks/loyalty-alerts.md, T5b). Its
+	// sale type is the INTERNAL id of the seeded 'venta' type: the name is editable from the
+	// panel, and a rename must not silently stop the event the lead follow-up rule reads.
+	saleLink, err := usecase.NewRecordSaleLink(ticketsRepo, workflows, db.TicketTypeVentaID)
+	if err != nil {
+		return app{}, err
+	}
 	transitionTicket, err := usecase.NewTransitionTicket(ticketsRepo, workflows, rotation, usecase.WithAlertWriter(alertsRepo))
 	if err != nil {
 		return app{}, err
@@ -454,6 +461,7 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			ListAll:    listTickets,
 			AddNote:    addTicketNote,
 			Transition: transitionTicket,
+			SaleLink:   saleLink,
 		},
 		WorkflowAdmin: &mcp.WorkflowAdminDependencies{
 			Save:  saveWorkflowConfig,

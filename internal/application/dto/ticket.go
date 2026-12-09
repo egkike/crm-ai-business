@@ -76,6 +76,24 @@ const (
 	// round-robin case is already audited by the transition event it happens
 	// inside (TicketEventKindTransition).
 	TicketEventKindAssigned = "asignacion"
+
+	// TicketEventKindSaleLink is the event RF23 requires the sale flow to record
+	// when the purchase link of an item travels to the client ("comparte el link
+	// directo del ítem y registra el evento 'link enviado' en el ticket de
+	// venta"). Its payload is an empty object: the fact that matters to the
+	// follow-up rule is THAT the seller sent the link and WHEN, never the URL the
+	// client already holds in the conversation.
+	//
+	// It is the SINGLE spelling of the kind, and it is also a cross-layer literal:
+	// internal/repository/lead_followup.go matches `e.kind = 'link enviado'` in
+	// SQL, because a statement cannot bind a Go constant. The two halves are
+	// therefore joined by this value alone, and a rename on either side would leave
+	// RF23's follow-up rule silently selecting nothing. The end-to-end test that
+	// pins them together — record the event through the use case, then run the
+	// scan — is TestRecordSaleLinkFeedsTheFollowUpScan in
+	// internal/repository/lead_followup_test.go. Never rename one without the
+	// other.
+	TicketEventKindSaleLink = "link enviado"
 )
 
 // TicketRecord is one stored ticket as every consumer reads it.
@@ -563,6 +581,38 @@ type TicketNoteResult struct {
 	Ticket TicketRecord
 
 	// Events is the ticket's history, oldest first (the note is the last one).
+	Events []TicketEventRecord
+}
+
+// SaleLinkCommand is the input of the sale-link event (RF23: "comparte el link
+// directo del ítem y registra el evento 'link enviado' en el ticket de venta").
+//
+// It carries the ticket and nothing else, on purpose: WHO sent the link is the
+// resolved caller — the seller working the ticket — and never a field of the
+// request, and the link itself is not stored. The event records that the purchase
+// link was sent, which is what the follow-up rule reads; the URL is already in the
+// client's conversation and keeping a second copy in the audit would only add
+// rotable content to a row that can never be edited.
+type SaleLinkCommand struct {
+	// TicketID is the internal UUID of the SALE ticket the link belongs to. A
+	// ticket of another type is refused: the follow-up rule of RF23 reads the sale
+	// type, so a link recorded anywhere else would be an event nobody consumes.
+	TicketID string
+}
+
+// SaleLinkResult is the answer of a sale-link record: the ticket after the activity
+// plus its full history (the link event is the last one).
+//
+// It is the shape every ticket write answers with, and it is NOT dto.TicketNoteResult
+// for the reason the other three results are separate carriers: a caller reading
+// "note" in a type name would be reading the wrong operation, and the panel and the
+// agent both branch on what happened.
+type SaleLinkResult struct {
+	// Ticket is the ticket after the link was recorded.
+	Ticket TicketRecord
+
+	// Events is the ticket's history, oldest first (the link event is the last
+	// one).
 	Events []TicketEventRecord
 }
 

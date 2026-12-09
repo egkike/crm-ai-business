@@ -5,7 +5,11 @@ import (
 	"database/sql"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/egkike/crm-ai-business/internal/application/dto"
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
+	"github.com/egkike/crm-ai-business/internal/auth"
 	"github.com/egkike/crm-ai-business/internal/db"
 	"github.com/egkike/crm-ai-business/internal/domain"
 	"github.com/egkike/crm-ai-business/internal/repository"
@@ -474,5 +478,81 @@ func TestInsertLeadFollowUpAlertRefusesAnotherKind(t *testing.T) {
 	if _, err := fixture.repo.InsertLeadFollowUpAlert(context.Background(), wrong,
 		uuid(201), "2026-01-01T00:00:00.000Z"); err == nil {
 		t.Fatal("InsertLeadFollowUpAlert(inactividad) = nil error, la sentencia sólo encola seguimiento-lead")
+	}
+}
+
+// TestRecordSaleLinkFeedsTheFollowUpScan is the END-TO-END PIN of the two halves of
+// RF23, and the reason the Go constant exists at all.
+//
+// The scan spells the kind LITERALLY ('link enviado') because a statement cannot bind
+// a constant, while the producer writes dto.TicketEventKindSaleLink. Nothing in the
+// compiler connects the two, so without this test they agree only by convention — and
+// a rename on either side would leave the rule silently selecting nothing, which is
+// exactly the failure this unit exists to close.
+//
+// The event is therefore recorded THROUGH the use case over the real adapters, and the
+// scan is asked afterwards with a cutoff past the write: the ticket must come back.
+// The window's instant is read from the history the producer wrote, so the alert is
+// measured from the very event registered here.
+func TestRecordSaleLinkFeedsTheFollowUpScan(t *testing.T) {
+	fixture := newLeadFollowUpFixture(t)
+	ctx := context.Background()
+
+	// The real adapters of the two ports the producer consumes, over the migrated
+	// database: the same wiring the composition root performs, one layer down.
+	ticketsRepo, err := repository.NewTicketsRepo(fixture.handle)
+	if err != nil {
+		t.Fatalf("NewTicketsRepo() error inesperado: %v", err)
+	}
+	workflowsRepo, err := repository.NewWorkflowConfigRepo(fixture.handle)
+	if err != nil {
+		t.Fatalf("NewWorkflowConfigRepo() error inesperado: %v", err)
+	}
+	// The type id comes from internal/db, exactly like cmd/server does it: the
+	// producer never names the sale type itself.
+	recordLink, err := usecase.NewRecordSaleLink(ticketsRepo, workflowsRepo, db.TicketTypeVentaID)
+	if err != nil {
+		t.Fatalf("NewRecordSaleLink() error inesperado: %v", err)
+	}
+
+	// A sale ticket, open ('nuevo' has an outgoing transition in the template) and
+	// assigned to the seller: the shape the follow-up rule selects.
+	const ticketID = "00000000-0000-4000-8000-00000000020a"
+	seedSaleTicket(t, fixture.handle, saleTicket{
+		id: ticketID, typeID: db.TicketTypeVentaID, state: "nuevo", assignedTo: uuid(90),
+	}, "2026-01-01T09:00:00.000Z", "2026-01-01T09:00:00.000Z")
+
+	if _, err := recordLink.Execute(ctx,
+		auth.Caller{ID: uuid(90), Name: "vendedor", Role: auth.RoleStaff},
+		dto.SaleLinkCommand{TicketID: ticketID}); err != nil {
+		t.Fatalf("recordLink.Execute() error inesperado: %v", err)
+	}
+
+	// The audited row the producer wrote, read back through the ticket port: the kind
+	// is the constant's value, spelled nowhere in this test.
+	events, err := ticketsRepo.ListTicketEvents(ctx, ticketID)
+	if err != nil {
+		t.Fatalf("ListTicketEvents() error inesperado: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("eventos = %d, se esperaba el único evento del link", len(events))
+	}
+	if events[0].Kind != dto.TicketEventKindSaleLink || events[0].Actor != uuid(90) {
+		t.Fatalf("evento = %q/%q, se esperaba %q/%q",
+			events[0].Kind, events[0].Actor, dto.TicketEventKindSaleLink, uuid(90))
+	}
+
+	// A cutoff AFTER the event the producer stamped: the ticket is now stale, so the
+	// scan has to select it. The comparison is strict, so the cutoff is in the future
+	// relative to the WRITE, not a fixed instant, because the event's timestamp is the
+	// database's own now().
+	cutoff := time.Now().UTC().Add(time.Hour).Format("2006-01-02T15:04:05.000Z")
+	selected, err := fixture.repo.ListStaleSaleTickets(ctx, cutoff)
+	if err != nil {
+		t.Fatalf("ListStaleSaleTickets() error inesperado: %v", err)
+	}
+	want := []string{ticketID + "@" + uuid(90) + "=" + events[0].CreatedAt}
+	if got := stalePairs(selected); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("candidatos = %v, se esperaba %v (el evento del caso de uso es el que el barrido lee)", got, want)
 	}
 }
