@@ -401,6 +401,48 @@ func TestExportQuotesTheFieldsThatNeedIt(t *testing.T) {
 	}
 }
 
+// --- the inactive section names a person ----------------------------------
+
+// TestExportInactiveCellNamesThePerson pins the defect F5 T6 fixed, in the two formats at once: the
+// `inactivos` file carries the SAME composed cell the ranking carries — name plus masked
+// identifier — instead of the internal UUID it used to answer, and the instant it was judged by
+// travels unchanged next to it.
+func TestExportInactiveCellNamesThePerson(t *testing.T) {
+	want := loyaltyInactiveName + " (" + auth.MaskIdentifier(loyaltyInactiveRawPhone) + ")"
+	panel := buildExportPanel(t, scriptedDashboard(), scriptedLoyalty(), auth.RoleOwner)
+
+	csvBody := get(panel, exportPath(exportSlugInactive, exportFormatCSV), "127.0.0.1:3002", boardCookies()).Body.Bytes()
+	if strings.Contains(string(csvBody), loyaltyInactiveID) {
+		t.Fatalf("el CSV de inactivos sigue entregando el UUID interno %q; el cuerpo es\n%s", loyaltyInactiveID, csvBody)
+	}
+	records := readCSV(t, csvBody)
+	if len(records) != 2 {
+		t.Fatalf("el CSV de inactivos tiene %d líneas, se esperan 2 (encabezado + una fila)", len(records))
+	}
+	if got := records[1][0]; got != want {
+		t.Fatalf("la celda del cliente inactivo = %q, se espera %q", got, want)
+	}
+	if got := records[1][1]; got != "2026-01-05T10:00:00.000Z" {
+		t.Fatalf("la última actividad de la fila = %q, se espera el instante derivado", got)
+	}
+
+	jsonBody := get(panel, exportPath(exportSlugInactive, exportFormatJSON), "127.0.0.1:3002", boardCookies()).Body.Bytes()
+	if strings.Contains(string(jsonBody), loyaltyInactiveID) {
+		t.Fatalf("el JSON de inactivos sigue entregando el UUID interno %q; el cuerpo es\n%s", loyaltyInactiveID, jsonBody)
+	}
+	objects := decodeJSONObjects(t, jsonBody)
+	if len(objects) != 1 {
+		t.Fatalf("el JSON de inactivos tiene %d objetos, se espera uno", len(objects))
+	}
+	var client string
+	if err := json.Unmarshal(objects[0]["client"], &client); err != nil {
+		t.Fatalf("el campo client del JSON no es una cadena: %v", err)
+	}
+	if client != want {
+		t.Fatalf("el cliente del JSON = %q, se espera %q", client, want)
+	}
+}
+
 // --- the agreement with the screens ---------------------------------------
 
 // TestExportAgreesWithTheScreens is the explicit pin of the agreement: the SAME scripted data gives the

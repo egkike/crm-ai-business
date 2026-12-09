@@ -63,6 +63,14 @@ const (
 	// absorbed client cannot be delivered to, so the survivor carries the history.
 	// The order (activity_at, id) makes two passes over the same data read alike,
 	// which is what lets a sweep be re-run and compared.
+	//
+	// The two label columns are the LAST two, and they are projections of the row the
+	// join already reads: `clients.display_name` verbatim (the empty string is a
+	// client whose channel carried no name, which the screen phrases) and the natural
+	// identifier the identity model resolves per channel — the phone, or the e-mail
+	// when the row has no phone, and the empty string when it has neither. They are
+	// RAW: masking is the application layer's job (auth.MaskIdentifier), never this
+	// adapter's (see domain.ClientActivity.Identifier).
 	selectInactiveClients = `
 WITH client_activity AS (
     SELECT client_id, MAX(at) AS at
@@ -80,7 +88,9 @@ WITH client_activity AS (
     GROUP BY client_id
 )
 SELECT c.id,
-       CASE WHEN a.at IS NULL OR a.at < c.created_at THEN c.created_at ELSE a.at END AS activity_at
+       CASE WHEN a.at IS NULL OR a.at < c.created_at THEN c.created_at ELSE a.at END AS activity_at,
+       c.display_name,
+       COALESCE(NULLIF(c.phone, ''), c.email, '')
 FROM clients c
 LEFT JOIN client_activity a ON a.client_id = c.id
 WHERE c.merged_into IS NULL
@@ -142,7 +152,7 @@ func (r *InactivityRepo) ListInactiveClients(ctx context.Context, cutoff string)
 	clients := make([]domain.InactiveClient, 0, 8)
 	for rows.Next() {
 		var client domain.InactiveClient
-		if err := rows.Scan(&client.ClientID, &client.ActivityAt); err != nil {
+		if err := rows.Scan(&client.ClientID, &client.ActivityAt, &client.DisplayName, &client.Identifier); err != nil {
 			return nil, fmt.Errorf("repositorio de inactividad: leer un cliente inactivo: %w", err)
 		}
 		clients = append(clients, client)

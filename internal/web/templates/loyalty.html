@@ -74,7 +74,7 @@
       <p class="card-meta">Exportar: <a href="/reportes/export?reporte=inactivos&amp;formato=csv">CSV</a> · <a href="/reportes/export?reporte=inactivos&amp;formato=json">JSON</a></p>
       <table class="board-table">
         <caption>Clientes sin actividad por más días que el umbral configurado en el perfil del negocio, del más antiguo al más reciente.
-          El cliente se nombra por su identificador interno: la inactividad se deriva del historial completo y no de una fila de cliente.</caption>
+          El cliente se nombra como en las otras dos tablas: su nombre y su identificador enmascarado (los últimos dígitos del teléfono, o el dominio del email).</caption>
         <thead>
           <tr>
             <th scope="col">Cliente</th>
@@ -89,7 +89,10 @@
           {{else}}
           {{range .Loyalty.Inactive}}
           <tr>
-            <td>{{.ClientID}}</td>
+            <td>
+              {{.DisplayName}}
+              <span class="card-meta">{{.Identifier}}</span>
+            </td>
             <td><time datetime="{{.ActivityAt}}">{{.ActivityAt}}</time></td>
           </tr>
           {{else}}

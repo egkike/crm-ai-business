@@ -236,3 +236,27 @@ Filas del backlog que esta fase **no** cierra, con su razón: `merge-closes-only
   **Evidencia de las tres RED por reversión temporal**: volver el gate a `requireTicketReader` hace fallar el test de rol; quitar el registro de la herramienta hace fallar los del transporte; renombrar la constante a `link-enviado` deja el scan sin candidatos. Todas restauradas y verificadas.
   **Deuda de prosa que esta unidad NO podía saldar y el padre corrigió en el mismo commit**: `internal/mcp/handler.go` decía «five RF5 use cases/tools»; ahora son seis.
   **Tamaño**: 964 líneas netas en un commit, 1.6× la guía; registrado, no partido (partirlo dejaría el caso de uso inalcanzable o la herramienta sin respaldo).
+- **L17 — DoD de F5 corrido sobre el binario único** (release path real: `pnpm --dir web build` →
+  `go:embed` → `go build`, **25.625.563 B**). Verificado: `/healthz` ok y `GET /mcp` → **405** (loopback y
+  POST-only intactos); `setup --create-owner` exit 0 con un solo Owner; tipo `venta` sembrado (área
+  Ventas, 5 estados); `mark_sale_link_sent` anexa `link enviado` con actor = cuenta del owner y **el mismo
+  tool desde un cliente responde `role_not_allowed`**; `create_ticket` desde un cliente rechaza
+  `client_id` («un cliente abre siempre su propio ticket»); **no-spam**: 4 ticks más sin tocar datos ⇒
+  conteos idénticos; `inactividad` dirigida al cliente y `seguimiento-lead` a la cuenta; `/`,
+  `/reportes`, `/reportes/fidelizacion`, `/settings/perfil` → 200; los **7 reportes × 2 formatos** en
+  200 con `text/csv`/`application/json`, `Content-Disposition: attachment; filename="<slug>-<fecha>.csv"`
+  y `nosniff`; allowlist con nombre inventado → **400**; identificadores enmascarados.
+  **Medición del advisory de volumen** (R3-001 de `review-80aea524c52728dc`): **121–148 ms** por barrido
+  con 100k tickets / 50k eventos / 10k clientes y **50.000 candidatos** (peor caso: todos vencidos); el plan
+  usa `ticket_events_ticket_idx` para la CTE. Con el tick por defecto de 60 s es ~0,25% de ocupación: entra.
+  *Honestidad de método*: la primera medición dio 0,00 s y era inválida —con todos los tickets sin asignar
+  el índice cortaba en la primera condición—; se corrigió antes de reportar el número.
+  **Defecto 1, encontrado y corregido en T6a**: la tabla de inactivos mostraba el **UUID crudo** del cliente
+  porque `ListInactiveClients` sólo devolvía `{ClientID, ActivityAt}`. El carrier ahora lleva nombre e
+  identificador crudo, el caso de uso enmascara y la pantalla y los dos formatos de export nombran a la
+  persona; **re-verificado sobre el binario reconstruido desde esa rama** (`Inactivo Demo (**********0003)`,
+  UUID y teléfono crudo: 0 apariciones). El dedupe del recordatorio no cambió.
+  **Defecto 2, para el commit de docs**: `docs/pairing.md` §4.6 documenta «primero la cuenta, después la
+  zona», pero en una base nueva `setup --timezone` sale 1 («el perfil del negocio no existe y crear la zona
+  horaria requiere el nombre del negocio»). La capacidad existe (`--business-name`, sólo al crear el perfil);
+  lo que falta es el flag en la receta.

@@ -147,6 +147,11 @@ func (uc *InactivitySweeper) Sweep(ctx context.Context) (int, error) {
 
 	created := 0
 	for _, candidate := range candidates {
+		// The carrier grew a label (DisplayName, Identifier) for the loyalty report, and this
+		// pass ignores it: the reminder's DEDUPE KEY is still the pair (client_id,
+		// activity_at) — what happened to whom and when — and the payload below spells exactly
+		// that pair. A name is neither an identity nor a fact about activity, so putting it in
+		// the key would make a renamed client look like a new absence.
 		payload, err := encodeAlertPayload(inactivityAlertPayload{
 			ClientID:   candidate.ClientID,
 			ActivityAt: candidate.ActivityAt,

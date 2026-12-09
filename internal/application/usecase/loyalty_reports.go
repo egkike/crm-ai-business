@@ -103,12 +103,21 @@ type LoyaltyClient struct {
 }
 
 // LoyaltyInactive is one row of the inactive section: the client the reminder rule would reach,
-// and the instants that make it so.
+// the label it is named by, and the instants that make it so.
 type LoyaltyInactive struct {
-	// ClientID is the internal UUID of the client. The inactivity read is a history aggregate
-	// (domain.InactivityStore) and answers no natural identifier, so this section is the one that
-	// names a client by its id — masking an identifier the read never had would be inventing one.
+	// ClientID is the internal UUID of the client. It is NOT what the section names the client by
+	// — the report shows a person, never an id — and it stays on the carrier for the same reason
+	// LoyaltyClient.ClientID does: a future link to the client's history would use it, and it is
+	// not PII.
 	ClientID string
+
+	// DisplayName is the client's stored name, or loyaltyUnnamedClient when the row holds none.
+	DisplayName string
+
+	// Identifier is the MASKED natural identifier (auth.MaskIdentifier), the same field the other
+	// two tables carry and masked by the same call. The raw value stops at this layer: the
+	// section can tell two clients apart without carrying a phone or an address in clear.
+	Identifier string
 
 	// ActivityAt is the DERIVED activity instant, in the stored layout: the last moment anything
 	// happened with this client, which is what the threshold was compared against.
@@ -278,7 +287,12 @@ func (uc *LoyaltyReports) inactiveSection(ctx context.Context, now time.Time) ([
 	inactive := make([]LoyaltyInactive, 0, len(clients))
 	for _, client := range clients {
 		inactive = append(inactive, LoyaltyInactive{
-			ClientID:   client.ClientID,
+			ClientID:    client.ClientID,
+			DisplayName: loyaltyDisplayName(client.DisplayName),
+			// The raw identifier stops HERE, with the same call the other two tables use: from
+			// this line on the section has nothing in clear to print, and a row with neither
+			// name nor identifier reads with loyaltyDisplayName's label instead of a blank cell.
+			Identifier: auth.MaskIdentifier(client.Identifier),
 			ActivityAt: client.ActivityAt,
 		})
 	}
@@ -309,6 +323,20 @@ func (uc *LoyaltyReports) businessZone(ctx context.Context) (string, *time.Locat
 	return name, location, nil
 }
 
+// loyaltyDisplayName names a client the way every table of this report names it: its stored name,
+// or the product's Spanish label when the row holds none. One rule for the three tables — the row
+// of the recurrence table, the row of the ranking and the row of the inactive section read alike,
+// so a nameless client cannot read as a blank cell in one of them and as a label in the others.
+//
+// It trims, because a name of spaces is a name nobody has: the schema defaults display_name to ”
+// but nothing stops a writer from storing blanks.
+func loyaltyDisplayName(stored string) string {
+	if name := strings.TrimSpace(stored); name != "" {
+		return name
+	}
+	return loyaltyUnnamedClient
+}
+
 // loyaltyClients masks the identifier of every row and names the unnamed clients, in the order the
 // store answered.
 //
@@ -317,13 +345,9 @@ func (uc *LoyaltyReports) businessZone(ctx context.Context) (string, *time.Locat
 func loyaltyClients(activity []domain.ClientActivity) []LoyaltyClient {
 	rows := make([]LoyaltyClient, 0, len(activity))
 	for _, client := range activity {
-		displayName := strings.TrimSpace(client.DisplayName)
-		if displayName == "" {
-			displayName = loyaltyUnnamedClient
-		}
 		rows = append(rows, LoyaltyClient{
 			ClientID:    client.ClientID,
-			DisplayName: displayName,
+			DisplayName: loyaltyDisplayName(client.DisplayName),
 			// The raw identifier stops HERE: from this line on the carrier holds the mask, so the
 			// template has nothing in clear to print even if a future edit asks it to.
 			Identifier: auth.MaskIdentifier(client.Identifier),
