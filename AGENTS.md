@@ -329,11 +329,29 @@ by agents. Issues follow the ask-first protocol:
    result exactly `confirmed | no_write | unknown`; `unknown` stops every later mutation.
 4. **Creation is pre-validation only.** Labels stamped at birth avoid the late-relabel
    case (which does not re-trigger the `pr-gate` check). Gate linkage, CI, native review
-   and owner merge remain unaffected.
+   and the merge gate below remain unaffected.
 
 ### Merge settings & sequencing
 
 - **Squash-merge only** (repository merge settings; branch auto-delete on merge).
+- **Who merges — standing grant (2026-12-10):** the agent executes the push, the pull
+  request and the **squash-merge** itself. The owner's decision is the **content** (the
+  scope the `status:approved` issue green-lights), not the button. The grant is a gate,
+  not a permission: every one of these conditions must hold in the run that merges, and
+  any of them failing stops the merge instead of opening a discussion.
+  1. The PR body closes the linked issue with an English keyword (`Closes`/`Fixes`/
+     `Resolves`) and that issue carries `status:approved`.
+  2. The PR carries exactly one `type:*` label.
+  3. The required checks are green **on the PR head SHA** — `pr-gate` and `ci`. Skipped,
+     cancelled, missing or pending is not green, and the ruleset is never relaxed or
+     bypassed to make a merge possible.
+  4. The candidate range holds its burned native receipt (an approved review, or the
+     rule 7 closure). A red, missing or unassessable receipt stops the merge.
+  5. The merge is `--squash` with the branch deleted: never a merge commit, never a
+     direct push to `main`, never a force-push.
+  Outside those five — relaxing the ruleset, merging with a red required check, pushing
+  straight to `main`, or landing content the owner never approved — needs the owner's
+  explicit word in that same run.
 - **Post-merge sequencing (active once `ci.yml` lands with Phase 1):** after any PR is
   squash-merged into `main`, wait for the `main` CI run triggered by that commit to
   finish green **before landing the next change on `main`** — consecutive pushes cancel
@@ -562,4 +580,6 @@ Unlike the predecessor, this project has an authenticated web panel. Enforced pa
 - A requirement change appends its verbatim Log entry, rewrites only the affected `S#`, and
   reopens only its task.
 - Delivery follows ordinary repository policy: work-unit commits on feature branches,
-  squash-merge after review; push, PR creation and merge remain owner decisions.
+  squash-merge after review. Per the standing grant in *Merge settings & sequencing*, the
+  agent runs push, pull request and squash-merge; the owner decides the **content**
+  through the approved issue, not the button.
