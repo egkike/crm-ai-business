@@ -97,7 +97,11 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
 
 - **T1 · S5,S8,S15** · inline · `scripts/install.sh` base: detección de plataforma, descarga del
   asset de release, verificación contra los checksums de GoReleaser **fail-closed** (checksum
-  ausente o distinto ⇒ aborta antes de escribir), `--help`, `--dry-run`, `--version`. · commit: —
+  ausente o distinto ⇒ aborta antes de escribir), `--help`, `--dry-run`, `--version`. · commit:
+  `feat(install): install.sh base con el contrato de release pinneado` · contrato de release fijado:
+  asset `crm-ai-business_${VERSION}_${OS}_${ARCH}.tar.gz` + `crm-ai-business_${VERSION}_checksums.txt`
+  desde `https://github.com/egkike/crm-ai-business/releases/download/v${VERSION}` (constantes del header
+  del script; T10 los publica tal cual).
 - **T2 · S5** · inline · `scripts/install.sh`: servicio systemd `--user` + `linger` en Linux,
   instalación idempotente de la unidad, rutas por XDG. · commit: —
 - **T3 · S5,S14** · writer · `scripts/install.sh`: plist `launchd` en macOS (sin root, `KeepAlive`
