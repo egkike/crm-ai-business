@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 #
-# Offline test suite for scripts/install.sh (F6 T1, odd/tasks/install-release.md).
+# Offline test suite for scripts/install.sh (F6 T1/T2, odd/tasks/install-release.md).
 #
 # No network and no release server: `curl` and `uname` are stubs placed first on
 # PATH for every case, so the suite exercises the installer's real control flow
 # (version gate, platform detection, checksum gate, atomic install, dry-run)
-# against fixtures built at runtime in a sandbox.
+# against fixtures built at runtime in a sandbox. The user-level service of T2 is
+# exercised the same way: `systemctl`, `loginctl` and `systemd-analyze` are stubs
+# that log their arguments, so the suite asserts what the installer ASKED FOR
+# (unit written, daemon-reload, enable --now, linger) without a systemd session —
+# and one case runs with a private PATH that carries no systemd tool at all, which
+# is the only way to prove the degradation path: `command -v systemctl` searches
+# every PATH entry, so merely dropping the stub would still find the host's real
+# binary.
 #
 # Usage: bash scripts/install_test.sh
 # Exit 0 only when every case passes. Each case prints one line:
@@ -36,6 +43,9 @@ asset_name() {
 WORK=""
 STUBS=""
 FIXTURES=""
+# A PATH that holds only the tools the installer needs and NO systemd tool: used
+# by the degradation case, where the host's real systemctl must not be reachable.
+NO_SYSTEMD_PATH=""
 
 CASE_INDEX=0
 TESTS_PASSED=0
@@ -45,6 +55,13 @@ TESTS_FAILED=0
 SANDBOX=""
 CURL_LOG=""
 CURL_ARGS_LOG=""
+SERVICE_LOG=""
+STUB_DIR=""
+HERMETIC_PATH=0
+FAKE_SYSTEMCTL_EXIT=""
+FAKE_LOGINCTL_EXIT=""
+FAKE_SYSTEMD_ANALYZE_EXIT=""
+XDG_CONFIG_FOR_TEST=""
 FIXDIR=""
 SET_OS="Linux"
 SET_ARCH="x86_64"
@@ -137,6 +154,98 @@ assert_no_download() {
 	if [ -s "$CURL_LOG" ]; then
 		fail_msg "expected no download; curl was asked for:"
 		sed 's/^/      | /' "$CURL_LOG" >&2
+		return 1
+	fi
+	return 0
+}
+
+assert_file_contains() {
+	local file="$1" needle="$2"
+	if [ ! -f "$file" ]; then
+		fail_msg "expected the file ${file} to exist"
+		return 1
+	fi
+	if ! grep -Fq -- "$needle" "$file"; then
+		fail_msg "expected ${file} to contain '${needle}'; it holds:"
+		sed 's/^/      | /' "$file" >&2
+		return 1
+	fi
+	return 0
+}
+
+# file_mode prints the permission bits of a file in octal, with whichever stat
+# the host provides (coreutils `-c`, BSD/macOS `-f`).
+file_mode() {
+	if stat -c '%a' "$1" >/dev/null 2>&1; then
+		stat -c '%a' "$1"
+		return 0
+	fi
+	stat -f '%Lp' "$1"
+}
+
+assert_file_mode() {
+	local file="$1" expected="$2" mode=""
+	if [ ! -f "$file" ]; then
+		fail_msg "expected the file ${file} to exist"
+		return 1
+	fi
+	mode="$(file_mode "$file")"
+	if [ "$mode" != "$expected" ]; then
+		fail_msg "expected mode ${expected} on ${file}, got ${mode}"
+		return 1
+	fi
+	return 0
+}
+
+# assert_env_template_is_commented pins the env file contract: it carries the
+# variables as COMMENTS only. A live assignment the operator did not write would
+# silently override a default and could refuse to start the product.
+assert_env_template_is_commented() {
+	local file="$1" live=""
+	if [ ! -f "$file" ]; then
+		fail_msg "expected the environment file ${file} to exist"
+		return 1
+	fi
+	live="$(grep -Ev '^[[:space:]]*(#|$)' "$file" 2>/dev/null || true)"
+	if [ -n "$live" ]; then
+		fail_msg "expected every line of ${file} to be a comment or blank; found:"
+		printf '%s\n' "$live" | sed 's/^/      | /' >&2
+		return 1
+	fi
+	return 0
+}
+
+assert_service_log_contains() {
+	local needle="$1"
+	if [ ! -f "$SERVICE_LOG" ]; then
+		fail_msg "expected a service command containing '${needle}', but systemctl/loginctl were never called"
+		return 1
+	fi
+	if ! grep -Fq -- "$needle" "$SERVICE_LOG"; then
+		fail_msg "expected the service log to contain '${needle}'; it holds:"
+		sed 's/^/      | /' "$SERVICE_LOG" >&2
+		return 1
+	fi
+	return 0
+}
+
+assert_service_log_not_contains() {
+	local needle="$1"
+	if [ ! -f "$SERVICE_LOG" ]; then
+		return 0
+	fi
+	if grep -Fq -- "$needle" "$SERVICE_LOG"; then
+		fail_msg "expected the service log NOT to contain '${needle}'; it holds:"
+		sed 's/^/      | /' "$SERVICE_LOG" >&2
+		return 1
+	fi
+	return 0
+}
+
+assert_service_not_invoked() {
+	if [ -s "$SERVICE_LOG" ]; then
+		fail_msg "expected no systemctl/loginctl/systemd-analyze call; the log holds:"
+		sed 's/^/      | /' "$SERVICE_LOG" >&2
 		return 1
 	fi
 	return 0
@@ -247,7 +356,78 @@ case "${1:-}" in
 esac
 STUB
 
-	chmod +x "$STUBS/curl" "$STUBS/uname"
+	# systemd stubs: they record what the installer ASKED for and answer success,
+	# so the suite asserts the invocation (daemon-reload, enable --now, linger,
+	# verify) without a user session. The exit knobs simulate a refusing systemd.
+	cat >"$STUBS/systemctl" <<'STUB'
+#!/usr/bin/env bash
+set -uo pipefail
+if [ -n "${FAKE_SERVICE_LOG:-}" ]; then printf 'systemctl %s\n' "$*" >>"$FAKE_SERVICE_LOG"; fi
+if [ -n "${FAKE_SYSTEMCTL_EXIT:-}" ]; then
+	printf 'systemctl: simulated failure\n' >&2
+	exit "$FAKE_SYSTEMCTL_EXIT"
+fi
+exit 0
+STUB
+
+	cat >"$STUBS/loginctl" <<'STUB'
+#!/usr/bin/env bash
+set -uo pipefail
+if [ -n "${FAKE_SERVICE_LOG:-}" ]; then printf 'loginctl %s\n' "$*" >>"$FAKE_SERVICE_LOG"; fi
+if [ -n "${FAKE_LOGINCTL_EXIT:-}" ]; then
+	printf 'loginctl: simulated failure\n' >&2
+	exit "$FAKE_LOGINCTL_EXIT"
+fi
+exit 0
+STUB
+
+	cat >"$STUBS/systemd-analyze" <<'STUB'
+#!/usr/bin/env bash
+set -uo pipefail
+if [ -n "${FAKE_SERVICE_LOG:-}" ]; then printf 'systemd-analyze %s\n' "$*" >>"$FAKE_SERVICE_LOG"; fi
+if [ -n "${FAKE_SYSTEMD_ANALYZE_EXIT:-}" ]; then
+	printf 'crm-ai-business.service: simulated diagnostic\n' >&2
+	exit "$FAKE_SYSTEMD_ANALYZE_EXIT"
+fi
+exit 0
+STUB
+
+	chmod +x "$STUBS/curl" "$STUBS/uname" "$STUBS/systemctl" "$STUBS/loginctl" "$STUBS/systemd-analyze"
+
+	build_path_without_systemd "$NO_SYSTEMD_PATH" || return 1
+}
+
+# build_path_without_systemd creates a private PATH holding every tool the
+# installer needs and NO systemd tool. Symlinks to the host's own binaries keep it
+# cheap; the release stubs are copied so the fake server is what runs. The tool
+# list is explicit on purpose: a missing entry fails this suite loudly instead of
+# silently turning the degradation case into a different test.
+build_path_without_systemd() {
+	local dir="$1" tool="" resolved="" missing=""
+
+	mkdir -p "$dir"
+	for tool in bash env awk cmp cp cat chmod dirname grep gzip head id mktemp mkdir mv rm sleep tar tr wc; do
+		resolved="$(command -v "$tool" 2>/dev/null)" || resolved=""
+		if [ -z "$resolved" ]; then
+			missing="${missing} ${tool}"
+			continue
+		fi
+		ln -sf "$resolved" "${dir}/${tool}"
+	done
+	for tool in sha256sum shasum; do
+		resolved="$(command -v "$tool" 2>/dev/null)" || resolved=""
+		if [ -n "$resolved" ]; then
+			ln -sf "$resolved" "${dir}/${tool}"
+		fi
+	done
+	cp "$STUBS/curl" "$STUBS/uname" "$dir/"
+	chmod +x "${dir}/curl" "${dir}/uname"
+
+	if [ -n "$missing" ]; then
+		fail_msg "the no-systemd PATH is missing tools:${missing}"
+		return 1
+	fi
+	return 0
 }
 
 # build_fixtures creates the fake release server, one directory per scenario.
@@ -303,14 +483,24 @@ invoke_installer() {
 	shift
 	local -a envargs
 
-	envargs=()
+	# The `-u` options must come BEFORE the assignments: GNU env stops parsing
+	# options at the first operand, and `PATH=...` is one.
+	envargs=(-u XDG_DATA_HOME)
 	if [ "$clear_version" -eq 1 ]; then
 		envargs+=(-u VERSION)
 	fi
+	if [ -z "$XDG_CONFIG_FOR_TEST" ]; then
+		envargs+=(-u XDG_CONFIG_HOME)
+	fi
 	envargs+=(
-		PATH="${STUBS}${PATH_EXTRA}:${PATH}"
+		# A private PATH when the case asks for one, so a tool the suite did not
+		# stub (systemctl, above all) is genuinely absent instead of being found
+		# later in the host PATH.
+		PATH="$(if [ "$HERMETIC_PATH" -eq 1 ]; then printf '%s' "${STUB_DIR}${PATH_EXTRA}"; else printf '%s' "${STUB_DIR}${PATH_EXTRA}:${PATH}"; fi)"
 		HOME="${SANDBOX}/home"
 		TMPDIR="${SANDBOX}/tmp"
+		# XDG must not leak from the caller's shell: the default unit and env
+		# paths are asserted against $HOME (unset above, in the first entries).
 		FAKE_FIXTURE_DIR="${FIXDIR}"
 		FAKE_CURL_LOG="${CURL_LOG}"
 		FAKE_CURL_ARGS_LOG="${CURL_ARGS_LOG}"
@@ -319,7 +509,14 @@ invoke_installer() {
 		FAKE_CURL_STATUS="${STATUS_HTTP:-}"
 		FAKE_UNAME_S="${SET_OS}"
 		FAKE_UNAME_M="${SET_ARCH}"
+		FAKE_SERVICE_LOG="${SERVICE_LOG}"
+		FAKE_SYSTEMCTL_EXIT="${FAKE_SYSTEMCTL_EXIT}"
+		FAKE_LOGINCTL_EXIT="${FAKE_LOGINCTL_EXIT}"
+		FAKE_SYSTEMD_ANALYZE_EXIT="${FAKE_SYSTEMD_ANALYZE_EXIT}"
 	)
+	if [ -n "$XDG_CONFIG_FOR_TEST" ]; then
+		envargs+=(XDG_CONFIG_HOME="$XDG_CONFIG_FOR_TEST")
+	fi
 	OUT="$(env "${envargs[@]}" bash "$INSTALLER" "$@" 2>&1)"
 	STATUS=$?
 	return 0
@@ -344,6 +541,13 @@ run_case() {
 	mkdir -p "${SANDBOX}/home" "${SANDBOX}/tmp"
 	CURL_LOG="${SANDBOX}/curl.log"
 	CURL_ARGS_LOG="${SANDBOX}/curl-args.log"
+	SERVICE_LOG="${SANDBOX}/service.log"
+	STUB_DIR="$STUBS"
+	HERMETIC_PATH=0
+	XDG_CONFIG_FOR_TEST=""
+	FAKE_SYSTEMCTL_EXIT=""
+	FAKE_LOGINCTL_EXIT=""
+	FAKE_SYSTEMD_ANALYZE_EXIT=""
 	FIXDIR="${FIXTURES}/ok"
 	SET_OS="Linux"
 	SET_ARCH="x86_64"
@@ -732,8 +936,8 @@ STUB
 }
 
 # The baseline let curl's --retry cover a transient server status; the script now
-owns the loop, so a 503 must still be retried instead of failing the install on the
-first attempt of a rollout blip.
+# owns the loop, so a 503 must still be retried instead of failing the install on the
+# first attempt of a rollout blip.
 case_transient_http_status_is_retried() {
 	local dir="${SANDBOX}/install"
 	STATUS_HTTP=503 run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
@@ -755,6 +959,276 @@ case_nontransient_http_status_is_not_retried() {
 		return 1
 	fi
 	assert_path_absent "${dir}/crm-ai-business" || return 1
+	return 0
+}
+
+# --- T2: the user-level systemd service ----------------------------------
+#
+# The service step must be observable without a systemd session: the unit, the
+# environment file and the exact systemctl/loginctl arguments are what these cases
+# assert, and the null cases assert that nothing at all was written or invoked.
+
+service_unit_path() {
+	printf '%s\n' "${SANDBOX}/home/.config/systemd/user/crm-ai-business.service"
+}
+
+service_env_path() {
+	printf '%s\n' "${SANDBOX}/home/.config/crm-ai-business/env"
+}
+
+# A fresh Linux install writes the unit under $XDG_CONFIG_HOME/systemd/user, creates
+# the env template mode 600 (comments only), validates the unit and enables it.
+case_service_installed() {
+	local unit="" envfile=""
+	unit="$(service_unit_path)"
+	envfile="$(service_env_path)"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'wrote the unit' || return 1
+	assert_file_contains "$unit" 'ExecStart=%h/.local/bin/crm-ai-business' || return 1
+	assert_file_contains "$unit" 'EnvironmentFile=%h/.config/crm-ai-business/env' || return 1
+	assert_file_contains "$unit" 'Restart=on-failure' || return 1
+	assert_file_contains "$unit" 'RestartSec=5' || return 1
+	assert_file_contains "$unit" 'WantedBy=default.target' || return 1
+	assert_file_contains "$envfile" "MCP_DB_PATH=${SANDBOX}/home/.local/share/crm-ai-business/crm.db" || return 1
+	assert_file_contains "$envfile" 'MCP_PORT=3001' || return 1
+	assert_file_contains "$envfile" 'PANEL_PORT=3002' || return 1
+	assert_file_contains "$envfile" 'MCP_SCHEDULER_TICK=60s' || return 1
+	assert_file_contains "$envfile" 'MCP_REGISTRATION_RATE_LIMIT=10' || return 1
+	assert_env_template_is_commented "$envfile" || return 1
+	assert_file_mode "$envfile" 600 || return 1
+	assert_service_log_contains 'systemd-analyze verify' || return 1
+	assert_service_log_contains 'systemctl --user daemon-reload' || return 1
+	assert_service_log_contains 'systemctl --user enable --now crm-ai-business.service' || return 1
+	assert_service_log_contains 'loginctl enable-linger' || return 1
+	return 0
+}
+
+# Running the installer again rewrites neither the unit nor the env file: the
+# comment the operator added to the env survives, and nothing is downloaded again.
+case_service_install_is_idempotent() {
+	local unit="" envfile=""
+	unit="$(service_unit_path)"
+	envfile="$(service_env_path)"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	cp "$unit" "${SANDBOX}/unit.before"
+	printf '# operator note: leave this line alone\n' >>"$envfile"
+	rm -f "$CURL_LOG"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains "already version ${VERSION_UNDER_TEST}" || return 1
+	assert_output_contains 'unit already installed and identical' || return 1
+	assert_output_contains 'environment file already exists' || return 1
+	assert_no_download || return 1
+	if ! cmp -s "$unit" "${SANDBOX}/unit.before"; then
+		fail_msg "the second run rewrote the unit; it must stay byte-identical"
+		return 1
+	fi
+	assert_file_contains "$envfile" 'operator note: leave this line alone' || return 1
+	return 0
+}
+
+# A unit that differs from the one this installer writes is never overwritten
+# without --force, and the refusal comes BEFORE the env file is created.
+case_service_conflicting_unit_requires_force() {
+	local unit="" envfile=""
+	unit="$(service_unit_path)"
+	envfile="$(service_env_path)"
+
+	mkdir -p "$(dirname "$unit")"
+	printf '[Unit]\nDescription=hand written unit\n' >"$unit"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_nonzero || return 1
+	assert_output_contains 'a different unit already exists' || return 1
+	assert_output_contains '--force' || return 1
+	assert_file_contains "$unit" 'Description=hand written unit' || return 1
+	assert_path_absent "$envfile" || return 1
+	assert_service_log_not_contains 'systemctl --user daemon-reload' || return 1
+	assert_service_log_not_contains 'systemctl --user enable' || return 1
+	return 0
+}
+
+case_service_force_replaces_the_unit() {
+	local unit=""
+	unit="$(service_unit_path)"
+
+	mkdir -p "$(dirname "$unit")"
+	printf '[Unit]\nDescription=stale unit\n' >"$unit"
+
+	run_install --version "$VERSION_UNDER_TEST" --force
+	assert_status_zero || return 1
+	assert_output_contains 'replacing the existing unit' || return 1
+	assert_output_contains 'wrote the unit' || return 1
+	assert_file_contains "$unit" 'ExecStart=%h/.local/bin/crm-ai-business' || return 1
+	if grep -Fq 'stale unit' "$unit"; then
+		fail_msg "expected --force to replace the stale unit, but it still holds its old content"
+		return 1
+	fi
+	assert_service_log_contains 'systemctl --user enable --now crm-ai-business.service' || return 1
+	return 0
+}
+
+# --dry-run prints the whole service plan and performs none of it: no unit, no env
+# file, no temporary directory and not a single systemctl/loginctl call.
+case_dry_run_leaves_the_service_untouched() {
+	local unit=""
+	unit="$(service_unit_path)"
+
+	run_install --version "$VERSION_UNDER_TEST" --dry-run
+	assert_status_zero || return 1
+	assert_output_contains "${unit} (absent: would be written)" || return 1
+	assert_output_contains 'would: run systemctl --user daemon-reload' || return 1
+	assert_output_contains 'would: run systemctl --user enable --now crm-ai-business.service' || return 1
+	assert_output_contains 'would: run loginctl enable-linger' || return 1
+	assert_path_absent "${SANDBOX}/home/.config" || return 1
+	assert_path_absent "${SANDBOX}/home/.local/bin" || return 1
+	assert_service_not_invoked || return 1
+	assert_dir_empty "${SANDBOX}/tmp" || return 1
+	return 0
+}
+
+# --no-service installs the binary and nothing else: no unit, no env file, no call.
+case_no_service_flag_writes_no_unit() {
+	run_install --version "$VERSION_UNDER_TEST" --no-service
+	assert_status_zero || return 1
+	assert_output_contains 'skipped (--no-service)' || return 1
+	if [ ! -x "${SANDBOX}/home/.local/bin/crm-ai-business" ]; then
+		fail_msg "expected the binary at ${SANDBOX}/home/.local/bin/crm-ai-business"
+		show_output
+		return 1
+	fi
+	assert_path_absent "${SANDBOX}/home/.config" || return 1
+	assert_service_not_invoked || return 1
+	return 0
+}
+
+# A host with no systemd user manager must DEGRADE, not fail: the binary is
+# installed, nothing is written under ~/.config and the run exits 0 with a warning
+# that names what is missing and which flag skips the service. The PATH is private
+# here, because `command -v systemctl` would otherwise find the host's real binary.
+case_missing_systemctl_degrades() {
+	STUB_DIR="$NO_SYSTEMD_PATH"
+	HERMETIC_PATH=1
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'service skipped: systemctl was not found' || return 1
+	assert_output_contains '--no-service' || return 1
+	assert_path_absent "${SANDBOX}/home/.config" || return 1
+	assert_service_not_invoked || return 1
+	# The binary is the contract: it was installed before the service was skipped.
+	if [ ! -x "${SANDBOX}/home/.local/bin/crm-ai-business" ]; then
+		fail_msg "the degraded run must leave the installed binary in place, naming it"
+		show_output
+		return 1
+	fi
+	assert_output_contains 'is installed' || return 1
+	return 0
+}
+
+# A destination systemd cannot carry verbatim (a space here) must also DEGRADE: the
+# binary is installed, the service is skipped by a warning that names the reason
+# and --no-service, and the run exits 0. --dry-run prints the same skip in the plan
+# and exits 0, writing nothing (R4-001).
+case_unfit_destination_skips_the_service() {
+	local dir="${SANDBOX}/my bin"
+
+	run_install --version "$VERSION_UNDER_TEST" --dry-run --install-dir "$dir"
+	assert_status_zero || return 1
+	assert_output_contains "destination:    ${dir}/crm-ai-business" || return 1
+	assert_output_contains 'service:        skipped: the ExecStart path' || return 1
+	assert_output_contains 'contains whitespace' || return 1
+	assert_path_absent "$dir" || return 1
+	assert_path_absent "${SANDBOX}/home/.config" || return 1
+	assert_service_not_invoked || return 1
+
+	run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
+	assert_status_zero || return 1
+	if [ ! -x "${dir}/crm-ai-business" ]; then
+		fail_msg "expected the binary at ${dir}/crm-ai-business"
+		show_output
+		return 1
+	fi
+	assert_output_contains 'service skipped: the ExecStart path' || return 1
+	assert_output_contains 'contains whitespace' || return 1
+	assert_output_contains '--no-service' || return 1
+	assert_path_absent "${SANDBOX}/home/.config" || return 1
+	assert_service_not_invoked || return 1
+	return 0
+}
+
+# A unit systemd rejects is never installed and never enabled: the diagnosis is
+# shown and nothing is written.
+case_rejected_unit_is_not_installed() {
+	FAKE_SYSTEMD_ANALYZE_EXIT=1
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_nonzero || return 1
+	assert_output_contains 'systemd-analyze verify rejected the rendered unit' || return 1
+	assert_output_contains 'simulated diagnostic' || return 1
+	assert_path_absent "${SANDBOX}/home/.config/systemd" || return 1
+	assert_path_absent "$(service_env_path)" || return 1
+	assert_service_log_not_contains 'systemctl --user daemon-reload' || return 1
+	return 0
+}
+
+# A refusing systemctl is a refusal, not a silent success: the unit is in place and
+# the message says how to inspect the service.
+case_systemctl_failure_is_reported() {
+	FAKE_SYSTEMCTL_EXIT=1
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_nonzero || return 1
+	assert_output_contains 'systemctl --user daemon-reload failed' || return 1
+	assert_output_contains 'journalctl --user -u crm-ai-business.service' || return 1
+	if [ ! -f "$(service_unit_path)" ]; then
+		fail_msg "the unit should be on disk when systemctl refuses; the refusal must name it"
+		return 1
+	fi
+	return 0
+}
+
+# The unit the installer writes and the template committed in the repository are the
+# same bytes for the default paths: that check is what keeps the embedded copy (the
+# script is fetched and run on its own) from drifting away from the versioned unit.
+case_unit_matches_the_versioned_template() {
+	local unit="" template="${ROOT}/scripts/crm-ai-business.service"
+	unit="$(service_unit_path)"
+
+	if [ ! -f "$template" ]; then
+		fail_msg "expected the versioned unit template at ${template}"
+		return 1
+	fi
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	if ! cmp -s "$template" "$unit"; then
+		fail_msg "the installed unit and ${template} differ (the embedded copy drifted):"
+		diff "$template" "$unit" | sed 's/^/      | /' >&2
+		return 1
+	fi
+	return 0
+}
+
+# Paths follow XDG: with XDG_CONFIG_HOME set, both the unit and the env file land
+# under it, and an env file outside $HOME keeps its absolute path in the unit (%h
+# means the home and nothing else).
+case_service_paths_follow_xdg_config_home() {
+	local config="${SANDBOX}/xdg" unit="" envfile=""
+	XDG_CONFIG_FOR_TEST="$config"
+	unit="${config}/systemd/user/crm-ai-business.service"
+	envfile="${config}/crm-ai-business/env"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_file_contains "$unit" 'ExecStart=%h/.local/bin/crm-ai-business' || return 1
+	assert_file_contains "$unit" "EnvironmentFile=${envfile}" || return 1
+	assert_file_mode "$envfile" 600 || return 1
+	assert_path_absent "${SANDBOX}/home/.config/systemd" || return 1
 	return 0
 }
 
@@ -782,6 +1256,7 @@ main() {
 	STUBS="${WORK}/stubs"
 	FIXTURES="${WORK}/fixtures"
 
+	NO_SYSTEMD_PATH="${WORK}/path-without-systemd"
 	write_stubs || exit 1
 	build_fixtures || exit 1
 
@@ -812,6 +1287,18 @@ main() {
 	run_case transient_http_status_is_retried case_transient_http_status_is_retried
 	run_case nontransient_http_status_is_not_retried case_nontransient_http_status_is_not_retried
 	run_case probe_kills_the_child_it_started case_probe_kills_the_child_it_started
+	run_case service_installed case_service_installed
+	run_case service_paths_follow_xdg_config_home case_service_paths_follow_xdg_config_home
+	run_case service_install_is_idempotent case_service_install_is_idempotent
+	run_case service_conflicting_unit_requires_force case_service_conflicting_unit_requires_force
+	run_case service_force_replaces_the_unit case_service_force_replaces_the_unit
+	run_case dry_run_leaves_the_service_untouched case_dry_run_leaves_the_service_untouched
+	run_case no_service_flag_writes_no_unit case_no_service_flag_writes_no_unit
+	run_case missing_systemctl_degrades case_missing_systemctl_degrades
+	run_case unfit_destination_skips_the_service case_unfit_destination_skips_the_service
+	run_case rejected_unit_is_not_installed case_rejected_unit_is_not_installed
+	run_case systemctl_failure_is_reported case_systemctl_failure_is_reported
+	run_case unit_matches_the_versioned_template case_unit_matches_the_versioned_template
 
 	printf '\n%d passed, %d failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
 	if [ "$TESTS_FAILED" -ne 0 ]; then

@@ -1,0 +1,45 @@
+# User-level systemd unit for the CRM-AI-Business MCP server (F6 T2,
+# odd/tasks/install-release.md · S5). Versioned template of record:
+# scripts/install.sh renders these same lines with the paths it resolved, so this
+# file IS the unit a default install writes — scripts/install_test.sh asserts the
+# two are byte-identical, which is what keeps the embedded copy from drifting.
+#
+# Install it without root (systemd --user, never /etc):
+#   install -D -m 0644 crm-ai-business.service ~/.config/systemd/user/crm-ai-business.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now crm-ai-business.service
+#   loginctl enable-linger "$USER"   # survive logout: the host serves without a session
+#
+# ExecStart and EnvironmentFile below are the DEFAULT paths (no --install-dir, no
+# XDG_CONFIG_HOME); install.sh rewrites both lines when the operator chose other
+# directories. `%h` is the home as systemd resolves it, so the unit keeps working
+# if the home moves and never hardcodes a home path.
+#
+# Why these directives:
+#   Restart=on-failure  the product is fail-closed on invalid or missing config, so
+#                       a refusal to start is an exit to retry, not a silent one.
+#   RestartSec=5        bounded retry: one attempt every five seconds, never a hot
+#                       loop, and journalctl shows a readable cadence.
+#   EnvironmentFile     the only place the operator sets MCP_DB_PATH, MCP_PORT,
+#                       PANEL_PORT, MCP_SCHEDULER_TICK and
+#                       MCP_REGISTRATION_RATE_LIMIT. It carries no secrets: the
+#                       product reads none from its environment.
+#   After=network.target  a courtesy for DNS-less boots; both listeners are
+#                       loopback-only (127.0.0.1:3001 MCP, :3002 panel).
+#   WantedBy=default.target  the user-instance target; multi-user.target belongs to
+#                       system units and would leave the unit never started.
+
+[Unit]
+Description=CRM-AI-Business MCP server
+Documentation=https://github.com/egkike/crm-ai-business
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/crm-ai-business
+EnvironmentFile=%h/.config/crm-ai-business/env
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

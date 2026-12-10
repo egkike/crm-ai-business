@@ -115,7 +115,12 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   como está y el header del script explica por qué la copia del test es deliberada · commit:
   `fix(install): classify download failures and make retries visible`
 - **T2 · S5** · inline · `scripts/install.sh`: servicio systemd `--user` + `linger` en Linux,
-  instalación idempotente de la unidad, rutas por XDG. · commit: —
+  instalación idempotente de la unidad, rutas por XDG. · commit:
+  `feat(install): install the user-level systemd unit on Linux` · nota: unidad en
+  `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/crm-ai-business.service` (plantilla versionada
+  `scripts/crm-ai-business.service`, verificada con `systemd-analyze verify` cuando existe) y env
+  en `${XDG_CONFIG_HOME:-$HOME/.config}/crm-ai-business/env` (modo 600, sólo si falta); `--no-service`
+  omite el servicio y `--force` reemplaza una unidad distinta.
 - **T3 · S5,S14** · writer · `scripts/install.sh`: plist `launchd` en macOS (sin root, `KeepAlive`
   equivalente al restart del systemd), instalación y descarga idempotente. · commit: —
 - **T4 · S5** · writer · Wizard interactivo sobre T1–T3: detección de instalación previa, rutas,
