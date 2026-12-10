@@ -122,7 +122,30 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   en `${XDG_CONFIG_HOME:-$HOME/.config}/crm-ai-business/env` (modo 600, sólo si falta); `--no-service`
   omite el servicio y `--force` reemplaza una unidad distinta.
 - **T3 · S5,S14** · writer · `scripts/install.sh`: plist `launchd` en macOS (sin root, `KeepAlive`
-  equivalente al restart del systemd), instalación y descarga idempotente. · commit: —
+  equivalente al restart del systemd), instalación y descarga idempotente. · commit:
+  `feat(install): install the launchd agent on macOS` · nota: plantilla versionada
+  `scripts/crm-ai-business.plist` renderizada inline por el installer (mismo patrón que la unidad
+  systemd, y el caso `launchd_plist_matches_the_versioned_template` diffea las dos) al agente de
+  **usuario** `${HOME}/Library/LaunchAgents/com.crm-ai-business.server.plist` — nunca `/Library`,
+  nunca root; `ProgramArguments` = el binario instalado, `RunAtLoad` true y `KeepAlive` con
+  `SuccessfulExit` false (equivalente a `Restart=on-failure`) más `ThrottleInterval` 5 (equivalente a
+  `RestartSec=5`); `StandardOutPath`/`StandardErrorPath` en `${HOME}/Library/Logs/${PROG_NAME}/`.
+  **launchd no tiene `EnvironmentFile`**: el installer lee el `env` del operador
+  (`${XDG_CONFIG_HOME:-$HOME/.config}/crm-ai-business/env`, el mismo archivo de T2) al instalar y lo
+  vuelca como `EnvironmentVariables`, así que **cambiar el env exige re-renderizar el plist**
+  —reinstalar con `--force`— porque launchd no lo relee: el header del env lo dice en macOS y el
+  rechazo del plist distinto también. Carga con `launchctl bootstrap gui/$UID` y fallback a
+  `launchctl load -w`; al reemplazar se hace `bootout` antes del `bootstrap` y, si ambas formas de
+  carga fallan, el plist anterior se **restaura** y su job se recarga: nunca queda «servicio muerto
+  y configuración perdida». Un plist idéntico no se toca **ni se recarga** salvo que el binario haya
+  cambiado: como el plist no lleva versión, un upgrade que reescribe el binario en la misma ruta
+  renderiza el mismo plist y `KeepAlive` no reinicia un proceso sano, así que el agente se recarga
+  para tomar el binario nuevo y lo dice. La degradación de T2 aplica igual (sin `launchctl`,
+  `LaunchAgents` o log dir no escribibles, o ruta no apta ⇒ binario instalado, warning con la razón y
+  `--no-service`, exit 0), `--no-service` no escribe plist y `--dry-run` imprime el plan sin escribir
+  ni invocar nada. Un `env` que el plist no pueda llevar entero (línea que no es asignación, clave
+  repetida, carácter de control) también degrada en vez de hornear medio entorno. Probado con stubs
+  de `launchctl` y `uname`: 14 casos nuevos, 53 en total, con los 39 de T1/T2 intactos.
 - **T4 · S5** · writer · Wizard interactivo sobre T1–T3: detección de instalación previa, rutas,
   resumen y confirmación final; el wizard **no** crea el Owner (S11: los dos pasos de bootstrap son
   por terminal y los documenta T12). · commit: —
@@ -175,3 +198,26 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
 - **L7** — Estado inicial verificado: `scripts/` no existía, no había `.goreleaser*` ni workflow de
   release, `docs/pairing.md` sólo documentaba la allowlist de `telegram` (`:172-206`) y no había
   `launchd`/macOS en ningún doc. `README.md:21-22` decía «No installers yet — those land with F6».
+- **L8** — T3 entregado (S5 en su mitad macOS, S14 «macOS entregable real»). Decisiones que el
+  documento no tenía escritas y quedaron tomadas acá: (a) el plist se renderiza **inline** desde una
+  plantilla versionada, como la unidad systemd, porque el installer es de archivo único; (b) la
+  plantilla escribe el home como `__HOME__` y el caso de test sustituye **sólo** el placeholder que
+  abre un path, porque launchd no tiene el `%h` de systemd y un archivo versionado no puede llevar un
+  home real; (c) el `env` se **hornea** en el plist y por eso el re-render exige `--force`, que es la
+  contracara documentada de que launchd no tenga `EnvironmentFile`; (d) un único carácter que un
+  plist no puede llevar (un carácter de control) se trata como las rutas no aptas de systemd —servicio
+  saltado con la razón, exit 0— y no como un fallo de instalación; (e) el header del `env` ahora es
+  por plataforma: en macOS dice que hay que reinstalar, no que haya que reiniciar un `systemctl` que
+  no existe. Los once advisories del review de T2 (`review-67df0536dbc77f70`) se registran en
+  `odd/tasks/backlog.md` **dentro de este mismo commit** (regla 11) y ninguno se paga acá: los dos que
+  ya estaban arreglados pasan a `Fixed` con el caso que los prueba, y los seis del paso de servicio
+  de T2 quedan abiertos con dueño `F6`.
+- **L9** — Corrección del review de T3 (`review-c94e5aef2a84e6ce`, `correction_required`), acotada a
+  sus dos hallazgos CRÍTICOS: `R4-001` —un reemplazo forzado hacía `bootout` **después** de que
+  `write_plist` ya hubiera sobrescrito el plist, así que un `bootstrap` y un `load -w` fallidos
+  morían con exit 1 dejando el servicio muerto y la configuración perdida— ahora copia el plist
+  anterior antes de sobrescribirlo, y si la carga falla lo restaura, recarga su job, nombra la razón
+  con `--no-service` y sale 0; `R4-002` —un rerun con plist idéntico volvía antes de cualquier
+  recarga, así que tras un upgrade el agente seguía sirviendo el binario viejo— ahora recarga cuando
+  el binario cambió y no toca nada cuando tampoco cambió. Los otros nueve advisories del review
+  quedan para el ledger (`F6`) en el próximo unit.

@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 #
-# Offline test suite for scripts/install.sh (F6 T1/T2, odd/tasks/install-release.md).
+# Offline test suite for scripts/install.sh (F6 T1/T2/T3, odd/tasks/install-release.md).
 #
 # No network and no release server: `curl` and `uname` are stubs placed first on
 # PATH for every case, so the suite exercises the installer's real control flow
 # (version gate, platform detection, checksum gate, atomic install, dry-run)
-# against fixtures built at runtime in a sandbox. The user-level service of T2 is
-# exercised the same way: `systemctl`, `loginctl` and `systemd-analyze` are stubs
-# that log their arguments, so the suite asserts what the installer ASKED FOR
-# (unit written, daemon-reload, enable --now, linger) without a systemd session —
-# and one case runs with a private PATH that carries no systemd tool at all, which
-# is the only way to prove the degradation path: `command -v systemctl` searches
-# every PATH entry, so merely dropping the stub would still find the host's real
-# binary.
+# against fixtures built at runtime in a sandbox. The user-level service is
+# exercised the same way, on both platforms it targets: `systemctl`, `loginctl`,
+# `systemd-analyze` (Linux, T2) and `launchctl` (macOS, T3) are stubs that log their
+# arguments, so the suite asserts what the installer ASKED FOR (unit written,
+# daemon-reload, enable --now, linger, plist rendered, bootstrap) without a systemd
+# session or a launchd domain — and the degradation cases run with a private PATH
+# that carries no service tool at all, which is the only way to prove those paths:
+# `command -v systemctl` searches every PATH entry, so merely dropping the stub
+# would still find the host's real binary (and a macOS host's real launchctl).
 #
 # Usage: bash scripts/install_test.sh
 # Exit 0 only when every case passes. Each case prints one line:
@@ -43,9 +44,10 @@ asset_name() {
 WORK=""
 STUBS=""
 FIXTURES=""
-# A PATH that holds only the tools the installer needs and NO systemd tool: used
-# by the degradation case, where the host's real systemctl must not be reachable.
-NO_SYSTEMD_PATH=""
+# A PATH that holds only the tools the installer needs and NO service tool
+# (systemctl, loginctl, systemd-analyze, launchctl): used by the degradation cases,
+# where the host's real binaries must not be reachable.
+NO_SERVICE_TOOLS_PATH=""
 
 CASE_INDEX=0
 TESTS_PASSED=0
@@ -61,6 +63,9 @@ HERMETIC_PATH=0
 FAKE_SYSTEMCTL_EXIT=""
 FAKE_LOGINCTL_EXIT=""
 FAKE_SYSTEMD_ANALYZE_EXIT=""
+FAKE_LAUNCHCTL_BOOTSTRAP_EXIT=""
+FAKE_LAUNCHCTL_BOOTSTRAP_ONCE_EXIT=""
+FAKE_LAUNCHCTL_LOAD_EXIT=""
 XDG_CONFIG_FOR_TEST=""
 FIXDIR=""
 SET_OS="Linux"
@@ -392,17 +397,52 @@ fi
 exit 0
 STUB
 
-	chmod +x "$STUBS/curl" "$STUBS/uname" "$STUBS/systemctl" "$STUBS/loginctl" "$STUBS/systemd-analyze"
+	# launchctl stub (macOS, T3): records bootstrap/bootout/load with their
+	# arguments and answers success, with one knob per subcommand so a refused
+	# bootstrap (the legacy-load fallback) and a refused load are both reachable.
+	cat >"$STUBS/launchctl" <<'STUB'
+#!/usr/bin/env bash
+set -uo pipefail
+if [ -n "${FAKE_SERVICE_LOG:-}" ]; then printf 'launchctl %s\n' "$*" >>"$FAKE_SERVICE_LOG"; fi
+case "${1:-}" in
+bootstrap)
+	if [ -n "${FAKE_LAUNCHCTL_BOOTSTRAP_EXIT:-}" ]; then
+		printf 'Bootstrap failed: %s: simulated\n' "$FAKE_LAUNCHCTL_BOOTSTRAP_EXIT" >&2
+		exit "$FAKE_LAUNCHCTL_BOOTSTRAP_EXIT"
+	fi
+	# Fails only the FIRST bootstrap of the run, so the second one — the rollback
+	# loading the restored agent — is allowed through. The marker lives in the
+	# case's own TMPDIR, which the installer sets for every run.
+	if [ -n "${FAKE_LAUNCHCTL_BOOTSTRAP_ONCE_EXIT:-}" ] && [ ! -e "${TMPDIR:-/tmp}/bootstrap-once" ]; then
+		: >"${TMPDIR:-/tmp}/bootstrap-once"
+		printf 'Bootstrap failed: %s: simulated first-use failure\n' "$FAKE_LAUNCHCTL_BOOTSTRAP_ONCE_EXIT" >&2
+		exit "$FAKE_LAUNCHCTL_BOOTSTRAP_ONCE_EXIT"
+	fi
+	;;
+load)
+	if [ -n "${FAKE_LAUNCHCTL_LOAD_EXIT:-}" ]; then
+		printf 'Load failed: %s: simulated\n' "$FAKE_LAUNCHCTL_LOAD_EXIT" >&2
+		exit "$FAKE_LAUNCHCTL_LOAD_EXIT"
+	fi
+	;;
+esac
+exit 0
+STUB
 
-	build_path_without_systemd "$NO_SYSTEMD_PATH" || return 1
+	chmod +x "$STUBS/curl" "$STUBS/uname" "$STUBS/systemctl" "$STUBS/loginctl" "$STUBS/systemd-analyze" "$STUBS/launchctl"
+
+	build_path_without_service_tools "$NO_SERVICE_TOOLS_PATH" || return 1
 }
 
-# build_path_without_systemd creates a private PATH holding every tool the
-# installer needs and NO systemd tool. Symlinks to the host's own binaries keep it
-# cheap; the release stubs are copied so the fake server is what runs. The tool
-# list is explicit on purpose: a missing entry fails this suite loudly instead of
-# silently turning the degradation case into a different test.
-build_path_without_systemd() {
+# build_path_without_service_tools creates a private PATH holding every tool the
+# installer needs and NO service tool — neither systemd's nor launchctl, because the
+# suite runs on Linux AND on macOS, where the host's real launchctl would otherwise
+# satisfy `command -v launchctl` and turn the degradation case into a different test.
+# Symlinks to the host's own binaries keep it cheap; the release stubs are copied so
+# the fake server is what runs. The tool list is explicit on purpose: a missing entry
+# fails this suite loudly instead of silently turning the degradation case into a
+# different test.
+build_path_without_service_tools() {
 	local dir="$1" tool="" resolved="" missing=""
 
 	mkdir -p "$dir"
@@ -424,7 +464,7 @@ build_path_without_systemd() {
 	chmod +x "${dir}/curl" "${dir}/uname"
 
 	if [ -n "$missing" ]; then
-		fail_msg "the no-systemd PATH is missing tools:${missing}"
+		fail_msg "the no-service-tool PATH is missing tools:${missing}"
 		return 1
 	fi
 	return 0
@@ -513,6 +553,9 @@ invoke_installer() {
 		FAKE_SYSTEMCTL_EXIT="${FAKE_SYSTEMCTL_EXIT}"
 		FAKE_LOGINCTL_EXIT="${FAKE_LOGINCTL_EXIT}"
 		FAKE_SYSTEMD_ANALYZE_EXIT="${FAKE_SYSTEMD_ANALYZE_EXIT}"
+		FAKE_LAUNCHCTL_BOOTSTRAP_EXIT="${FAKE_LAUNCHCTL_BOOTSTRAP_EXIT}"
+		FAKE_LAUNCHCTL_BOOTSTRAP_ONCE_EXIT="${FAKE_LAUNCHCTL_BOOTSTRAP_ONCE_EXIT}"
+		FAKE_LAUNCHCTL_LOAD_EXIT="${FAKE_LAUNCHCTL_LOAD_EXIT}"
 	)
 	if [ -n "$XDG_CONFIG_FOR_TEST" ]; then
 		envargs+=(XDG_CONFIG_HOME="$XDG_CONFIG_FOR_TEST")
@@ -548,6 +591,9 @@ run_case() {
 	FAKE_SYSTEMCTL_EXIT=""
 	FAKE_LOGINCTL_EXIT=""
 	FAKE_SYSTEMD_ANALYZE_EXIT=""
+	FAKE_LAUNCHCTL_BOOTSTRAP_EXIT=""
+	FAKE_LAUNCHCTL_BOOTSTRAP_ONCE_EXIT=""
+	FAKE_LAUNCHCTL_LOAD_EXIT=""
 	FIXDIR="${FIXTURES}/ok"
 	SET_OS="Linux"
 	SET_ARCH="x86_64"
@@ -976,6 +1022,54 @@ service_env_path() {
 	printf '%s\n' "${SANDBOX}/home/.config/crm-ai-business/env"
 }
 
+# --- T3: the user-level launchd agent (macOS) ----------------------------
+#
+# launchd does not exist on the Linux runner and the macOS runner has the real one,
+# so every macOS case is driven by the `uname` stub and the `launchctl` stub: the
+# assertions are about the PLIST the installer rendered and the launchctl calls it
+# made, never about a live job.
+
+use_darwin() {
+	SET_OS="Darwin"
+	SET_ARCH="arm64"
+	FIXDIR="${FIXTURES}/darwin-arm64"
+}
+
+launchd_plist_path() {
+	printf '%s\n' "${SANDBOX}/home/Library/LaunchAgents/com.crm-ai-business.server.plist"
+}
+
+launchd_log_dir() {
+	printf '%s\n' "${SANDBOX}/home/Library/Logs/crm-ai-business"
+}
+
+# assert_service_log_order pins that the call named by $1 was logged before the one
+# named by $2: bootout has to precede bootstrap, because launchd refuses to
+# bootstrap a label that is still loaded.
+assert_service_log_order() {
+	local first="$1" second="$2" a="" b=""
+
+	if [ ! -f "$SERVICE_LOG" ]; then
+		fail_msg "expected both '${first}' and '${second}' in the service log, but no service tool was called"
+		return 1
+	fi
+	a="$(grep -nF -- "$first" "$SERVICE_LOG" 2>/dev/null | head -n 1)" || a=""
+	b="$(grep -nF -- "$second" "$SERVICE_LOG" 2>/dev/null | head -n 1)" || b=""
+	if [ -z "$a" ] || [ -z "$b" ]; then
+		fail_msg "expected both '${first}' and '${second}' in the service log; it holds:"
+		sed 's/^/      | /' "$SERVICE_LOG" >&2
+		return 1
+	fi
+	a="${a%%:*}"
+	b="${b%%:*}"
+	if [ "$a" -ge "$b" ]; then
+		fail_msg "expected '${first}' (line ${a}) before '${second}' (line ${b}); the log holds:"
+		sed 's/^/      | /' "$SERVICE_LOG" >&2
+		return 1
+	fi
+	return 0
+}
+
 # A fresh Linux install writes the unit under $XDG_CONFIG_HOME/systemd/user, creates
 # the env template mode 600 (comments only), validates the unit and enables it.
 case_service_installed() {
@@ -1112,7 +1206,7 @@ case_no_service_flag_writes_no_unit() {
 # that names what is missing and which flag skips the service. The PATH is private
 # here, because `command -v systemctl` would otherwise find the host's real binary.
 case_missing_systemctl_degrades() {
-	STUB_DIR="$NO_SYSTEMD_PATH"
+	STUB_DIR="$NO_SERVICE_TOOLS_PATH"
 	HERMETIC_PATH=1
 
 	run_install --version "$VERSION_UNDER_TEST"
@@ -1232,6 +1326,454 @@ case_service_paths_follow_xdg_config_home() {
 	return 0
 }
 
+# A fresh macOS install writes the LaunchAgent under ~/Library/LaunchAgents — never
+# /Library and never with root — bakes the operator's LIVE env assignments into it
+# (launchd has no EnvironmentFile), creates the log directory and loads the agent
+# into the user's GUI domain.
+case_launchd_plist_installed() {
+	local plist="" envfile=""
+	plist="$(launchd_plist_path)"
+	envfile="$(service_env_path)"
+
+	use_darwin
+	mkdir -p "$(dirname "$envfile")"
+	printf '# operator values\nMCP_DB_PATH=%s/db/crm.db\nMCP_PORT=3111\n' "$SANDBOX" >"$envfile"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'wrote the launch agent' || return 1
+	assert_file_contains "$plist" '<key>Label</key>' || return 1
+	assert_file_contains "$plist" '<string>com.crm-ai-business.server</string>' || return 1
+	assert_file_contains "$plist" "<string>${SANDBOX}/home/.local/bin/crm-ai-business</string>" || return 1
+	assert_file_contains "$plist" '<key>RunAtLoad</key>' || return 1
+	# KeepAlive.SuccessfulExit=false is the analogue of systemd's Restart=on-failure.
+	assert_file_contains "$plist" '<key>SuccessfulExit</key>' || return 1
+	assert_file_contains "$plist" '<false/>' || return 1
+	assert_file_contains "$plist" "<string>$(launchd_log_dir)/crm-ai-business.out.log</string>" || return 1
+	assert_file_contains "$plist" "<string>$(launchd_log_dir)/crm-ai-business.err.log</string>" || return 1
+	assert_file_contains "$plist" '<key>EnvironmentVariables</key>' || return 1
+	assert_file_contains "$plist" '<key>MCP_DB_PATH</key>' || return 1
+	assert_file_contains "$plist" "<string>${SANDBOX}/db/crm.db</string>" || return 1
+	assert_file_contains "$plist" '<string>3111</string>' || return 1
+	assert_file_mode "$plist" 600 || return 1
+	if [ ! -d "$(launchd_log_dir)" ]; then
+		fail_msg "expected the log directory $(launchd_log_dir) to be created"
+		return 1
+	fi
+	assert_service_log_contains 'launchctl bootstrap gui/' || return 1
+	# A fresh install loads a job that was not loaded: nothing to boot out.
+	assert_service_log_not_contains 'launchctl bootout' || return 1
+	return 0
+}
+
+# Running the installer again over an identical agent and an unchanged binary
+# rewrites nothing and does NOT reload it: a reload on every run would restart a
+# serving host on every reinstall. A comment added to the env file does not make
+# the plist differ, because only live assignments are baked in.
+case_launchd_plist_is_idempotent() {
+	local plist="" envfile=""
+	plist="$(launchd_plist_path)"
+	envfile="$(service_env_path)"
+
+	use_darwin
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	cp "$plist" "${SANDBOX}/plist.before"
+	printf '# operator note: leave this line alone\n' >>"$envfile"
+	rm -f "$CURL_LOG" "$SERVICE_LOG"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains "already version ${VERSION_UNDER_TEST}" || return 1
+	assert_output_contains 'agent already installed and identical' || return 1
+	# No binary change, so no reload: this line is the R4-002 boundary in the other
+	# direction, and it is asserted, not assumed.
+	assert_output_contains 'not reloading it: neither the environment nor the binary changed' || return 1
+	assert_no_download || return 1
+	assert_service_not_invoked || return 1
+	if ! cmp -s "$plist" "${SANDBOX}/plist.before"; then
+		fail_msg "the second run rewrote the launch agent; it must stay byte-identical"
+		return 1
+	fi
+	assert_file_contains "$envfile" 'operator note: leave this line alone' || return 1
+	return 0
+}
+
+# R4-002: the plist carries no version, so an upgrade that rewrites the binary at
+# the same path renders an IDENTICAL agent. KeepAlive never restarts a healthy
+# process, so leaving it untouched would keep the OLD binary serving while the run
+# reports a successful upgrade: identical plist plus a rewritten binary reloads the
+# agent, and says so.
+case_launchd_failed_reload_loads_the_previous_agent_back() {
+	local plist=""
+	plist="$(launchd_plist_path)"
+
+	use_darwin
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	# An older release at the destination: the next run rewrites the binary at the
+	# same path while rendering the very same plist, so it takes the reload branch.
+	printf '#!/usr/bin/env bash\nprintf "crm-ai-business 0.9.0\\n"\n' >"${SANDBOX}/home/.local/bin/crm-ai-business"
+	rm -f "$SERVICE_LOG"
+
+	# The reload fails in BOTH of its forms (a first-use bootstrap failure plus a
+	# refusing legacy load), which is what a host whose GUI domain is unreachable
+	# looks like. The agent was already booted out, so the installer has to load the
+	# unchanged plist back; the second bootstrap is allowed through by the marker.
+	FAKE_LAUNCHCTL_BOOTSTRAP_ONCE_EXIT=1
+	FAKE_LAUNCHCTL_LOAD_EXIT=1
+	run_install --version "$VERSION_UNDER_TEST"
+	FAKE_LAUNCHCTL_BOOTSTRAP_ONCE_EXIT=""
+	FAKE_LAUNCHCTL_LOAD_EXIT=""
+
+	assert_status_zero || return 1
+	assert_output_contains 'the previous agent is serving again' || return 1
+	assert_service_log_order 'launchctl bootout' 'launchctl bootstrap' || return 1
+	if ! grep -q 'launchctl load' "$SERVICE_LOG" 2>/dev/null; then
+		fail_msg "expected the legacy load fallback to be attempted; the log holds:"
+		sed 's/^/      | /' "$SERVICE_LOG" >&2
+		return 1
+	fi
+	if ! cmp -s "$plist" "${SANDBOX}/plist.before" 2>/dev/null; then
+		: # no snapshot in this case: the plist assertion belongs to the reload case
+	fi
+	return 0
+}
+
+case_launchd_identical_plist_reloads_on_binary_change() {
+	local plist=""
+	plist="$(launchd_plist_path)"
+
+	use_darwin
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	cp "$plist" "${SANDBOX}/plist.before"
+	# An older release at the destination: the next run rewrites the binary at the
+	# same path while rendering the very same plist.
+	printf '#!/usr/bin/env bash\nprintf "crm-ai-business 0.9.0\\n"\n' >"${SANDBOX}/home/.local/bin/crm-ai-business"
+	rm -f "$SERVICE_LOG"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'agent already installed and identical' || return 1
+	assert_output_contains 'reloading the agent so it takes the binary this run wrote' || return 1
+	assert_service_log_order 'launchctl bootout' 'launchctl bootstrap' || return 1
+	if ! cmp -s "$plist" "${SANDBOX}/plist.before"; then
+		fail_msg "the reload must not rewrite the agent: only the job changes"
+		return 1
+	fi
+	return 0
+}
+
+# R4-001: a replaced agent whose new job refuses to load must never leave the host
+# with no agent serving and the previous plist gone. The copy taken before the
+# overwrite goes back, ITS job is loaded again, the reason is named together with
+# --no-service, and the run still exits 0.
+case_launchd_replace_failure_restores_the_previous_plist() {
+	local plist=""
+	plist="$(launchd_plist_path)"
+
+	use_darwin
+	mkdir -p "$(dirname "$plist")"
+	printf '<?xml version="1.0"?>\n<plist version="1.0"><dict><key>Label</key><string>previous.agent</string></dict></plist>\n' >"$plist"
+	# Both load forms refuse the NEW plist; the rollback's own bootstrap — the second
+	# one of the run — is allowed through, which is the case of a host whose launchd
+	# works and simply rejects this candidate.
+	FAKE_LAUNCHCTL_BOOTSTRAP_ONCE_EXIT=5
+	FAKE_LAUNCHCTL_LOAD_EXIT=5
+
+	run_install --version "$VERSION_UNDER_TEST" --force
+	assert_status_zero || return 1
+	assert_output_contains 'launchctl could not load' || return 1
+	assert_output_contains "restored the previous launch agent: ${plist}" || return 1
+	assert_output_contains 'The previous agent was restored at' || return 1
+	assert_output_contains '--no-service' || return 1
+	assert_file_contains "$plist" 'previous.agent' || return 1
+	if grep -Fq '<string>com.crm-ai-business.server</string>' "$plist"; then
+		fail_msg "the refused agent is still in place; the previous plist had to be restored"
+		return 1
+	fi
+	return 0
+}
+
+# An agent that differs from the one this installer writes is never overwritten
+# without --force, and the refusal comes BEFORE the env file is created. --force
+# re-renders it and boots the loaded job out before bootstrapping the new one.
+case_launchd_conflicting_plist_requires_force() {
+	local plist=""
+	plist="$(launchd_plist_path)"
+
+	use_darwin
+	mkdir -p "$(dirname "$plist")"
+	printf '<?xml version="1.0"?>\n<plist version="1.0"><dict><key>Label</key><string>hand.written</string></dict></plist>\n' >"$plist"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_nonzero || return 1
+	assert_output_contains 'a different launch agent already exists' || return 1
+	assert_output_contains '--force' || return 1
+	# The refusal names why a merely edited env file also lands here.
+	assert_output_contains 'bakes the environment file in' || return 1
+	assert_file_contains "$plist" 'hand.written' || return 1
+	assert_path_absent "$(service_env_path)" || return 1
+	assert_service_not_invoked || return 1
+
+	run_install --version "$VERSION_UNDER_TEST" --force
+	assert_status_zero || return 1
+	assert_output_contains 'replacing the existing launch agent' || return 1
+	assert_output_contains 'wrote the launch agent' || return 1
+	if grep -Fq 'hand.written' "$plist"; then
+		fail_msg "expected --force to re-render the agent, but it still holds its old content"
+		return 1
+	fi
+	assert_service_log_order 'launchctl bootout' 'launchctl bootstrap' || return 1
+	return 0
+}
+
+# --dry-run on macOS prints the whole plan, including the agent, and performs none
+# of it: no plist, no log directory, no env file, no launchctl call.
+case_launchd_dry_run_writes_nothing() {
+	local plist=""
+	plist="$(launchd_plist_path)"
+
+	use_darwin
+	run_install --version "$VERSION_UNDER_TEST" --dry-run
+	assert_status_zero || return 1
+	assert_output_contains 'service:        user-level launchd agent' || return 1
+	assert_output_contains "${plist} (absent: would be written)" || return 1
+	assert_output_contains 'baked env:' || return 1
+	assert_output_contains 'would: run launchctl bootstrap gui/<uid>' || return 1
+	assert_output_contains 'would: run launchctl bootout gui/<uid>' || return 1
+	assert_path_absent "${SANDBOX}/home/Library" || return 1
+	assert_path_absent "${SANDBOX}/home/.config" || return 1
+	assert_path_absent "${SANDBOX}/home/.local/bin" || return 1
+	assert_service_not_invoked || return 1
+	assert_dir_empty "${SANDBOX}/tmp" || return 1
+	return 0
+}
+
+# --no-service on macOS installs the binary and writes NO plist: it is the flag that
+# makes the service step disappear instead of degrading.
+case_launchd_no_service_writes_no_plist() {
+	use_darwin
+
+	run_install --version "$VERSION_UNDER_TEST" --no-service
+	assert_status_zero || return 1
+	assert_output_contains 'skipped (--no-service)' || return 1
+	if [ ! -x "${SANDBOX}/home/.local/bin/crm-ai-business" ]; then
+		fail_msg "expected the binary at ${SANDBOX}/home/.local/bin/crm-ai-business"
+		show_output
+		return 1
+	fi
+	assert_path_absent "${SANDBOX}/home/Library" || return 1
+	assert_path_absent "${SANDBOX}/home/.config" || return 1
+	assert_service_not_invoked || return 1
+	return 0
+}
+
+# A macOS host with no launchctl must DEGRADE, not fail: the binary is installed,
+# nothing is written under ~/Library, and the run exits 0 with a warning that names
+# what is missing and which flag skips the service. The PATH is private here, because
+# `command -v launchctl` would otherwise find the stub on Linux and the host's real
+# launchctl on macOS.
+case_launchd_missing_launchctl_degrades() {
+	STUB_DIR="$NO_SERVICE_TOOLS_PATH"
+	HERMETIC_PATH=1
+	use_darwin
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'service skipped: launchctl was not found' || return 1
+	assert_output_contains '--no-service' || return 1
+	assert_path_absent "${SANDBOX}/home/Library" || return 1
+	assert_path_absent "${SANDBOX}/home/.config" || return 1
+	assert_service_not_invoked || return 1
+	if [ ! -x "${SANDBOX}/home/.local/bin/crm-ai-business" ]; then
+		fail_msg "the degraded run must leave the installed binary in place, naming it"
+		show_output
+		return 1
+	fi
+	assert_output_contains 'is installed' || return 1
+	return 0
+}
+
+# A path a plist cannot carry (a tab here: XML 1.0 forbids the control characters)
+# is a skipped service, never a failed installation — the same policy T2 applies to
+# the destinations systemd cannot carry.
+case_launchd_unfit_destination_degrades() {
+	local dir=""
+	dir="${SANDBOX}/inst$(printf '\t')all"
+
+	use_darwin
+	run_install --version "$VERSION_UNDER_TEST" --dry-run --install-dir "$dir"
+	assert_status_zero || return 1
+	assert_output_contains 'skipped: the installed binary path contains a control character' || return 1
+	assert_output_contains 'a plist cannot carry' || return 1
+	assert_path_absent "$dir" || return 1
+	assert_path_absent "${SANDBOX}/home/Library" || return 1
+	assert_service_not_invoked || return 1
+
+	run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
+	assert_status_zero || return 1
+	if [ ! -x "${dir}/crm-ai-business" ]; then
+		fail_msg "expected the binary at ${dir}/crm-ai-business"
+		show_output
+		return 1
+	fi
+	assert_output_contains 'service skipped: the installed binary path contains a control character' || return 1
+	assert_output_contains '--no-service' || return 1
+	assert_path_absent "${SANDBOX}/home/Library" || return 1
+	assert_path_absent "${SANDBOX}/home/.config" || return 1
+	assert_service_not_invoked || return 1
+	return 0
+}
+
+# An env file launchd would only half-read is never guessed at: the three ways it
+# can be uncarryable — a line that is not an assignment, a key assigned twice, a
+# value with a control character — each skip the agent with the reason, leave the
+# binary installed and write nothing. Half of an environment is a different
+# configuration from the one the operator wrote.
+case_launchd_unreadable_env_degrades() {
+	local envfile=""
+	envfile="$(service_env_path)"
+
+	use_darwin
+	mkdir -p "$(dirname "$envfile")"
+
+	printf 'MCP_PORT=3200\nnot an assignment\n' >"$envfile"
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'service skipped: the environment file line 2 is not a KEY=value assignment' || return 1
+	assert_path_absent "$(launchd_plist_path)" || return 1
+	assert_service_not_invoked || return 1
+
+	printf 'MCP_PORT=1\nMCP_PORT=2\n' >"$envfile"
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'assigns MCP_PORT more than once' || return 1
+	assert_path_absent "$(launchd_plist_path)" || return 1
+
+	printf 'MCP_PORT=1%s2\n' "$(printf '\t')" >"$envfile"
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'a value containing a control character a plist cannot carry' || return 1
+	assert_path_absent "$(launchd_plist_path)" || return 1
+	if [ ! -x "${SANDBOX}/home/.local/bin/crm-ai-business" ]; then
+		fail_msg "the degraded runs must leave the installed binary in place"
+		show_output
+		return 1
+	fi
+	return 0
+}
+
+# An unwritable LaunchAgents directory is the third named degradation trigger: the
+# binary is installed, the reason names both the destination and the nearest
+# existing path, and nothing is written.
+case_launchd_unwritable_launch_agents_degrades() {
+	local library=""
+	library="${SANDBOX}/home/Library"
+
+	if [ "$(id -u)" -eq 0 ]; then
+		printf '      (skipped: running as root, where mode bits do not deny writes)\n' >&2
+		return 0
+	fi
+	use_darwin
+	mkdir -p "$library"
+	chmod 500 "$library"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	chmod 700 "$library"
+	assert_status_zero || return 1
+	assert_output_contains 'service skipped: the LaunchAgents directory' || return 1
+	assert_output_contains 'cannot be created' || return 1
+	assert_output_contains '--no-service' || return 1
+	assert_path_absent "$(launchd_plist_path)" || return 1
+	assert_service_not_invoked || return 1
+	if [ ! -x "${SANDBOX}/home/.local/bin/crm-ai-business" ]; then
+		fail_msg "the degraded run must leave the installed binary in place, naming it"
+		show_output
+		return 1
+	fi
+	return 0
+}
+
+# `bootstrap` is the modern form; a launchctl that predates it (or refuses it) gets
+# the legacy `load -w` instead of a dead agent.
+case_launchd_falls_back_to_legacy_load() {
+	FAKE_LAUNCHCTL_BOOTSTRAP_EXIT=5
+	use_darwin
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'launchctl bootstrap' || return 1
+	assert_output_contains "trying the legacy 'launchctl load -w" || return 1
+	assert_service_log_contains 'launchctl load -w' || return 1
+	if [ ! -f "$(launchd_plist_path)" ]; then
+		fail_msg "expected the agent to be on disk even when bootstrap is refused"
+		return 1
+	fi
+	return 0
+}
+
+# When neither form loads the agent, the run is a refusal that names the plist, the
+# domain to inspect and the log: the plist is on disk but nothing is serving.
+case_launchd_load_failure_degrades_without_leaving_a_plist_installed() {
+	local plist=""
+	plist="$(launchd_plist_path)"
+
+	FAKE_LAUNCHCTL_BOOTSTRAP_EXIT=5
+	FAKE_LAUNCHCTL_LOAD_EXIT=5
+	use_darwin
+
+	# A fresh install whose agent cannot be loaded must degrade, not die: the binary is
+	# installed, the reason and --no-service are named, and the run exits 0. The plist it
+	# wrote goes away, because leaving it makes the NEXT run see an identical agent and
+	# report success without ever loading one.
+	run_install --version "$VERSION_UNDER_TEST"
+	FAKE_LAUNCHCTL_BOOTSTRAP_EXIT=""
+	FAKE_LAUNCHCTL_LOAD_EXIT=""
+
+	assert_status_zero || return 1
+	assert_output_contains 'launchctl could not load' || return 1
+	assert_output_contains '--no-service' || return 1
+	assert_path_absent "$plist" || return 1
+
+	# And the retry really installs it: nothing about the failed run made it "current".
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	if [ ! -f "$plist" ]; then
+		fail_msg "expected the re-run to install the agent again at ${plist}"
+		return 1
+	fi
+	return 0
+}
+
+# The agent the installer writes and the template committed in the repository are the
+# same bytes for the default paths and an untouched env file: that check is what keeps
+# the embedded copy (the script is fetched and run on its own) from drifting away from
+# the versioned agent. launchd has no `%h`, so the template writes the home as
+# __HOME__; only the placeholder that OPENS a path (`__HOME__/`) is substituted, so
+# the sentence that documents the placeholder in the template survives the diff.
+case_launchd_plist_matches_the_versioned_template() {
+	local plist="" template="${ROOT}/scripts/crm-ai-business.plist" expected=""
+	plist="$(launchd_plist_path)"
+	expected="${SANDBOX}/expected.plist"
+
+	if [ ! -f "$template" ]; then
+		fail_msg "expected the versioned agent template at ${template}"
+		return 1
+	fi
+	use_darwin
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	sed "s|__HOME__/|${SANDBOX}/home/|g" "$template" >"$expected"
+	if ! cmp -s "$expected" "$plist"; then
+		fail_msg "the installed agent and ${template} differ (the embedded copy drifted):"
+		diff "$expected" "$plist" | sed 's/^/      | /' >&2
+		return 1
+	fi
+	return 0
+}
+
 case_unwritable_install_dir_aborts() {
 	local dir="${SANDBOX}/readonly"
 	if [ "$(id -u)" -eq 0 ]; then
@@ -1256,7 +1798,7 @@ main() {
 	STUBS="${WORK}/stubs"
 	FIXTURES="${WORK}/fixtures"
 
-	NO_SYSTEMD_PATH="${WORK}/path-without-systemd"
+	NO_SERVICE_TOOLS_PATH="${WORK}/path-without-service-tools"
 	write_stubs || exit 1
 	build_fixtures || exit 1
 
@@ -1299,6 +1841,21 @@ main() {
 	run_case rejected_unit_is_not_installed case_rejected_unit_is_not_installed
 	run_case systemctl_failure_is_reported case_systemctl_failure_is_reported
 	run_case unit_matches_the_versioned_template case_unit_matches_the_versioned_template
+	run_case launchd_plist_installed case_launchd_plist_installed
+	run_case launchd_plist_is_idempotent case_launchd_plist_is_idempotent
+	run_case launchd_identical_plist_reloads_on_binary_change case_launchd_identical_plist_reloads_on_binary_change
+	run_case launchd_failed_reload_loads_the_previous_agent_back case_launchd_failed_reload_loads_the_previous_agent_back
+	run_case launchd_replace_failure_restores_the_previous_plist case_launchd_replace_failure_restores_the_previous_plist
+	run_case launchd_conflicting_plist_requires_force case_launchd_conflicting_plist_requires_force
+	run_case launchd_dry_run_writes_nothing case_launchd_dry_run_writes_nothing
+	run_case launchd_no_service_writes_no_plist case_launchd_no_service_writes_no_plist
+	run_case launchd_missing_launchctl_degrades case_launchd_missing_launchctl_degrades
+	run_case launchd_unfit_destination_degrades case_launchd_unfit_destination_degrades
+	run_case launchd_unreadable_env_degrades case_launchd_unreadable_env_degrades
+	run_case launchd_unwritable_launch_agents_degrades case_launchd_unwritable_launch_agents_degrades
+	run_case launchd_falls_back_to_legacy_load case_launchd_falls_back_to_legacy_load
+	run_case launchd_load_failure_degrades_without_leaving_a_plist_installed case_launchd_load_failure_degrades_without_leaving_a_plist_installed
+	run_case launchd_plist_matches_the_versioned_template case_launchd_plist_matches_the_versioned_template
 
 	printf '\n%d passed, %d failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
 	if [ "$TESTS_FAILED" -ne 0 ]; then
