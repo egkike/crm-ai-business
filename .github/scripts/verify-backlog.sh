@@ -23,11 +23,19 @@
 #   2. Unique identity (`unique-identity`). No two rows share the same first cell.
 #      The file's own convention is that an id alone identifies nothing — `id +
 #      lineage` does — so the WHOLE first cell is the identity.
-#   3. No orphan owner (`orphan-owner`). No row inside `## Abiertos` may match the
-#      conditional-owner wording (`la unidad que`, `La unidad que`, `próxima
-#      unidad`, `Unidad que`) unless the same row also names a phase, which today
-#      means it contains `Segundo barrido post-F6`. An owner that does not exist is
-#      a process defect (AGENTS.md rule 11), not a backlog item.
+#   3. An admitted owner (`stale-owner`, `owner-forms-undeclared`). The ledger must
+#      declare, in its `> **Dueños admitidos en `## Abiertos`**: …` line, which owner
+#      forms a row may name; a ledger that declares none is rejected before any row is
+#      judged. Then every row inside `## Abiertos` must name at least one of them. A
+#      task or slice id is not a form by itself: `T6` of a closed feature document, or
+#      `L4` of the closed sweep, names a unit nobody is obliged to run, and a row
+#      pointing at one is a process defect (AGENTS.md rule 11) instead of a backlog
+#      item. The list lives in the ledger, not here, so opening or closing a phase is
+#      an edit to the ledger and the guard cannot drift from it. Two blind spots: the
+#      match is a whole word of the row, so an admitted phrase inside the finding's
+#      prose still counts (this guard cannot replace the human read), and a row whose
+#      shape already fails rule 4 is not judged for its owner — one defect per row is
+#      enough.
 #   4. Well-formed rows (`row-shape`). Every data row must have exactly two or
 #      three cells — the two shapes this ledger's tables are written with — no
 #      empty cell, and a closing `|`. A row that lost or gained a column beyond
@@ -64,6 +72,22 @@ fi
 # declared shape may follow the rows it governs.
 awk '
 function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+
+# Whole-word search of `needle` (already lowercased) inside `hay` (already lowercased).
+# A form must be a word, never a fragment: the two-character phase `F6` also occurs
+# inside a lineage hash (`review-68f3ef68636ecdaa`), and a substring match let a row
+# citing a closed unit pass because of the hash beside it.
+function has_word(hay, needle,   pos, rest, before, after, off) {
+  off = 0
+  while ((pos = index(substr(hay, off + 1), needle)) > 0) {
+    pos += off
+    before = (pos == 1) ? " " : substr(hay, pos - 1, 1)
+    after = substr(hay, pos + length(needle), 1)
+    if (before !~ /[a-z0-9]/ && after !~ /[a-z0-9]/) return 1
+    off = pos
+  }
+  return 0
+}
 
 # Split a pipe row into cells, honoring `…` code spans: a `|` inside one is
 # content. Sets `ncell` and fills `cells[1..ncell]`; the text before the first
@@ -108,6 +132,20 @@ END {
   for (i = 1; i <= NR; i++) {
     line = L[i]
 
+    # The ledger declares which owner forms a row in `## Abiertos` may name. Read
+    # from the ledger, never hardcoded here: opening or closing a phase is an edit to
+    # that one line, so the guard cannot drift from the phase it enforces. Backticked
+    # tokens are the forms; a code span that is a heading (`## Abiertos`) is not one.
+    if (line ~ /^> \*\*Due/ && index(line, "admitidos en") > 0) {
+      rest = line
+      while (match(rest, /`[^`]+`/)) {
+        tok = tolower(substr(rest, RSTART + 1, RLENGTH - 2))
+        if (substr(tok, 1, 1) != "#") form[++nform] = tok
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      continue
+    }
+
     if (line ~ /^##+[ \t]/) {
       if (parse_heading(line, h)) {
         kind = (line ~ /^###/) ? "###" : "##"
@@ -150,8 +188,16 @@ END {
   }
 
   # ---- Pass 2: the row-level rules. ----
+  # A ledger that never declares its admitted owner forms cannot be judged row by
+  # row: report that one defect and stop, instead of a violation per row.
+  if (nform == 0) {
+    violation("owner-forms-undeclared", "the ledger declares no admitted owner forms: no line names which owner a row in Abiertos may carry")
+    exit bad
+  }
+
   for (k = 1; k <= nrow; k++) {
     first = row_first[k]
+    shaped = (row_cells[k] == 2 || row_cells[k] == 3) && !row_empty[k] && !row_unclosed[k]
 
     if (first in seen_at) {
       violation("unique-identity", sprintf("duplicate first cell at line %d (first seen at line %d): %s", row_line[k], seen_at[first], first))
@@ -159,10 +205,13 @@ END {
       seen_at[first] = row_line[k]
     }
 
-    if (row_head[k] != "" && (row_head[k] in node_section) && node_section[row_head[k]] == "Abiertos" \
-        && index(row_text[k], "Segundo barrido post-F6") == 0 \
-        && (row_text[k] ~ /[Uu]nidad que/ || row_text[k] ~ /[Pp]róxima unidad/)) {
-      violation("orphan-owner", sprintf("row at line %d names a conditional owner without a named phase: %s", row_line[k], first))
+    if (shaped && row_head[k] != "" && (row_head[k] in node_section) && node_section[row_head[k]] == "Abiertos") {
+      low = tolower(row_text[k])
+      owned = 0
+      for (j = 1; j <= nform; j++) { if (has_word(low, form[j])) { owned = 1; break } }
+      if (!owned) {
+        violation("stale-owner", sprintf("row at line %d names no admitted owner form, so it points at a closed unit or at nobody: %s", row_line[k], first))
+      }
     }
 
     if (row_cells[k] != 2 && row_cells[k] != 3) {

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Self-test for verify-backlog.sh (AGENTS.md rule 11 bookkeeping).
 #
-# Why a harness exists at all: the verifier is a gate inside the required `ci`
-# check, so any edit to its awk program must be unable to silently lose a rule or
+# Why a harness exists at all: the verifier is the manual gate of AGENTS.md rule 11
+# (a human runs it before committing ledger rows; it is deliberately not a `ci`
+# step), so any edit to its awk program must be unable to silently lose a rule or
 # invent a violation. Each case below builds its ledger at runtime inside a
 # throwaway sandbox — never a committed fixture that could itself violate a rule —
 # and the suite never reads the real odd/tasks/backlog.md (a verifier that fails
@@ -29,8 +30,12 @@ cleanup() { rm -rf "$SANDBOX"; }
 trap cleanup EXIT
 
 # One fixture per case: rewrite the sandbox ledger from scratch, so no case
-# inherits the previous one's rows.
-fixture() { printf '%s\n' "$@" > "$CASE_FILE"; }
+# inherits the previous one's rows. Every ledger declares its admitted owner forms
+# first — rule 3 rejects one that does not — so each case tests its own rule instead
+# of that declaration gate; `bare_fixture` is the case that omits the declaration.
+OPEN_HEADER='> **Dueños admitidos en `## Abiertos`**: `Segundo barrido post-F6` · `Migración 13` · `F6` · `decisión del owner` · `decisión de producto`'
+fixture() { printf '%s\n' "$OPEN_HEADER" '' "$@" > "$CASE_FILE"; }
+bare_fixture() { printf '%s\n' "$@" > "$CASE_FILE"; }
 
 run_verifier() { bash "$VERIFIER" "$CASE_FILE" >"$OUT" 2>&1; }
 
@@ -78,8 +83,8 @@ fixture \
   '' \
   '| ID | Hallazgo | Dueño |' \
   '|---|---|---|' \
-  '| a | x | y |' \
-  '| b | z | w |'
+  '| a | x | Segundo barrido post-F6 |' \
+  '| b | z | Segundo barrido post-F6 |'
 check_rule "heading-count: a section declares one row more than it holds" \
   heading-count "## Abiertos declares 3 but its data rows count 2"
 
@@ -90,12 +95,23 @@ fixture \
   '' \
   '| ID | Hallazgo | Dueño |' \
   '|---|---|---|' \
-  '| dup | x | y |' \
-  '| dup | z | w |'
+  '| dup | x | Segundo barrido post-F6 |' \
+  '| dup | z | Segundo barrido post-F6 |'
 check_rule "unique-identity: the same id twice (no lineage distinguishes them)" \
-  unique-identity "duplicate first cell at line 6 (first seen at line 5): dup"
+  unique-identity "duplicate first cell at line 8 (first seen at line 7): dup"
 
-echo "== rule 3: a conditional owner with no named phase =="
+echo "== rule 3: an admitted owner, and a ledger that declares its forms =="
+
+# The class this rule exists for: a unit id of a phase that already closed. `T6`
+# names nothing anybody is obliged to run, so the row has an owner only on paper.
+fixture \
+  '## Abiertos (1)' \
+  '' \
+  '| ID | Hallazgo | Dueño |' \
+  '|---|---|---|' \
+  '| stale | x | **T6** — al abrir settings de staff |'
+check_rule "stale-owner: a task id from a closed phase is not an owner" \
+  stale-owner "row at line 7 names no admitted owner form, so it points at a closed unit or at nobody: stale"
 
 fixture \
   '## Abiertos (1)' \
@@ -103,8 +119,8 @@ fixture \
   '| ID | Hallazgo | Dueño |' \
   '|---|---|---|' \
   '| orphan | x | La unidad que toque el panel |'
-check_rule "orphan-owner: 'the unit that touches X' is not an owner" \
-  orphan-owner "row at line 5 names a conditional owner without a named phase: orphan"
+check_rule "stale-owner: 'the unit that touches X' is still not an owner" \
+  stale-owner "row at line 7 names no admitted owner form, so it points at a closed unit or at nobody: orphan"
 
 fixture \
   '## Abiertos (1)' \
@@ -112,7 +128,18 @@ fixture \
   '| ID | Hallazgo | Dueño |' \
   '|---|---|---|' \
   '| owned | x | Segundo barrido post-F6 — la unidad que toque el panel |'
-check_clean "orphan-owner: the same wording WITH a named phase passes"
+check_clean "stale-owner: the conditional wording WITH an admitted phase passes"
+
+# The forms live in the ledger, so a ledger that never declares them is rejected
+# before any row is judged: exactly one violation, not one per row.
+bare_fixture \
+  '## Abiertos (1)' \
+  '' \
+  '| ID | Hallazgo | Dueño |' \
+  '|---|---|---|' \
+  '| undeclared | x | Segundo barrido post-F6 |'
+check_rule "owner-forms-undeclared: the ledger never declares its admitted owners" \
+  owner-forms-undeclared "the ledger declares no admitted owner forms"
 
 echo "== rule 4: a row that lost or gained a column, or lost its edges =="
 
@@ -123,7 +150,7 @@ fixture \
   '|---|---|---|' \
   '| short |'
 check_rule "row-shape: a row left with a single cell" \
-  row-shape "row at line 5 has 1 cells, and every row in this ledger has two or three: short"
+  row-shape "row at line 7 has 1 cells, and every row in this ledger has two or three: short"
 
 fixture \
   '## Abiertos (1)' \
@@ -132,7 +159,7 @@ fixture \
   '|---|---|---|' \
   '| wide | a | b | extra |'
 check_rule "row-shape: a row with one column too many" \
-  row-shape "row at line 5 has 4 cells, and every row in this ledger has two or three: wide"
+  row-shape "row at line 7 has 4 cells, and every row in this ledger has two or three: wide"
 
 fixture \
   '## Abiertos (1)' \
@@ -141,7 +168,7 @@ fixture \
   '|---|---|---|' \
   '| hollow |  | y |'
 check_rule "row-shape: a cell that kept its separators but lost its content" \
-  row-shape "row at line 5 has an empty cell: hollow"
+  row-shape "row at line 7 has an empty cell: hollow"
 
 fixture \
   '## Abiertos (1)' \
@@ -150,7 +177,7 @@ fixture \
   '|---|---|---|' \
   '| unclosed | a | b'
 check_rule "row-shape: a row that lost its closing edge" \
-  row-shape "row at line 5 does not close with a trailing pipe: unclosed"
+  row-shape "row at line 7 does not close with a trailing pipe: unclosed"
 
 # The tolerated shape, pinned on purpose: a two-cell row in a three-column table
 # is the ledger's own convention (the second cell carries hallazgo and dueño
@@ -160,7 +187,7 @@ fixture \
   '' \
   '| ID | Hallazgo | Dueño |' \
   '|---|---|---|' \
-  '| merged | hallazgo y dueño en una sola celda |'
+  '| merged | hallazgo y dueño en una sola celda — Segundo barrido post-F6 |'
 check_clean "row-shape: two cells inside a three-column table is the ledger's convention"
 
 echo "== the ledger a naive checker would misread =="
@@ -173,8 +200,8 @@ fixture \
   '' \
   '| ID | Hallazgo | Dueño |' \
   '|---|---|---|' \
-  '| a | x | y |' \
-  '| b | z | w |' \
+  '| a | x | Segundo barrido post-F6 |' \
+  '| b | z | Segundo barrido post-F6 |' \
   '' \
   '## Cerrados (9)' \
   '' \
@@ -207,7 +234,7 @@ fixture \
   '' \
   '| ID | Hallazgo | Dueño |' \
   '|---|---|---|' \
-  '| a | x | y |' \
+  '| a | x | Segundo barrido post-F6 |' \
   '' \
   '## Cerrados (2)' \
   '' \
@@ -257,8 +284,8 @@ fixture \
   '' \
   '| ID | Hallazgo | Dueño |' \
   '|---|---|---|' \
-  '| dup | x | y |' \
-  '| dup | z | w |'
+  '| dup | x | Segundo barrido post-F6 |' \
+  '| dup | z | Segundo barrido post-F6 |'
 check_rule "the real verifier still bites after the meta cases" unique-identity
 
 printf '\n%d passed, %d failed\n' "$passes" "$fails"
