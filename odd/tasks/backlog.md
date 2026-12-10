@@ -69,7 +69,22 @@
 > **cada** fila de `Abiertos` nombre una de esas formas (`stale-owner`), así que un id de fase cerrada
 > sin fase nombrada es un `FAIL`, no un dueño.
 
-## Abiertos (47)
+> **Registro 2026-12-10 (advisories del review de T2, `review-67df0536dbc77f70`)**: los once hallazgos no bloqueantes
+> de ese review entran en el commit de T3 (regla 11: el review corre después de su propia unidad, así que
+> su registro va en la siguiente). **Dos** pasan a `Fixed`: los dos que la corrección de T2 ya había pagado
+> —el `--dry-run` con ruta no apta sale 0 e imprime el plan, con el caso
+> `unfit_destination_skips_the_service` como evidencia—, y se anotan por sus dos ids porque dos lentes los
+> reportaron. **Tres** pasan a `Aceptados` con la razón escrita: la plantilla de la unidad copiada dentro del
+> script, el mismo hecho desde otra lente, y la compuerta del servicio repetida entre el camino real y el
+> plan de `--dry-run`; las tres son el precio declarado de que el installer sea un archivo único que no
+> puede leer el repositorio ni escribir durante un dry-run. **Seis** quedan en `Abiertos` con dueño **`F6`**
+> —`cmp` e `id` sin declarar como requisito, un host con `systemctl` pero sin bus de usuario que sale con
+> error, el re-run que arranca un servicio parado a propósito, el upgrade que no reinicia y deja sirviendo el
+> binario viejo, las dos ramas de `loginctl` sin caso, y el fallo de linger que sale 0— porque son todos del
+> paso del servicio de T2 y ninguno cabe en una unidad que sólo agrega el agente de macOS. Conteos recontados
+> **por fila**, no leyendo el encabezado: `Abiertos 53`, `Aceptados 50`, `Cerrados 221 = 210 Fixed + 11 Obsolete`.
+
+## Abiertos (53)
 
 | R3-sentinel-order-asserted-not-proven | **Segundo barrido post-F6** — PRIMERO de la lista (decisión del owner 2026-12-09). La identidad del rechazo en `mapAccountConstraint` sale de lecturas de existencia, y el **orden** («owner gana sobre email, email sobre phone») está medido pero **no pineado por ningún test**. Si una versión del driver ordena distinto, una colisión de email durante el alta del Owner respondería «ya existe un owner» y el operador arreglaría el campo equivocado. Es un hueco de prueba que introdujo L5 al cambiar texto por orden: fix anotado, un test que fuerce dos constraints violadas a la vez y pina cuál gana |
 | R3-diagnostic-read-toctou | **Segundo barrido post-F6** — PRIMERO de la lista (decisión del owner 2026-12-09). Las lecturas de diagnóstico corren **después** del insert fallido: una fila que colisionaba al escribir puede borrarse antes de leer (el rechazo degrada a error interno) y una insertada en la ventana puede hacer match sin haber causado el fallo |
@@ -129,7 +144,14 @@
 | R3-timeout-overflow (review-5dcbced921c9f549) | **F6** — `--download-timeout` acepta un valor numérico mayor que el rango entero del shell: la comparación `[ "$2" -le 0 ]` falla y el guard se saltea, así que el valor gigante pasa a `curl --max-time`. Es cosmético (ningún operador escribe 20 dígitos) pero el guard está para rechazar, no para fallar de costado. Fix: validar por forma (sólo dígitos) y con un techo explícito antes de comparar, en el mismo unit que toque T1 |
 | R4-002 (review-5dcbced921c9f549) | **F6** — el techo por intento subió a 900 s y hay hasta 4 intentos por archivo, así que un host colgado puede stallar una descarga hasta 3600 s (dos archivos ⇒ ~2 h de peor caso). Sigue siendo mejor que la línea base —que no tenía techo alguno y colgaba para siempre—, pero el peor caso y el comando para bajarlo (`--download-timeout`) deben estar declarados en la documentación de instalación (T12), no descubiertos por el operador |
 
-## Aceptados (47)
+| R3-001 (review-67df0536dbc77f70) | El header del script promete que sólo hacen falta `curl`, `tar` y `sha256sum`/`shasum`, pero el paso del servicio usa además `cmp` (`rendered_unit_is_installed`, y T3 suma el mismo `cmp` para el plist) y `id`: en una imagen mínima el binario se instala y el paso del servicio se cae por una herramienta no declarada. La lista de requisitos se lee antes de instalar, así que es un contrato, no una nota | **F6** — la unidad que cierre la fase declara el juego completo en el header y en el `Requires` de `--help` (o resuelve el paso sin esas herramientas), y el caso que lo pinea corre el servicio con un PATH que sólo tenga lo declarado |
+| R3-002 (review-67df0536dbc77f70) | Un host con `systemctl` en PATH pero **sin bus de usuario** (contenedor sin systemd como PID 1, sesión sin logind) hace que `systemctl --user daemon-reload` falle y el installer **salga 1**, con la unidad ya escrita y el binario instalado: un problema del servicio tratado como error duro, que es justo lo que la política de degradación de T2 dice que no puede tumbar una instalación | **F6** — la unidad que revise la degradación del paso systemd trata la negativa de `systemctl --user` como servicio saltado con la razón (igual que un `systemctl` ausente) y lo pinea con un stub que falla |
+| R3-003 (review-67df0536dbc77f70) | El re-run ejecuta siempre `systemctl --user enable --now`, así que un servicio que el operador había **parado a propósito** vuelve a arrancar en la siguiente corrida aunque la unidad sea idéntica: el paso no distingue «habilitado» de «corriendo» | **F6** — la unidad que cierre T2 decide el contrato (no tocar un servicio parado, o arrancarlo y decirlo) y lo pinea con un stub que registra el estado que encontró |
+| R4-003 (review-67df0536dbc77f70) | Un **upgrade** no reinicia el servicio: `enable --now` sobre una unidad que ya está activa no la reinicia, así que después de instalar la versión nueva el host sigue sirviendo el binario **viejo** hasta que alguien corra `systemctl --user restart`. No es un borde: es el camino normal de actualización de la fase | **F6** — la unidad que cierre T2 agrega el reinicio cuando el binario cambió, y pinea con el log del stub que el reinicio ocurre en el upgrade y **no** en el re-run idéntico |
+| R3-005 (review-67df0536dbc77f70) | Las dos ramas de `loginctl` que no son el camino feliz —`loginctl` ausente y `enable-linger` rechazado— **no tienen caso**: son warnings que nadie pina, así que un cambio que los convierta en error duro (o los borre) pasa la suite entera | **F6** — la unidad que agregue los dos casos (PATH sin `loginctl` y stub que falla) y afirme el warning, el exit 0 y la frase que le dice al operador qué correr |
+| R1-linger-nonfailure (review-67df0536dbc77f70) | Si `loginctl enable-linger` falla, el installer imprime un warning y **sale 0**: el servicio queda habilitado pero muere en el logout, así que el exit code dice éxito mientras el estado entregado es un host que sólo responde mientras hay sesión. La política de best-effort lo cubre, pero el operador no puede distinguirlo de un éxito completo | **F6** — la unidad que cierre T2 decide si ese fallo se refleja en una línea final de estado (sin mover el exit) o en un exit propio, y lo escribe en la nota de la tarea |
+
+## Aceptados (50)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
@@ -182,10 +204,13 @@
 | R1-selfdeclared-owner-list (review-8f329ebb30c70232) | El guard nuevo lee su lista de dueños admitidos del mismo ledger que valida, así que un autor puede admitir cualquier forma —incluso un task id de una fase cerrada— editando la línea de declaración en vez de arreglar la fila: la herramienta obliga consistencia con la declaración, no corrección de la declaración | **Aceptado por diseño** — es el precio de que la lista no pueda derivar de la fase que exige, y el blind spot está declarado en el encabezado del script (regla 3). El control es humano: la declaración se lee en el diff de cada cambio al ledger. Endurecerlo exigiría un registro de fases abiertas y cerradas fuera del ledger, otra fuente de verdad que mantener |
 
 | R2-test-sha256-of-duplication (review-23a82386c0a01136) | **Aceptado por diseño** — el installer es un archivo único (`bash install.sh`), así que no puede importar un helper del repo sin depender de su propia ruta o de un segundo archivo descargado; la copia del digest en el test es deliberada y ahora está declarada en el header para que el próximo lector no intente unificarla. Nota de la misma unidad: los HTTP no-2xx **no** se reintentan a propósito (5xx incluido) —el status es la evidencia accionable y reintentar un 404/403 hace esperar 6 s por una respuesta que ya explicó el problema—, y el conjunto de clases transitorias queda escrito en `download_is_transient` por si el owner quiere ampliarlo |
+| R2-dup-unit-template (review-67df0536dbc77f70) | El texto de la unidad vive dos veces: `scripts/crm-ai-business.service` y el heredoc de `render_unit` (y T3 repite el patrón con `scripts/crm-ai-business.plist` y `render_plist`) | **Aceptado por diseño** — `install.sh` se descarga y se corre solo, así que no puede leer el repositorio, que es la misma razón por la que `sha256_of` está duplicado. El control es un caso por plantilla (`unit_matches_the_versioned_template`, `launchd_plist_matches_the_versioned_template`) que diffea los bytes y falla si la copia inline deriva. Unificar exigiría publicar un segundo archivo junto al installer |
+| R1-unit-template-copy (review-67df0536dbc77f70) | La plantilla versionada se **copió dentro** del script en vez de generarse desde ella | **Aceptado por diseño** — la copia es el contrato: lo que se instala sale del texto que el test diffea contra el archivo versionado, así que la duplicación está pineada y no puede derivar en silencio. Generar el heredoc desde el repo en tiempo de build exigiría un paso de build del installer que hoy no existe y rompería la propiedad de «un archivo que se descarga y se corre» |
+| R2-dup-service-gate (review-67df0536dbc77f70) | La compuerta del servicio aparece dos veces: el camino real (`install_service` y el instalador por plataforma) y el plan de `--dry-run` (`report_service_dry_run`) repiten las mismas condiciones y rótulos de estado | **Aceptado por diseño** — el dry-run no puede llamar al camino real ni con una bandera: cualquier rama de escritura que sobreviviera a la bandera sería un dry-run capaz de escribir, que es el defecto que el modo existe para no tener. La duplicación queda acotada a condiciones de una línea y rótulos, y los casos de dry-run de las dos plataformas pinean que no se escribe ni se invoca nada |
 
-## Cerrados (219)
+## Cerrados (221)
 
-### Fixed (208)
+### Fixed (210)
 
 | ID | Evidencia |
 |---|---|
@@ -399,6 +424,8 @@
 | R2-download-error-retry-wording (review-23a82386c0a01136) | **Fixed (T1c)** — cubierto por lo anterior: no quedó ningún conteo de reintentos hardcodeado en el texto de negativa |
 | R4-002 (review-23a82386c0a01136) | **Fixed (T1c)** — cada intento imprime su línea y cada espera anuncia el siguiente (`attempt 1/4 to <url>`, `retrying in 2s: attempt 2/4 to <url>`), así que el operador no mira veinte minutos de silencio |
 | R4-001 (review-23a82386c0a01136) | **Fixed (T1c)** — el techo es **por intento**, subió a 900 s por defecto y es configurable con `--download-timeout <s>` (validado: entero > 0; `--dry-run` imprime los límites de red). El mensaje de timeout nombra el valor usado: `download_timeout_failure_names_the_ceiling` |
+| R1-dryrun-path-refusal (review-67df0536dbc77f70) | **Fixed (T2, `835715c`)** — el `--dry-run` con una ruta no apta sale **0** e imprime el plan: `resolve_service_paths` deja la razón en `SERVICE_SKIP_REASON` y `report_service_dry_run` la muestra como `service: skipped: … (a real run installs the binary and exits 0)` **antes** de cualquier rama de plataforma, sin escribir ni invocar nada. La asimetría que el review marcó —el run real degradaba a 0 y el dry-run, que no escribe nada, salía con error— ya no existe, porque el mismo motivo alimenta las dos mitades. Pineado por `unfit_destination_skips_the_service`, que corre el dry-run **y** el run real sobre el mismo destino y exige 0 en los dos |
+| R3-004 (review-67df0536dbc77f70) | **Fixed (T2, `835715c`)** — la misma corrección vista por la otra lente: la primera mitad de `unfit_destination_skips_the_service` es el dry-run, y afirma el destino en el plan, `service: skipped` con la razón (`contains whitespace`), exit 0, el directorio de instalación sin crear, nada bajo `~/.config` y el log de servicio vacío |
 
 ### Obsolete (11)
 

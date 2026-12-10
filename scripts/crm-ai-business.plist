@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+	User-level launchd agent for the CRM-AI-Business MCP server (F6 T3,
+	odd/tasks/install-release.md · S5, S14). This file is both the versioned
+	template of record and, once rendered, what a default install writes:
+	scripts/install.sh carries these same lines inline (it is fetched and run on its
+	own, so it cannot read the repository) and renders them with the paths and the
+	environment it resolved, and scripts/install_test.sh substitutes the placeholder
+	below and asserts the two are byte-identical. That diff is what keeps the
+	embedded copy from drifting.
+
+	Every path here is absolute: launchd expands nothing, so there is no equivalent
+	of systemd's %h. The repository copy writes the home as __HOME__ (install.sh
+	substitutes it and never writes the placeholder itself) so that no real home
+	directory is committed; a rendered copy holds the real paths.
+
+	Install it as a LaunchAgent of the user, never as a LaunchDaemon and never with
+	sudo:
+	  mkdir -p ~/Library/LaunchAgents ~/Library/Logs/crm-ai-business
+	  cp crm-ai-business.plist ~/Library/LaunchAgents/com.crm-ai-business.server.plist
+	  launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.crm-ai-business.server.plist
+
+	launchd has NO EnvironmentFile. install.sh reads the operator's environment file
+	(~/.config/crm-ai-business/env) when it renders this plist and bakes every live
+	assignment into EnvironmentVariables, so launchd never rereads that file: after
+	editing the env, re-run the installer with the force flag to re-render this
+	plist, or the agent keeps serving with the old values.
+
+	Why these keys:
+	  ProgramArguments     the installed binary as one absolute path: no shell, no
+	                       expansion, so no character of the path is reinterpreted.
+	  RunAtLoad            start the agent whenever it is loaded, i.e. at login.
+	  KeepAlive              SuccessfulExit false is the analogue of systemd's
+	                       Restart=on-failure: the product is fail-closed on invalid
+	                       or missing config, so a refusal to start is an exit to
+	                       retry, while a clean exit is not restarted.
+	  ThrottleInterval     5s between restarts, the analogue of RestartSec=5: a
+	                       bounded cadence, never a hot loop.
+	  StandardOutPath / StandardErrorPath
+	                       the agent has no terminal and both listeners are
+	                       loopback-only (127.0.0.1:3001 MCP, :3002 panel), so these
+	                       two files are its only log. The directory has to exist
+	                       before the agent starts; install.sh creates it.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.crm-ai-business.server</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__HOME__/.local/bin/crm-ai-business</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>StandardOutPath</key>
+	<string>__HOME__/Library/Logs/crm-ai-business/crm-ai-business.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/Library/Logs/crm-ai-business/crm-ai-business.err.log</string>
+</dict>
+</plist>

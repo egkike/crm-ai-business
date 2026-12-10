@@ -3,9 +3,9 @@
 # crm-ai-business installer — base unit (F6 T1, odd/tasks/install-release.md).
 #
 # It downloads ONE pinned release of the product, verifies it against that
-# release's SHA256 checksums, installs the binary and — on Linux — installs and
-# enables the USER-level systemd unit (T2). It never uses root. Still out of this
-# unit: the macOS launchd unit (T3), the interactive wizard (T4), the optional
+# release's SHA256 checksums, installs the binary and installs the USER-level
+# service without root: the systemd unit on Linux (T2) and the launchd agent on
+# macOS (T3). Still out of this unit: the interactive wizard (T4), the optional
 # Hermes skill step (T5) and the uninstall (T6). The installer NEVER runs the two
 # manual bootstrap steps of S11 (`crm-ai-business setup --create-owner` and
 # `setup --timezone`).
@@ -47,23 +47,33 @@
 #     ${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/${PROG_NAME}.service and the
 #     environment file in ${XDG_CONFIG_HOME:-$HOME/.config}/${PROG_NAME}/env (mode
 #     600, created ONLY when missing — the operator owns it from then on). Nothing
-#     is ever written to /etc on any path.
+#     is ever written to /etc on any path. On macOS the agent lands in
+#     ${HOME}/Library/LaunchAgents/${LAUNCHD_LABEL}.plist, its logs in
+#     ${HOME}/Library/Logs/${PROG_NAME}/, and the same environment file is baked
+#     into the plist: launchd has NO EnvironmentFile and rereads nothing, so after
+#     editing the env the operator must re-render the plist (reinstall with
+#     --force) or the agent keeps the old values. Nothing is ever written to
+#     /Library on any path.
 #   - The binary is the contract; the service is BEST-EFFORT. A host without
-#     systemctl, or a destination systemd cannot carry verbatim (whitespace,
-#     quotes, $, %, backslash), installs the binary, skips the service with one
-#     warning that names the reason and --no-service, and exits 0. Download,
-#     checksum, platform and unwritable-destination failures stay hard refusals.
-#   - Idempotent, never silently destructive: a unit identical to the one this
-#     installer writes is left untouched and the enable steps just run again; a
-#     unit that DIFFERS is never overwritten without --force.
+#     systemctl (Linux) or launchctl (macOS), a destination the service cannot
+#     carry verbatim (whitespace, quotes, $, %, backslash for systemd; a control
+#     character for a plist), an unwritable unit or LaunchAgents directory:
+#     every one of those installs the binary, skips the service with one warning
+#     that names the reason and --no-service, and exits 0. Download, checksum,
+#     platform and unwritable-destination failures stay hard refusals.
+#   - Idempotent, never silently destructive: a unit or agent identical to the one
+#     this installer writes is left untouched and not reloaded; one that DIFFERS is
+#     never overwritten without --force (on macOS a changed env file also makes the
+#     plist differ, because the values live inside it).
 #   - The rendered unit is validated with `systemd-analyze verify` when that tool
 #     exists (one line says it was skipped when it does not), and a rejected unit
-#     is neither written nor enabled.
-#   - scripts/crm-ai-business.service is the versioned template of record. This
-#     script carries the same lines inline because it is fetched and run on its
-#     own and cannot read the repository; scripts/install_test.sh asserts the
-#     rendered default is byte-identical to that file, so the copy cannot drift
-#     unnoticed.
+#     is neither written nor enabled. launchd ships no unit verifier, so the plist
+#     path writes and loads only.
+#   - scripts/crm-ai-business.service and scripts/crm-ai-business.plist are the
+#     versioned templates of record. This script carries the same lines inline
+#     because it is fetched and run on its own and cannot read the repository;
+#     scripts/install_test.sh asserts the rendered default is byte-identical to
+#     each file, so neither copy can drift unnoticed.
 #   - No guessing: without an explicit version (`--version <v>` or $VERSION) the
 #     script aborts; it never resolves "latest".
 #   - Only `curl`, `tar` and `sha256sum` (or macOS `shasum -a 256`) are required,
@@ -82,6 +92,10 @@ set -euo pipefail
 
 readonly PROG_NAME="crm-ai-business"
 readonly UNIT_NAME="${PROG_NAME}.service"
+# The launchd label is also the plist file name; `com.` + the product + the role,
+# because a LaunchAgent label must be globally unique per user.
+readonly LAUNCHD_LABEL="com.${PROG_NAME}.server"
+readonly PLIST_NAME="${LAUNCHD_LABEL}.plist"
 readonly REPO_SLUG="egkike/crm-ai-business"
 readonly RELEASE_BASE_URL="https://github.com/${REPO_SLUG}/releases/download"
 readonly SUPPORTED_PLATFORMS="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64"
@@ -116,28 +130,50 @@ VERSION="${VERSION:-}"
 INSTALL_DIR=""
 DRY_RUN=0
 PATH_HINT=1
-# The user-level service is installed by default on Linux; --no-service skips it.
+# The user-level service is installed by default on both platforms (systemd on
+# Linux, launchd on macOS); --no-service skips it.
 SERVICE=1
-# --force replaces an existing unit that differs from the one this installer writes.
+# --force replaces an existing unit or agent that differs from the one this
+# installer writes.
 FORCE=0
 # 1 when the installed binary already reports the requested version (nothing to
 # download), set by report_existing.
 BINARY_CURRENT=0
-# Service paths, resolved by resolve_service_paths; empty on macOS or with
-# --no-service.
+# Service paths, resolved by resolve_service_paths; empty on the platform that
+# did not claim them or with --no-service. UNIT_* is the Linux systemd unit,
+# PLIST_*/LOG_* the macOS launchd agent; ENV_* is shared by both (the same file).
 UNIT_DIR=""
 UNIT_PATH=""
 ENV_DIR=""
 ENV_PATH=""
 UNIT_EXEC_START=""
 UNIT_ENV_FILE=""
-# Why this run skips the service (a destination systemd cannot carry verbatim).
-# Empty when the service is installed; non-empty is a warning, never a refusal:
-# the binary is the contract.
+PLIST_DIR=""
+PLIST_PATH=""
+LOG_DIR=""
+OUT_LOG_PATH=""
+ERR_LOG_PATH=""
+# The plist's EnvironmentVariables block, rendered from the operator's env file
+# (launchd cannot read one), plus why that file could not be carried and how many
+# live assignments it holds.
+PLIST_ENV_BLOCK=""
+ENV_READ_PROBLEM=""
+ENV_ASSIGNMENT_COUNT=0
+# Why this run skips the service (a destination the service cannot carry verbatim,
+# an unwritable unit directory, a control character in a plist path). Empty when
+# the service is installed; non-empty is a warning, never a refusal: the binary is
+# the contract.
 SERVICE_SKIP_REASON=""
 # Scratch and partial-write state, so the EXIT trap can clean up a failed run.
 UNIT_SCRATCH=""
 PARTIAL_UNIT=""
+# The same for the plist, which is rendered in its own scratch directory. The copy
+# of the agent this run replaces and why the last load failed are kept too: a load
+# that fails over a replaced agent rolls that copy back instead of dying.
+PLIST_SCRATCH=""
+PARTIAL_PLIST=""
+PLIST_BACKUP=""
+LOAD_FAILURE=""
 # Per-attempt transfer ceiling; --download-timeout overrides it per run.
 DOWNLOAD_TIMEOUT="${DEFAULT_DOWNLOAD_TIMEOUT}"
 
@@ -146,8 +182,9 @@ usage() {
 ${PROG_NAME} installer
 
 Downloads one pinned release of ${PROG_NAME}, verifies its SHA256 checksum and
-installs the binary. On Linux it also installs and enables the user-level systemd
-unit (never root). It never uses sudo and never guesses a version.
+installs the binary. It also installs the user-level service without root: the
+systemd unit on Linux, the launchd agent on macOS. It never uses sudo and never
+guesses a version.
 
 Usage: bash install.sh --version <v> [options]
 
@@ -161,15 +198,20 @@ Options:
                       transient failure is retried up to 3 times, so a full
                       download can take up to 4 x this value; raise it on a slow
                       link instead of editing this script.
-  --no-service        install the binary only: do not write, enable or linger the
-                      user-level systemd unit (Linux). The unit would otherwise
-                      land in \$XDG_CONFIG_HOME/systemd/user (default
-                      \$HOME/.config/systemd/user) with its environment file in
-                      \$XDG_CONFIG_HOME/${PROG_NAME}/env.
-  --force             replace an existing unit that differs from the one this
-                      installer writes. The environment file is NEVER replaced.
+  --no-service        install the binary only: do not write, enable or load the
+                      user-level service. On Linux that is the systemd unit in
+                      \$XDG_CONFIG_HOME/systemd/user (default
+                      \$HOME/.config/systemd/user); on macOS it is the launch
+                      agent in \$HOME/Library/LaunchAgents, with its logs in
+                      \$HOME/Library/Logs/${PROG_NAME}. Both use the environment
+                      file \$XDG_CONFIG_HOME/${PROG_NAME}/env.
+  --force             replace an existing unit or agent that differs from the one
+                      this installer writes; on macOS that is also how a changed
+                      environment file is re-rendered into the plist. The
+                      environment file is NEVER replaced.
   --dry-run           print every action and its destination; downloads and
-                      writes nothing and runs no systemctl/loginctl command
+                      writes nothing and runs no systemctl/loginctl/launchctl
+                      command
   --no-path-hint      do not print the PATH instructions after installing
   --help, -h          show this help and exit 0
 
@@ -202,8 +244,17 @@ cleanup() {
 	if [ -n "$PARTIAL_UNIT" ] && [ -e "$PARTIAL_UNIT" ]; then
 		rm -f "$PARTIAL_UNIT" 2>/dev/null || true
 	fi
+	if [ -n "$PARTIAL_PLIST" ] && [ -e "$PARTIAL_PLIST" ]; then
+		rm -f "$PARTIAL_PLIST" 2>/dev/null || true
+	fi
+	if [ -n "$PLIST_BACKUP" ] && [ -e "$PLIST_BACKUP" ]; then
+		rm -f "$PLIST_BACKUP" 2>/dev/null || true
+	fi
 	if [ -n "$UNIT_SCRATCH" ] && [ -d "$UNIT_SCRATCH" ]; then
 		rm -rf "$UNIT_SCRATCH" 2>/dev/null || true
+	fi
+	if [ -n "$PLIST_SCRATCH" ] && [ -d "$PLIST_SCRATCH" ]; then
+		rm -rf "$PLIST_SCRATCH" 2>/dev/null || true
 	fi
 	if [ -n "$TMPDIR_WORK" ] && [ -d "$TMPDIR_WORK" ]; then
 		rm -rf "$TMPDIR_WORK" 2>/dev/null || true
@@ -389,11 +440,28 @@ require_commands() {
 	fi
 }
 
+# nearest_existing_dir prints the closest ancestor of a path that exists today.
+# It is what decides whether a destination that is not there YET can be created:
+# the nearest existing directory is the one that has to be writable, and walking
+# up from it never leaves the user's own tree.
+nearest_existing_dir() {
+	local probe="$1" parent=""
+
+	while [ ! -d "$probe" ]; do
+		parent="$(dirname "$probe")"
+		if [ "$parent" = "$probe" ]; then
+			break
+		fi
+		probe="$parent"
+	done
+	printf '%s\n' "$probe"
+}
+
 # require_writable_install_dir refuses early — before any download — when the
 # destination cannot be written, instead of failing after the transfer. It never
 # escalates: no sudo, no writes outside the user's own tree.
 require_writable_install_dir() {
-	local probe="$INSTALL_DIR"
+	local probe=""
 
 	if [ -d "$INSTALL_DIR" ]; then
 		if [ ! -w "$INSTALL_DIR" ]; then
@@ -404,14 +472,7 @@ require_writable_install_dir() {
 
 	# The directory does not exist yet: the nearest existing ancestor decides
 	# whether creating it is possible at all.
-	while [ ! -d "$probe" ]; do
-		local parent
-		parent="$(dirname "$probe")"
-		if [ "$parent" = "$probe" ]; then
-			break
-		fi
-		probe="$parent"
-	done
+	probe="$(nearest_existing_dir "$INSTALL_DIR")"
 	if [ ! -d "$probe" ] || [ ! -w "$probe" ]; then
 		die "install directory cannot be created: ${INSTALL_DIR} (nearest existing path ${probe} is not writable; pass --install-dir <dir>; this installer never uses sudo)"
 	fi
@@ -742,17 +803,25 @@ unit_path_problem() {
 	esac
 }
 
-# resolve_service_paths computes the unit and environment-file locations. On
-# macOS there is no systemd, so nothing is resolved (the launchd unit is T3).
+# resolve_service_paths computes the service and environment-file locations for
+# the platform at hand: the systemd unit on Linux, the launchd agent on macOS. The
+# environment file is the same one on both, because it is the operator's, not the
+# service manager's.
 resolve_service_paths() {
-	local config="" problem=""
-
-	if [ "$SERVICE" -eq 0 ] || [ "$PLATFORM_OS" != "linux" ]; then
+	if [ "$SERVICE" -eq 0 ]; then
 		return 0
 	fi
 	if [ -z "${HOME:-}" ]; then
-		die "HOME is not set: the user service derives the unit and environment paths from it (pass --no-service to install the binary only)"
+		die "HOME is not set: the user service derives its paths from it (pass --no-service to install the binary only)"
 	fi
+	case "$PLATFORM_OS" in
+	linux) resolve_systemd_paths ;;
+	darwin) resolve_launchd_paths ;;
+	esac
+}
+
+resolve_systemd_paths() {
+	local config="" problem=""
 
 	config="$(config_home)"
 	UNIT_DIR="${config}/systemd/user"
@@ -773,6 +842,37 @@ resolve_service_paths() {
 	fi
 	UNIT_EXEC_START="$(systemd_path "$TARGET")"
 	UNIT_ENV_FILE="$(systemd_path "$ENV_PATH")"
+}
+
+# resolve_launchd_paths computes the LaunchAgent, its log files and the shared
+# environment file. The agent NEVER goes to /Library: a LaunchAgent belongs to the
+# user who runs it, and installing a LaunchDaemon would need root (RF21 forbids
+# it). The env file stays where T2 put it, under the XDG configuration base, so a
+# user who moves between platforms keeps one file.
+resolve_launchd_paths() {
+	local config="" problem=""
+
+	config="$(config_home)"
+	PLIST_DIR="${HOME}/Library/LaunchAgents"
+	PLIST_PATH="${PLIST_DIR}/${PLIST_NAME}"
+	LOG_DIR="${HOME}/Library/Logs/${PROG_NAME}"
+	OUT_LOG_PATH="${LOG_DIR}/${PROG_NAME}.out.log"
+	ERR_LOG_PATH="${LOG_DIR}/${PROG_NAME}.err.log"
+	ENV_DIR="${config}/${PROG_NAME}"
+	ENV_PATH="${ENV_DIR}/env"
+
+	# Same rule as the unit: a path a plist cannot carry is a skipped service, never
+	# a failed installation.
+	problem="$(plist_path_problem "installed binary" "$TARGET")"
+	if [ -z "$problem" ]; then
+		problem="$(plist_path_problem "environment file" "$ENV_PATH")"
+	fi
+	if [ -z "$problem" ]; then
+		problem="$(plist_path_problem "log directory" "$LOG_DIR")"
+	fi
+	if [ -n "$problem" ]; then
+		SERVICE_SKIP_REASON="$problem"
+	fi
 }
 
 # render_unit prints the unit. Keep it byte-identical to
@@ -833,10 +933,37 @@ EOF
 # with these defaults, and an uncommented value it cannot parse makes it refuse to
 # start (fail-closed configuration). The DB path is the XDG default the binary
 # computes, written out so the operator sees where the data lives.
+#
+# The header differs per platform because the way a change reaches the service
+# does: systemd rereads the file on every start, while launchd never sees it — the
+# installer bakes its live assignments into the plist. Telling a macOS operator to
+# run `systemctl --user restart` would be a recipe that cannot work.
 env_template() {
 	local data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
-
-	cat <<EOF
+	case "$PLATFORM_OS" in
+	darwin)
+		cat <<EOF
+# Environment for the ${PROG_NAME} service (F6 T3). launchd has NO
+# EnvironmentFile: install.sh reads this file when it renders
+# ~/Library/LaunchAgents/${PLIST_NAME}, so every live assignment below is copied
+# into the plist at install time and launchd never rereads this file. After a
+# change, re-run the installer with --force to re-render the plist, or the agent
+# keeps serving with the old values.
+#
+# Written ONCE, mode 600, by install.sh: it is never overwritten, so your values
+# survive every upgrade. Every line below is commented out on purpose — the
+# product already uses these defaults, and an unparseable value makes it refuse
+# to start (fail-closed configuration).
+#
+# MCP_DB_PATH=${data_home}/${PROG_NAME}/crm.db
+# MCP_PORT=3001
+# PANEL_PORT=3002
+# MCP_SCHEDULER_TICK=60s
+# MCP_REGISTRATION_RATE_LIMIT=10
+EOF
+		;;
+	*)
+		cat <<EOF
 # Environment for the ${PROG_NAME} user service (F6 T2). Read by systemd when
 # the unit starts: run 'systemctl --user restart ${UNIT_NAME}' after a change.
 #
@@ -851,6 +978,8 @@ env_template() {
 # MCP_SCHEDULER_TICK=60s
 # MCP_REGISTRATION_RATE_LIMIT=10
 EOF
+		;;
+	esac
 }
 
 # rendered_unit_is_installed reports whether the unit on disk is byte-identical to
@@ -1018,11 +1147,465 @@ install_systemd_user_service() {
 	enable_linger
 }
 
-# install_service is the single dispatch point: the macOS launchd unit belongs to
-# T3, so this run says what it did not do instead of pretending.
+# --- user-level launchd agent (macOS, T3) -----------------------------------
+#
+# S14 makes macOS a real deliverable, and on macOS the user-level service is a
+# LaunchAgent: ${HOME}/Library/LaunchAgents, never /Library/LaunchDaemons and never
+# sudo. launchd differs from systemd in three ways this section has to answer:
+#   - no EnvironmentFile. The installer reads the operator's environment file when
+#     it renders the plist and bakes every live assignment into it, so launchd
+#     never rereads that file: after editing the env the operator has to re-render
+#     the plist (re-run the installer with --force) or the agent keeps the old
+#     values. That is the documented cost of the missing feature, not an oversight.
+#   - no unit verifier. launchd ships nothing like `systemd-analyze verify`, so the
+#     plist is written and loaded, and a refused load is reported with the command
+#     that shows the agent's own diagnostics.
+#   - absolute paths only. There is no `%h`, so ProgramArguments carries the
+#     resolved path and the versioned template writes the home as __HOME__, which
+#     scripts/install_test.sh substitutes before diffing the two.
+# The service is best-effort here exactly as it is on Linux: no launchctl, an
+# unwritable LaunchAgents or log directory, or a path a plist cannot carry installs
+# the binary, skips the agent with one warning and exits 0.
+
+# xml_escape prints a value safe to place inside a plist <string>. Only the three
+# XML metacharacters are escaped: quotes need no escaping in element content, and
+# everything else (spaces, %, $, backslash) is an ordinary character to launchd,
+# which expands nothing.
+xml_escape() {
+	# bash 5.2 and later substitute the MATCHED text for a bare `&` inside a
+	# substitution replacement; bash 3.2 (which macOS ships) does not. Turning the
+	# option off gives one behaviour on both, which matters here because every
+	# replacement below starts with an ampersand.
+	shopt -u patsub_replacement 2>/dev/null || true
+	local value="$1"
+
+	value="${value//&/&amp;}"
+	value="${value//</&lt;}"
+	value="${value//>/&gt;}"
+	printf '%s\n' "$value"
+}
+
+# plist_path_problem prints why a plist cannot carry a path, or nothing when it
+# can. `&`, `<` and `>` are escaped by xml_escape and whitespace, quotes, `%` and
+# `$` are ordinary characters to launchd, so the only values left are control
+# characters: XML 1.0 forbids most of them and a newline inside a path would make
+# the plist unreadable instead of starting the wrong command. The message names the
+# role and never the value, because printing a control character would split the
+# one-line warning it lives in.
+plist_path_problem() {
+	local label="$1" path="$2"
+
+	case "$path" in
+	*[[:cntrl:]]*)
+		printf 'the %s path contains a control character a plist cannot carry' "$label"
+		;;
+	esac
+}
+
+# read_env_assignments turns the operator's environment file into the plist's
+# EnvironmentVariables block: launchd has no EnvironmentFile, so the values are
+# copied in at install time. Sets PLIST_ENV_BLOCK (the rendered lines, empty when
+# the file holds no live assignment), ENV_ASSIGNMENT_COUNT, and ENV_READ_PROBLEM —
+# a non-empty problem means the file cannot be carried and the caller degrades.
+#
+# Only whole `KEY=value` lines are live: blanks and `#` comments are skipped and a
+# value is taken verbatim (no quote stripping, no shell expansion, so the agent
+# receives the bytes that are written). A file that cannot be carried whole — a
+# line that is not an assignment, an invalid name, a key assigned twice, a control
+# character — is refused instead of half-read, because half of an environment is a
+# different configuration from the one the operator wrote.
+read_env_assignments() {
+	local line="" trimmed="" key="" value="" lineno=0 seen=""
+
+	PLIST_ENV_BLOCK=""
+	ENV_READ_PROBLEM=""
+	ENV_ASSIGNMENT_COUNT=0
+	if [ ! -f "$ENV_PATH" ]; then
+		return 0
+	fi
+
+	while IFS= read -r line || [ -n "$line" ]; do
+		lineno=$((lineno + 1))
+		trimmed="$line"
+		while :; do
+			case "$trimmed" in
+			[[:blank:]]*) trimmed="${trimmed#?}" ;;
+			*) break ;;
+			esac
+		done
+		case "$trimmed" in
+		'' | '#'*) continue ;;
+		esac
+		case "$trimmed" in
+		*=*) ;;
+		*)
+			ENV_READ_PROBLEM="the environment file line ${lineno} is not a KEY=value assignment"
+			return 0
+			;;
+		esac
+		key="${trimmed%%=*}"
+		value="${trimmed#*=}"
+		case "$key" in
+		'' | [0-9]* | *[!A-Za-z0-9_]*)
+			ENV_READ_PROBLEM="the environment file line ${lineno} does not name a valid variable"
+			return 0
+			;;
+		esac
+		case "$seen" in
+		*"|${key}|"*)
+			ENV_READ_PROBLEM="the environment file assigns ${key} more than once (line ${lineno}), and a plist dictionary holds one value per key"
+			return 0
+			;;
+		esac
+		case "${key}${value}" in
+		*[[:cntrl:]]*)
+			ENV_READ_PROBLEM="the environment file assigns ${key} a value containing a control character a plist cannot carry"
+			return 0
+			;;
+		esac
+		seen="${seen}|${key}|"
+		PLIST_ENV_BLOCK="${PLIST_ENV_BLOCK}		<key>$(xml_escape "$key")</key>
+		<string>$(xml_escape "$value")</string>
+"
+		ENV_ASSIGNMENT_COUNT=$((ENV_ASSIGNMENT_COUNT + 1))
+	done <"$ENV_PATH"
+}
+
+# render_env_section prints the EnvironmentVariables dictionary, or nothing when the
+# env file holds no live assignment: an operator who never edited it keeps the same
+# plist the versioned template holds, which is what the template-diff case asserts
+# (and why the section is last in the dictionary — an empty print must not leave a
+# blank line behind).
+render_env_section() {
+	if [ -z "$PLIST_ENV_BLOCK" ]; then
+		return 0
+	fi
+	printf '\t<key>EnvironmentVariables</key>\n\t<dict>\n'
+	printf '%s' "$PLIST_ENV_BLOCK"
+	printf '\t</dict>\n'
+}
+
+# render_plist prints the agent. Keep it byte-identical to
+# scripts/crm-ai-business.plist rendered with the default paths and an untouched
+# env file: the test suite diffs the two so the embedded copy cannot drift from the
+# versioned template. It refreshes PLIST_ENV_BLOCK from the env file first, so no
+# caller can render stale values.
+render_plist() {
+	read_env_assignments
+	cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+	User-level launchd agent for the CRM-AI-Business MCP server (F6 T3,
+	odd/tasks/install-release.md · S5, S14). This file is both the versioned
+	template of record and, once rendered, what a default install writes:
+	scripts/install.sh carries these same lines inline (it is fetched and run on its
+	own, so it cannot read the repository) and renders them with the paths and the
+	environment it resolved, and scripts/install_test.sh substitutes the placeholder
+	below and asserts the two are byte-identical. That diff is what keeps the
+	embedded copy from drifting.
+
+	Every path here is absolute: launchd expands nothing, so there is no equivalent
+	of systemd's %h. The repository copy writes the home as __HOME__ (install.sh
+	substitutes it and never writes the placeholder itself) so that no real home
+	directory is committed; a rendered copy holds the real paths.
+
+	Install it as a LaunchAgent of the user, never as a LaunchDaemon and never with
+	sudo:
+	  mkdir -p ~/Library/LaunchAgents ~/Library/Logs/crm-ai-business
+	  cp crm-ai-business.plist ~/Library/LaunchAgents/com.crm-ai-business.server.plist
+	  launchctl bootstrap gui/\$UID ~/Library/LaunchAgents/com.crm-ai-business.server.plist
+
+	launchd has NO EnvironmentFile. install.sh reads the operator's environment file
+	(~/.config/crm-ai-business/env) when it renders this plist and bakes every live
+	assignment into EnvironmentVariables, so launchd never rereads that file: after
+	editing the env, re-run the installer with the force flag to re-render this
+	plist, or the agent keeps serving with the old values.
+
+	Why these keys:
+	  ProgramArguments     the installed binary as one absolute path: no shell, no
+	                       expansion, so no character of the path is reinterpreted.
+	  RunAtLoad            start the agent whenever it is loaded, i.e. at login.
+	  KeepAlive              SuccessfulExit false is the analogue of systemd's
+	                       Restart=on-failure: the product is fail-closed on invalid
+	                       or missing config, so a refusal to start is an exit to
+	                       retry, while a clean exit is not restarted.
+	  ThrottleInterval     5s between restarts, the analogue of RestartSec=5: a
+	                       bounded cadence, never a hot loop.
+	  StandardOutPath / StandardErrorPath
+	                       the agent has no terminal and both listeners are
+	                       loopback-only (127.0.0.1:3001 MCP, :3002 panel), so these
+	                       two files are its only log. The directory has to exist
+	                       before the agent starts; install.sh creates it.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>${LAUNCHD_LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$(xml_escape "$TARGET")</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>StandardOutPath</key>
+	<string>$(xml_escape "$OUT_LOG_PATH")</string>
+	<key>StandardErrorPath</key>
+	<string>$(xml_escape "$ERR_LOG_PATH")</string>
+EOF
+	render_env_section
+	cat <<EOF
+</dict>
+</plist>
+EOF
+}
+
+# rendered_plist_is_installed reports whether the plist on disk is byte-identical to
+# what this run would write. cmp reads the render from stdin, so the comparison
+# costs no temporary file (the dry-run must create nothing).
+rendered_plist_is_installed() {
+	render_plist | cmp -s - "$PLIST_PATH"
+}
+
+# plist_state_label describes the agent for the dry-run plan.
+plist_state_label() {
+	if [ ! -e "$PLIST_PATH" ]; then
+		printf 'absent: would be written'
+		return 0
+	fi
+	if rendered_plist_is_installed; then
+		printf 'already current: would be left untouched'
+		return 0
+	fi
+	if [ "$FORCE" -eq 1 ]; then
+		printf 'differs: would be replaced (--force)'
+		return 0
+	fi
+	printf 'differs: a real run would refuse without --force'
+}
+
+# write_plist renders and installs the agent atomically: the candidate lands in a
+# scratch directory, the log directory is created first (launchd cannot open a log
+# inside a directory that does not exist), and the plist reaches LaunchAgents
+# through rename(2), so a failure never leaves a half-written agent behind.
+write_plist() {
+	local candidate=""
+
+	PLIST_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/${PROG_NAME}-plist.XXXXXX")" || die "could not create a temporary directory for the agent"
+	candidate="${PLIST_SCRATCH}/${PLIST_NAME}"
+	if ! render_plist >"$candidate"; then
+		die "could not render the launch agent"
+	fi
+
+	if [ ! -d "$PLIST_DIR" ]; then
+		info "creating the LaunchAgents directory: ${PLIST_DIR}"
+		mkdir -p "$PLIST_DIR" || die "could not create the LaunchAgents directory: ${PLIST_DIR}"
+	fi
+	if [ ! -d "$LOG_DIR" ]; then
+		info "creating the log directory: ${LOG_DIR}"
+		mkdir -p "$LOG_DIR" || die "could not create the log directory: ${LOG_DIR}"
+	fi
+
+	PARTIAL_PLIST="${PLIST_DIR}/.${PLIST_NAME}.partial.$$"
+	cp "$candidate" "$PARTIAL_PLIST" || die "could not write the staged agent: ${PARTIAL_PLIST}"
+	# The rendered agent carries the operator's live environment (read from the 600 env
+	# file), so the plist itself is secret-bearing: 600 is launchd's to read as the user
+	# and keeps a multi-user host from reading every baked value.
+	chmod 0600 "$PARTIAL_PLIST" || die "could not set mode 600 on the staged agent: ${PARTIAL_PLIST}"
+	# The agent this run is about to overwrite is copied FIRST: if the new job refuses
+	# to load, that copy is what puts the previous one back instead of leaving the host
+	# with no agent serving and its configuration gone.
+	if [ -e "$PLIST_PATH" ]; then
+		PLIST_BACKUP="$(mktemp "${TMPDIR:-/tmp}/${PROG_NAME}-plist-prev.XXXXXX")" || die "could not create a temporary file for the previous launch agent"
+		cp "$PLIST_PATH" "$PLIST_BACKUP" || die "could not copy the previous launch agent to ${PLIST_BACKUP}"
+	fi
+	mv -f "$PARTIAL_PLIST" "$PLIST_PATH" || die "could not move the staged agent into place: ${PLIST_PATH}"
+	PARTIAL_PLIST=""
+	rm -rf "$PLIST_SCRATCH"
+	PLIST_SCRATCH=""
+	info "wrote the launch agent: ${PLIST_PATH}"
+}
+
+# launchd_write_problem prints why this run cannot place the agent or its logs, or
+# nothing when it can. Both destinations are checked BEFORE anything is written, so
+# a degraded run leaves no trace of the service, and the probe walks to the nearest
+# existing ancestor exactly like the install-directory check because ~/Library does
+# not exist yet on a machine that never logged in graphically.
+launchd_write_problem() {
+	local probe=""
+
+	probe="$(nearest_existing_dir "$PLIST_DIR")"
+	if [ ! -d "$probe" ] || [ ! -w "$probe" ]; then
+		printf 'the LaunchAgents directory %s cannot be created (nearest existing path %s is not writable)' "$PLIST_DIR" "$probe"
+		return 0
+	fi
+	probe="$(nearest_existing_dir "$LOG_DIR")"
+	if [ ! -d "$probe" ] || [ ! -w "$probe" ]; then
+		printf 'the log directory %s cannot be created (nearest existing path %s is not writable)' "$LOG_DIR" "$probe"
+		return 0
+	fi
+}
+
+# load_launchd_agent loads the plist into the user's GUI domain. `bootstrap` is the
+# modern form (10.10 and later); a launchctl that predates it — or refuses it — gets
+# the legacy `load -w` instead of a dead agent. When the agent replaces one that was
+# loaded, the old job is booted out FIRST: bootstrap refuses a label that is still
+# loaded, which is exactly the upgrade path. A load that fails both forms is
+# REPORTED here (LOAD_FAILURE) and never refused: the caller owns the outcome,
+# because a failure over a replaced agent has to roll back, not die.
+load_launchd_agent() {
+	local replacing="$1" uid="" domain=""
+
+	uid="$(id -u)"
+	domain="gui/${uid}"
+	if [ "$replacing" -eq 1 ]; then
+		info "running: launchctl bootout ${domain} ${PLIST_PATH}"
+		if ! launchctl bootout "$domain" "$PLIST_PATH"; then
+			info "warning: launchctl bootout ${domain} reported a failure; the previous job may simply not have been loaded"
+		fi
+	fi
+	info "running: launchctl bootstrap ${domain} ${PLIST_PATH}"
+	if launchctl bootstrap "$domain" "$PLIST_PATH"; then
+		info "agent loaded, and RunAtLoad starts it at every login: ${LAUNCHD_LABEL}"
+		return 0
+	fi
+	info "warning: launchctl bootstrap ${domain} failed; trying the legacy 'launchctl load -w ${PLIST_PATH}' (a launchctl older than 10.10 has no bootstrap subcommand)"
+	if launchctl load -w "$PLIST_PATH"; then
+		info "agent loaded with the legacy 'launchctl load -w': ${LAUNCHD_LABEL}"
+		return 0
+	fi
+	LOAD_FAILURE="launchctl could not load ${PLIST_PATH}: the plist is installed but the agent is not running (inspect 'launchctl print ${domain}/${LAUNCHD_LABEL}' and the log at ${ERR_LOG_PATH})"
+	return 1
+}
+
+# drop_plist_backup discards the copy of the previous agent once the new one is
+# serving, or once the previous one is back in place.
+drop_plist_backup() {
+	if [ -n "$PLIST_BACKUP" ]; then
+		rm -f "$PLIST_BACKUP"
+		PLIST_BACKUP=""
+	fi
+}
+
+install_launchd_user_service() {
+	local agent_state="absent" problem="" replacing=0 reason=""
+
+	info "user-level launchd agent (no root): ${PLIST_PATH}"
+
+	# Availability and destination first, before any write: a host without launchctl,
+	# or a LaunchAgents directory this user cannot create, leaves nothing behind and
+	# the run still exits 0 — the binary is the contract.
+	if ! command -v launchctl >/dev/null 2>&1; then
+		warn_service_skipped "launchctl was not found in PATH, so this host cannot load a LaunchAgent, and nothing was written to ${PLIST_DIR}"
+		return 0
+	fi
+	problem="$(launchd_write_problem)"
+	if [ -n "$problem" ]; then
+		warn_service_skipped "$problem"
+		return 0
+	fi
+
+	# The env file is read before the state is computed: its live assignments are
+	# part of the plist, so a changed value makes a different plist.
+	read_env_assignments
+	if [ -n "$ENV_READ_PROBLEM" ]; then
+		warn_service_skipped "${ENV_READ_PROBLEM}, so ${ENV_PATH} cannot be baked into the agent"
+		return 0
+	fi
+
+	if [ -e "$PLIST_PATH" ]; then
+		if rendered_plist_is_installed; then
+			agent_state="current"
+			info "agent already installed and identical: ${PLIST_PATH}"
+		else
+			agent_state="different"
+		fi
+	fi
+	if [ "$agent_state" = "different" ]; then
+		if [ "$FORCE" -eq 0 ]; then
+			die "a different launch agent already exists at ${PLIST_PATH}: refusing to overwrite it (the binary at ${TARGET} is installed). The plist bakes the environment file in, so a changed ${ENV_PATH} also makes it differ — re-run with --force to re-render it. The environment file is never replaced."
+		fi
+		info "replacing the existing launch agent at ${PLIST_PATH} (--force)"
+		replacing=1
+	fi
+	if [ "$agent_state" = "current" ]; then
+		# R4-002: the plist carries no version, so an upgrade that rewrites the binary
+		# at the same path renders an IDENTICAL agent. KeepAlive does not restart a
+		# healthy process, so leaving it untouched would keep the OLD binary serving
+		# while this run reports a successful upgrade: reload it, and say so. Without a
+		# binary change nothing is touched — reloading every run would restart a
+		# serving host on every reinstall.
+		if [ "$BINARY_CURRENT" -eq 1 ]; then
+			info "leaving it untouched and not reloading it: neither the environment nor the binary changed"
+			return 0
+		fi
+		info "reloading the agent so it takes the binary this run wrote at ${TARGET} (the plist is unchanged: it carries no version, and KeepAlive leaves a healthy process alone)"
+		if ! load_launchd_agent 1; then
+			reason="${LOAD_FAILURE}"
+			# The bootout above took a serving agent down while the plist on disk never
+			# changed: the rollback is to load that same plist back, not to restore a file.
+			# If even that fails, say plainly that nothing is serving instead of exiting 0
+			# as if the reload had worked.
+			if load_launchd_agent 0; then
+				info "the previous agent is serving again: the reload that takes the new binary failed, so the unchanged plist was loaded back"
+			else
+				warn_service_skipped "${reason}. The agent is NOT running: the reload failed and loading the unchanged plist back failed too"
+			fi
+		fi
+		return 0
+	fi
+
+	ensure_env_template
+	write_plist
+	if load_launchd_agent "$replacing"; then
+		drop_plist_backup
+		return 0
+	fi
+	# R4-001: the load failed AFTER write_plist had already overwritten the agent.
+	# Dying here would produce the worst state this section can reach — no agent
+	# serving and the previous plist gone — so the copy goes back, its job is loaded
+	# again, the reason is named with --no-service and the run still exits 0.
+	if [ -z "$PLIST_BACKUP" ]; then
+		# Nothing to restore: this was a fresh install. Leaving the plist on disk would make
+		# the NEXT run see an identical agent and report success without ever loading it, so
+		# the file this run wrote goes away and the run degrades instead of dying.
+		rm -f "$PLIST_PATH" 2>/dev/null || true
+		warn_service_skipped "${LOAD_FAILURE}. The agent was not left installed: the plist this run wrote was removed, so a re-run tries again"
+		return 0
+	fi
+	reason="${LOAD_FAILURE}"
+	if ! cp "$PLIST_BACKUP" "$PLIST_PATH"; then
+		warn_service_skipped "${reason}. The previous agent could not be put back in place; its copy is at ${PLIST_BACKUP}"
+		return 0
+	fi
+	drop_plist_backup
+	info "restored the previous launch agent: ${PLIST_PATH}"
+	if load_launchd_agent 1; then
+		warn_service_skipped "${reason}. The previous agent was restored at ${PLIST_PATH} and loaded again"
+	else
+		warn_service_skipped "${reason}. The previous plist was restored at ${PLIST_PATH}, but its job did not load either: ${LOAD_FAILURE}"
+	fi
+}
+
+# warn_service_skipped is the one shape of every service degradation: the binary is
+# installed, the reason is named, --no-service is offered, and the run exits 0.
+# Nothing here refuses.
+warn_service_skipped() {
+	info "warning: service skipped: $1. The binary at ${TARGET} is installed and this run exits 0; re-run with --no-service to skip the service explicitly."
+}
+
+# install_service is the single dispatch point: each platform owns its service
+# manager and neither is ever installed with root.
 install_service() {
 	if [ "$SERVICE" -eq 0 ]; then
-		info "service: skipped (--no-service): no unit was written and nothing was enabled"
+		info "service: skipped (--no-service): no unit or agent was written and nothing was enabled"
 		return 0
 	fi
 	if [ -n "$SERVICE_SKIP_REASON" ]; then
@@ -1031,9 +1614,7 @@ install_service() {
 	fi
 	case "$PLATFORM_OS" in
 	linux) install_systemd_user_service ;;
-	*)
-		info "service: not managed on ${PLATFORM_OS} by this installer yet (the launchd unit lands with T3); start ${TARGET} yourself or install your own unit"
-		;;
+	darwin) install_launchd_user_service ;;
 	esac
 }
 
@@ -1102,22 +1683,28 @@ report_dry_run() {
 }
 
 # report_service_dry_run prints the service plan without touching anything: no
-# unit rendered to disk, no systemctl, no loginctl, no temporary directory.
+# unit or plist rendered to disk, no systemctl/loginctl/launchctl, no temporary
+# directory. It only chooses the platform's plan and owns the two cases that mean
+# "no service at all" on every platform.
 report_service_dry_run() {
-	local env_state="would be created with mode 600" systemctl_state="not found: a real run would skip the service and exit 0"
-
 	if [ "$SERVICE" -eq 0 ]; then
-		info "  service:        skipped (--no-service): no unit and no environment file"
-		return 0
-	fi
-	if [ "$PLATFORM_OS" != "linux" ]; then
-		info "  service:        not managed on ${PLATFORM_OS} by this installer yet (the launchd unit lands with T3)"
+		info "  service:        skipped (--no-service): no unit, no agent and no environment file"
 		return 0
 	fi
 	if [ -n "$SERVICE_SKIP_REASON" ]; then
 		info "  service:        skipped: ${SERVICE_SKIP_REASON} (a real run installs the binary and exits 0)"
 		return 0
 	fi
+	case "$PLATFORM_OS" in
+	linux) report_systemd_dry_run ;;
+	darwin) report_launchd_dry_run ;;
+	esac
+}
+
+# report_systemd_dry_run prints the Linux plan: no unit rendered to disk, no
+# systemctl, no loginctl, no temporary directory.
+report_systemd_dry_run() {
+	local env_state="would be created with mode 600" systemctl_state="not found: a real run would skip the service and exit 0"
 
 	if [ -e "$ENV_PATH" ]; then
 		env_state="exists: would be left untouched"
@@ -1134,6 +1721,43 @@ report_service_dry_run() {
 	info "  would: run systemctl --user daemon-reload"
 	info "  would: run systemctl --user enable --now ${UNIT_NAME}"
 	info "  would: run loginctl enable-linger <user>, so the service survives logout"
+}
+
+# report_launchd_dry_run prints the macOS plan without touching anything: no plist
+# rendered to disk, no mkdir, no launchctl. It does READ the env file, because the
+# assignments that would be baked into the plist are part of the plan.
+report_launchd_dry_run() {
+	local env_state="would be created with mode 600"
+	local log_state="would be created"
+	local launchctl_state="not found: a real run would skip the service and exit 0"
+
+	read_env_assignments
+	if [ -n "$ENV_READ_PROBLEM" ]; then
+		info "  service:        skipped: ${ENV_READ_PROBLEM} (a real run installs the binary and exits 0)"
+		return 0
+	fi
+	if [ -e "$ENV_PATH" ]; then
+		env_state="exists: would be left untouched"
+	fi
+	if [ -d "$LOG_DIR" ]; then
+		log_state="exists: would be left untouched"
+	fi
+	if command -v launchctl >/dev/null 2>&1; then
+		launchctl_state="found"
+	fi
+
+	info "  service:        user-level launchd agent (no root)"
+	info "  agent:          ${PLIST_PATH} ($(plist_state_label))"
+	info "  environment:    ${ENV_PATH} (${env_state})"
+	info "  baked env:      ${ENV_ASSIGNMENT_COUNT} live assignment(s) would be copied into the plist (launchd never rereads that file)"
+	info "  logs:           ${LOG_DIR} (${log_state})"
+	info "  launchctl:      ${launchctl_state}"
+	if [ ! -d "$PLIST_DIR" ] || [ ! -d "$LOG_DIR" ]; then
+		info "  would: create the missing directories named above"
+	fi
+	info "  would: run launchctl bootout gui/<uid> ${PLIST_PATH} first, when replacing a loaded agent"
+	info "  would: run launchctl bootstrap gui/<uid> ${PLIST_PATH}, falling back to 'launchctl load -w'"
+	info "  would: leave the agent alone and not reload it when both the rendered plist and the binary are unchanged; an identical plist over a binary this run rewrote is reloaded, so the agent takes the new binary"
 }
 
 main() {
