@@ -3,11 +3,12 @@
 # crm-ai-business installer — base unit (F6 T1, odd/tasks/install-release.md).
 #
 # It downloads ONE pinned release of the product, verifies it against that
-# release's SHA256 checksums and installs the binary. Nothing else: the
-# user-level service (T2/T3), the interactive wizard (T4), the optional Hermes
-# skill step (T5) and the uninstall (T6) live in later units of this phase, and
-# the installer NEVER runs the two manual bootstrap steps of S11
-# (`crm-ai-business setup --create-owner` and `setup --timezone`).
+# release's SHA256 checksums, installs the binary and — on Linux — installs and
+# enables the USER-level systemd unit (T2). It never uses root. Still out of this
+# unit: the macOS launchd unit (T3), the interactive wizard (T4), the optional
+# Hermes skill step (T5) and the uninstall (T6). The installer NEVER runs the two
+# manual bootstrap steps of S11 (`crm-ai-business setup --create-owner` and
+# `setup --timezone`).
 #
 # RELEASE CONTRACT — pinned by T1; T10/GoReleaser must publish exactly this:
 #   base URL:  https://github.com/egkike/crm-ai-business/releases/download/v${VERSION}
@@ -42,6 +43,27 @@
 #     performed.
 #   - No sudo, ever: an install directory that cannot be written is a refusal
 #     that names the path and the reason, never a privilege escalation.
+#   - User-level service, never root (RF21): on Linux the unit lands in
+#     ${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/${PROG_NAME}.service and the
+#     environment file in ${XDG_CONFIG_HOME:-$HOME/.config}/${PROG_NAME}/env (mode
+#     600, created ONLY when missing — the operator owns it from then on). Nothing
+#     is ever written to /etc on any path.
+#   - The binary is the contract; the service is BEST-EFFORT. A host without
+#     systemctl, or a destination systemd cannot carry verbatim (whitespace,
+#     quotes, $, %, backslash), installs the binary, skips the service with one
+#     warning that names the reason and --no-service, and exits 0. Download,
+#     checksum, platform and unwritable-destination failures stay hard refusals.
+#   - Idempotent, never silently destructive: a unit identical to the one this
+#     installer writes is left untouched and the enable steps just run again; a
+#     unit that DIFFERS is never overwritten without --force.
+#   - The rendered unit is validated with `systemd-analyze verify` when that tool
+#     exists (one line says it was skipped when it does not), and a rejected unit
+#     is neither written nor enabled.
+#   - scripts/crm-ai-business.service is the versioned template of record. This
+#     script carries the same lines inline because it is fetched and run on its
+#     own and cannot read the repository; scripts/install_test.sh asserts the
+#     rendered default is byte-identical to that file, so the copy cannot drift
+#     unnoticed.
 #   - No guessing: without an explicit version (`--version <v>` or $VERSION) the
 #     script aborts; it never resolves "latest".
 #   - Only `curl`, `tar` and `sha256sum` (or macOS `shasum -a 256`) are required,
@@ -59,6 +81,7 @@
 set -euo pipefail
 
 readonly PROG_NAME="crm-ai-business"
+readonly UNIT_NAME="${PROG_NAME}.service"
 readonly REPO_SLUG="egkike/crm-ai-business"
 readonly RELEASE_BASE_URL="https://github.com/${REPO_SLUG}/releases/download"
 readonly SUPPORTED_PLATFORMS="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64"
@@ -93,6 +116,28 @@ VERSION="${VERSION:-}"
 INSTALL_DIR=""
 DRY_RUN=0
 PATH_HINT=1
+# The user-level service is installed by default on Linux; --no-service skips it.
+SERVICE=1
+# --force replaces an existing unit that differs from the one this installer writes.
+FORCE=0
+# 1 when the installed binary already reports the requested version (nothing to
+# download), set by report_existing.
+BINARY_CURRENT=0
+# Service paths, resolved by resolve_service_paths; empty on macOS or with
+# --no-service.
+UNIT_DIR=""
+UNIT_PATH=""
+ENV_DIR=""
+ENV_PATH=""
+UNIT_EXEC_START=""
+UNIT_ENV_FILE=""
+# Why this run skips the service (a destination systemd cannot carry verbatim).
+# Empty when the service is installed; non-empty is a warning, never a refusal:
+# the binary is the contract.
+SERVICE_SKIP_REASON=""
+# Scratch and partial-write state, so the EXIT trap can clean up a failed run.
+UNIT_SCRATCH=""
+PARTIAL_UNIT=""
 # Per-attempt transfer ceiling; --download-timeout overrides it per run.
 DOWNLOAD_TIMEOUT="${DEFAULT_DOWNLOAD_TIMEOUT}"
 
@@ -101,7 +146,8 @@ usage() {
 ${PROG_NAME} installer
 
 Downloads one pinned release of ${PROG_NAME}, verifies its SHA256 checksum and
-installs the binary. It never uses sudo and never guesses a version.
+installs the binary. On Linux it also installs and enables the user-level systemd
+unit (never root). It never uses sudo and never guesses a version.
 
 Usage: bash install.sh --version <v> [options]
 
@@ -115,8 +161,15 @@ Options:
                       transient failure is retried up to 3 times, so a full
                       download can take up to 4 x this value; raise it on a slow
                       link instead of editing this script.
+  --no-service        install the binary only: do not write, enable or linger the
+                      user-level systemd unit (Linux). The unit would otherwise
+                      land in \$XDG_CONFIG_HOME/systemd/user (default
+                      \$HOME/.config/systemd/user) with its environment file in
+                      \$XDG_CONFIG_HOME/${PROG_NAME}/env.
+  --force             replace an existing unit that differs from the one this
+                      installer writes. The environment file is NEVER replaced.
   --dry-run           print every action and its destination; downloads and
-                      writes nothing
+                      writes nothing and runs no systemctl/loginctl command
   --no-path-hint      do not print the PATH instructions after installing
   --help, -h          show this help and exit 0
 
@@ -145,6 +198,12 @@ usage_error() {
 cleanup() {
 	if [ -n "$STAGED" ] && [ -e "$STAGED" ]; then
 		rm -f "$STAGED" 2>/dev/null || true
+	fi
+	if [ -n "$PARTIAL_UNIT" ] && [ -e "$PARTIAL_UNIT" ]; then
+		rm -f "$PARTIAL_UNIT" 2>/dev/null || true
+	fi
+	if [ -n "$UNIT_SCRATCH" ] && [ -d "$UNIT_SCRATCH" ]; then
+		rm -rf "$UNIT_SCRATCH" 2>/dev/null || true
 	fi
 	if [ -n "$TMPDIR_WORK" ] && [ -d "$TMPDIR_WORK" ]; then
 		rm -rf "$TMPDIR_WORK" 2>/dev/null || true
@@ -194,6 +253,14 @@ parse_args() {
 			;;
 		--dry-run)
 			DRY_RUN=1
+			shift
+			;;
+		--no-service)
+			SERVICE=0
+			shift
+			;;
+		--force)
+			FORCE=1
 			shift
 			;;
 		--no-path-hint)
@@ -396,7 +463,10 @@ read_installed_version() {
 }
 
 # report_existing describes the destination before touching the network, and
-# makes reinstalling the same version a successful no-op (idempotency).
+# makes reinstalling the same version a successful no-op (idempotency). The no-op
+# covers the BINARY only: the service step still runs, so an operator who first
+# installed with --no-service gets the unit on the next run instead of a silent
+# "nothing to do".
 report_existing() {
 	local scratch="" installed=""
 
@@ -411,8 +481,9 @@ report_existing() {
 
 	if [ -n "$installed" ] && [ "$installed" = "$VERSION" ]; then
 		info "${TARGET} is already version ${VERSION}; nothing to do"
-		info "reinstall the same version is a no-op"
-		exit 0
+		info "skipping the download: the binary is already at the requested version"
+		BINARY_CURRENT=1
+		return 0
 	fi
 	if [ -n "$installed" ]; then
 		info "upgrading ${TARGET} from ${installed} to ${VERSION}"
@@ -617,6 +688,355 @@ install_binary() {
 	STAGED=""
 }
 
+# --- user-level service (Linux systemd --user, T2) --------------------------
+#
+# RF21 asks for a user-level service without root: on Linux that is a systemd
+# USER unit under ${XDG_CONFIG_HOME:-$HOME/.config}. Nothing here ever touches
+# /etc and nothing escalates privileges. The unit text below is the repository's
+# scripts/crm-ai-business.service rendered with the resolved paths; it is inline
+# because this script is downloaded and run on its own and scripts/
+# install_test.sh asserts both are byte-identical for the default paths.
+
+# config_home prints the XDG configuration base, normalised.
+config_home() {
+	local base="${XDG_CONFIG_HOME:-}"
+	if [ -z "$base" ]; then
+		base="${HOME}/.config"
+	fi
+	normalise_dir "$base"
+}
+
+# systemd_path rewrites a path under the user's home into systemd's `%h` form, so
+# the unit never hardcodes a home path and keeps working if the home moves. A
+# path outside the home stays absolute: %h means that home and nothing else, and
+# rewriting an unrelated path would point the unit at the wrong file.
+systemd_path() {
+	local path="$1" home="${HOME%/}"
+
+	if [ -n "$home" ]; then
+		case "$path" in
+		"${home}"/*)
+			printf '%%h/%s\n' "${path#"${home}"/}"
+			return 0
+			;;
+		esac
+	fi
+	printf '%s\n' "$path"
+}
+
+# unit_path_problem prints why systemd cannot carry a path verbatim, or nothing
+# when it can: `%` is a specifier, `$` an environment reference, and whitespace or
+# quotes split the value, so any of them would install a unit that starts the
+# wrong command — or none. The service is best-effort, so the caller names the
+# reason and skips the service instead of aborting the whole installation.
+unit_path_problem() {
+	local label="$1" path="$2"
+
+	case "$path" in
+	*[[:space:]]*)
+		printf 'the %s path %s contains whitespace' "$label" "$path"
+		;;
+	*\"* | *\'* | *'$'* | *%* | *\\*)
+		printf 'the %s path %s contains a character systemd expands or splits (double quote, single quote, dollar, percent or backslash)' "$label" "$path"
+		;;
+	esac
+}
+
+# resolve_service_paths computes the unit and environment-file locations. On
+# macOS there is no systemd, so nothing is resolved (the launchd unit is T3).
+resolve_service_paths() {
+	local config="" problem=""
+
+	if [ "$SERVICE" -eq 0 ] || [ "$PLATFORM_OS" != "linux" ]; then
+		return 0
+	fi
+	if [ -z "${HOME:-}" ]; then
+		die "HOME is not set: the user service derives the unit and environment paths from it (pass --no-service to install the binary only)"
+	fi
+
+	config="$(config_home)"
+	UNIT_DIR="${config}/systemd/user"
+	UNIT_PATH="${UNIT_DIR}/${UNIT_NAME}"
+	ENV_DIR="${config}/${PROG_NAME}"
+	ENV_PATH="${ENV_DIR}/env"
+
+	# A destination systemd cannot carry verbatim is a skipped service, never a
+	# failed installation: the reason is recorded for the warning and nothing is
+	# resolved, so nothing is written.
+	problem="$(unit_path_problem "ExecStart" "$TARGET")"
+	if [ -z "$problem" ]; then
+		problem="$(unit_path_problem "environment file" "$ENV_PATH")"
+	fi
+	if [ -n "$problem" ]; then
+		SERVICE_SKIP_REASON="$problem"
+		return 0
+	fi
+	UNIT_EXEC_START="$(systemd_path "$TARGET")"
+	UNIT_ENV_FILE="$(systemd_path "$ENV_PATH")"
+}
+
+# render_unit prints the unit. Keep it byte-identical to
+# scripts/crm-ai-business.service rendered with the default paths: the test suite
+# diffs the two so the embedded copy cannot drift from the versioned template.
+render_unit() {
+	cat <<EOF
+# User-level systemd unit for the CRM-AI-Business MCP server (F6 T2,
+# odd/tasks/install-release.md · S5). Versioned template of record:
+# scripts/install.sh renders these same lines with the paths it resolved, so this
+# file IS the unit a default install writes — scripts/install_test.sh asserts the
+# two are byte-identical, which is what keeps the embedded copy from drifting.
+#
+# Install it without root (systemd --user, never /etc):
+#   install -D -m 0644 crm-ai-business.service ~/.config/systemd/user/crm-ai-business.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now crm-ai-business.service
+#   loginctl enable-linger "\$USER"   # survive logout: the host serves without a session
+#
+# ExecStart and EnvironmentFile below are the DEFAULT paths (no --install-dir, no
+# XDG_CONFIG_HOME); install.sh rewrites both lines when the operator chose other
+# directories. \`%h\` is the home as systemd resolves it, so the unit keeps working
+# if the home moves and never hardcodes a home path.
+#
+# Why these directives:
+#   Restart=on-failure  the product is fail-closed on invalid or missing config, so
+#                       a refusal to start is an exit to retry, not a silent one.
+#   RestartSec=5        bounded retry: one attempt every five seconds, never a hot
+#                       loop, and journalctl shows a readable cadence.
+#   EnvironmentFile     the only place the operator sets MCP_DB_PATH, MCP_PORT,
+#                       PANEL_PORT, MCP_SCHEDULER_TICK and
+#                       MCP_REGISTRATION_RATE_LIMIT. It carries no secrets: the
+#                       product reads none from its environment.
+#   After=network.target  a courtesy for DNS-less boots; both listeners are
+#                       loopback-only (127.0.0.1:3001 MCP, :3002 panel).
+#   WantedBy=default.target  the user-instance target; multi-user.target belongs to
+#                       system units and would leave the unit never started.
+
+[Unit]
+Description=CRM-AI-Business MCP server
+Documentation=https://github.com/egkike/crm-ai-business
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${UNIT_EXEC_START}
+EnvironmentFile=${UNIT_ENV_FILE}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+# env_template prints the environment file the installer creates when none
+# exists. Every assignment is commented out on purpose: the product already runs
+# with these defaults, and an uncommented value it cannot parse makes it refuse to
+# start (fail-closed configuration). The DB path is the XDG default the binary
+# computes, written out so the operator sees where the data lives.
+env_template() {
+	local data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
+
+	cat <<EOF
+# Environment for the ${PROG_NAME} user service (F6 T2). Read by systemd when
+# the unit starts: run 'systemctl --user restart ${UNIT_NAME}' after a change.
+#
+# Written ONCE, mode 600, by install.sh: it is never overwritten, so your values
+# survive every upgrade. Every line below is commented out on purpose — the
+# product already uses these defaults, and an unparseable value makes it refuse
+# to start (fail-closed configuration).
+#
+# MCP_DB_PATH=${data_home}/${PROG_NAME}/crm.db
+# MCP_PORT=3001
+# PANEL_PORT=3002
+# MCP_SCHEDULER_TICK=60s
+# MCP_REGISTRATION_RATE_LIMIT=10
+EOF
+}
+
+# rendered_unit_is_installed reports whether the unit on disk is byte-identical to
+# what this run would write. cmp reads the render from stdin, so the comparison
+# costs no temporary file (dry-run must create nothing).
+rendered_unit_is_installed() {
+	render_unit | cmp -s - "$UNIT_PATH"
+}
+
+# unit_state_label describes the unit for the dry-run plan.
+unit_state_label() {
+	if [ ! -e "$UNIT_PATH" ]; then
+		printf 'absent: would be written'
+		return 0
+	fi
+	if rendered_unit_is_installed; then
+		printf 'already current: would be left untouched'
+		return 0
+	fi
+	if [ "$FORCE" -eq 1 ]; then
+		printf 'differs: would be replaced (--force)'
+		return 0
+	fi
+	printf 'differs: a real run would refuse without --force'
+}
+
+# verify_rendered_unit validates the candidate with systemd-analyze when the tool
+# exists; a host without it is not a failure (the unit is still the template this
+# repository ships). A rejected unit is never installed nor enabled: writing a unit
+# systemd refuses would leave a service that cannot start.
+verify_rendered_unit() {
+	local candidate="$1" diagnostics=""
+
+	if ! command -v systemd-analyze >/dev/null 2>&1; then
+		info "systemd-analyze is not available: skipping the unit validation"
+		return 0
+	fi
+	if diagnostics="$(systemd-analyze verify "$candidate" 2>&1)"; then
+		info "unit validated with systemd-analyze verify"
+		return 0
+	fi
+	die "systemd-analyze verify rejected the rendered unit; nothing was written (diagnostics: ${diagnostics:-none reported})"
+}
+
+# write_unit renders, validates and installs the unit atomically: the candidate
+# lands in a scratch directory, is verified there, and reaches the unit directory
+# through rename(2), so a failure never leaves a half-written unit behind.
+write_unit() {
+	local candidate=""
+
+	# Render and validate in a scratch directory FIRST: a unit systemd rejects must
+	# not even create its directory, so the refusal leaves no trace of the service.
+	UNIT_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/${PROG_NAME}-unit.XXXXXX")" || die "could not create a temporary directory for the unit"
+	candidate="${UNIT_SCRATCH}/${UNIT_NAME}"
+	if ! render_unit >"$candidate"; then
+		die "could not render the unit"
+	fi
+	verify_rendered_unit "$candidate"
+
+	if [ ! -d "$UNIT_DIR" ]; then
+		info "creating the unit directory: ${UNIT_DIR}"
+		mkdir -p "$UNIT_DIR" || die "could not create the unit directory: ${UNIT_DIR}"
+	fi
+
+	PARTIAL_UNIT="${UNIT_DIR}/.${UNIT_NAME}.partial.$$"
+	cp "$candidate" "$PARTIAL_UNIT" || die "could not write the staged unit: ${PARTIAL_UNIT}"
+	chmod 0644 "$PARTIAL_UNIT" || die "could not set mode 644 on the staged unit: ${PARTIAL_UNIT}"
+	mv -f "$PARTIAL_UNIT" "$UNIT_PATH" || die "could not move the staged unit into place: ${UNIT_PATH}"
+	PARTIAL_UNIT=""
+	rm -rf "$UNIT_SCRATCH"
+	UNIT_SCRATCH=""
+	info "wrote the unit: ${UNIT_PATH}"
+}
+
+# ensure_env_template creates the environment file with mode 600 ONLY when it is
+# missing. An existing file is the operator's: it is never touched, never
+# rewritten and its mode is left as it is.
+ensure_env_template() {
+	if [ -e "$ENV_PATH" ]; then
+		info "environment file already exists, leaving it untouched: ${ENV_PATH}"
+		return 0
+	fi
+	if [ ! -d "$ENV_DIR" ]; then
+		info "creating the configuration directory: ${ENV_DIR}"
+		mkdir -p "$ENV_DIR" || die "could not create the configuration directory: ${ENV_DIR}"
+	fi
+	# `umask 077` before the redirect: the file is never readable by others, not
+	# even for the instant between creation and a later chmod.
+	if ! (umask 077 && env_template >"$ENV_PATH"); then
+		die "could not write the environment file: ${ENV_PATH}"
+	fi
+	chmod 0600 "$ENV_PATH" || die "could not set mode 600 on the environment file: ${ENV_PATH}"
+	info "created the environment file with mode 600 (template only: the product's defaults apply): ${ENV_PATH}"
+}
+
+# systemctl_user runs one user-scoped systemctl call and refuses when it fails:
+# the unit is on disk at that point, so the operator needs to know the service did
+# not come up — and how to look.
+systemctl_user() {
+	info "running: systemctl --user $*"
+	if ! systemctl --user "$@"; then
+		die "systemctl --user $* failed: the unit is installed at ${UNIT_PATH} but the service is not confirmed running (inspect 'systemctl --user status ${UNIT_NAME}' and 'journalctl --user -u ${UNIT_NAME}')"
+	fi
+}
+
+# enable_linger keeps the user instance (and so the service) alive after logout.
+# Without it the service stops when the operator's last session ends, so the host
+# would answer only while somebody is logged in. A host without logind, or a
+# refusal from it, is reported with the exact command to run instead of silently
+# leaving a service that dies at logout.
+enable_linger() {
+	local user="${USER:-}"
+
+	if [ -z "$user" ]; then
+		user="$(id -un 2>/dev/null)" || user=""
+	fi
+	if [ -z "$user" ]; then
+		info "warning: could not resolve the current user; enable lingering by hand: loginctl enable-linger <user>"
+		return 0
+	fi
+	if ! command -v loginctl >/dev/null 2>&1; then
+		info "warning: loginctl was not found, so the service stops when you log out; on a host with logind run: loginctl enable-linger ${user}"
+		return 0
+	fi
+	info "running: loginctl enable-linger ${user}"
+	if ! loginctl enable-linger "$user"; then
+		info "warning: loginctl enable-linger ${user} failed, so the service stops when you log out; re-run it as ${user} to keep it serving without a session"
+	fi
+}
+
+install_systemd_user_service() {
+	local unit_state="absent"
+
+	info "user-level systemd service (no root): ${UNIT_PATH}"
+
+	# The availability check comes FIRST, before any write, so a host without a
+	# systemd user manager leaves nothing behind under ${UNIT_DIR}. The service is
+	# best-effort: the binary is already installed and the run still exits 0.
+	if ! command -v systemctl >/dev/null 2>&1; then
+		info "warning: service skipped: systemctl was not found in PATH, so this host has no systemd user session manager to enable the unit. The binary at ${TARGET} is installed and nothing was written to ${UNIT_DIR}; re-run with --no-service to skip the service explicitly."
+		return 0
+	fi
+
+	if [ -e "$UNIT_PATH" ]; then
+		if rendered_unit_is_installed; then
+			unit_state="current"
+			info "unit already installed and identical, leaving it untouched: ${UNIT_PATH}"
+		else
+			unit_state="different"
+		fi
+	fi
+	if [ "$unit_state" = "different" ]; then
+		if [ "$FORCE" -eq 0 ]; then
+			die "a different unit already exists at ${UNIT_PATH}: refusing to overwrite it (the binary at ${TARGET} is installed). Re-run with --force to replace the unit; the environment file is never replaced."
+		fi
+		info "replacing the existing unit at ${UNIT_PATH} (--force)"
+	fi
+	if [ "$unit_state" != "current" ]; then
+		write_unit
+	fi
+
+	ensure_env_template
+	systemctl_user daemon-reload
+	systemctl_user enable --now "$UNIT_NAME"
+	enable_linger
+}
+
+# install_service is the single dispatch point: the macOS launchd unit belongs to
+# T3, so this run says what it did not do instead of pretending.
+install_service() {
+	if [ "$SERVICE" -eq 0 ]; then
+		info "service: skipped (--no-service): no unit was written and nothing was enabled"
+		return 0
+	fi
+	if [ -n "$SERVICE_SKIP_REASON" ]; then
+		info "warning: service skipped: ${SERVICE_SKIP_REASON}. The binary at ${TARGET} is installed and this run exits 0; install into a plain path or re-run with --no-service to skip the service explicitly."
+		return 0
+	fi
+	case "$PLATFORM_OS" in
+	linux) install_systemd_user_service ;;
+	*)
+		info "service: not managed on ${PLATFORM_OS} by this installer yet (the launchd unit lands with T3); start ${TARGET} yourself or install your own unit"
+		;;
+	esac
+}
+
 path_hint() {
 	case ":${PATH}:" in
 	*":${INSTALL_DIR}:"*)
@@ -631,7 +1051,11 @@ EOF
 }
 
 report_installed() {
-	info "installed ${VERSION} at ${TARGET} (${PLATFORM_OS}/${PLATFORM_ARCH})"
+	if [ "$BINARY_CURRENT" -eq 1 ]; then
+		info "binary already at ${VERSION}: nothing was downloaded and nothing was rewritten"
+	else
+		info "installed ${VERSION} at ${TARGET} (${PLATFORM_OS}/${PLATFORM_ARCH})"
+	fi
 	if [ "$PATH_HINT" -eq 1 ]; then
 		path_hint
 	fi
@@ -674,6 +1098,42 @@ report_dry_run() {
 	if [ "$PATH_HINT" -eq 1 ]; then
 		info "  would: print PATH instructions for ${INSTALL_DIR}"
 	fi
+	report_service_dry_run
+}
+
+# report_service_dry_run prints the service plan without touching anything: no
+# unit rendered to disk, no systemctl, no loginctl, no temporary directory.
+report_service_dry_run() {
+	local env_state="would be created with mode 600" systemctl_state="not found: a real run would skip the service and exit 0"
+
+	if [ "$SERVICE" -eq 0 ]; then
+		info "  service:        skipped (--no-service): no unit and no environment file"
+		return 0
+	fi
+	if [ "$PLATFORM_OS" != "linux" ]; then
+		info "  service:        not managed on ${PLATFORM_OS} by this installer yet (the launchd unit lands with T3)"
+		return 0
+	fi
+	if [ -n "$SERVICE_SKIP_REASON" ]; then
+		info "  service:        skipped: ${SERVICE_SKIP_REASON} (a real run installs the binary and exits 0)"
+		return 0
+	fi
+
+	if [ -e "$ENV_PATH" ]; then
+		env_state="exists: would be left untouched"
+	fi
+	if command -v systemctl >/dev/null 2>&1; then
+		systemctl_state="found"
+	fi
+
+	info "  service:        user-level systemd (no root)"
+	info "  unit:           ${UNIT_PATH} ($(unit_state_label))"
+	info "  environment:    ${ENV_PATH} (${env_state})"
+	info "  systemctl:      ${systemctl_state}"
+	info "  would: validate the unit with systemd-analyze verify when available"
+	info "  would: run systemctl --user daemon-reload"
+	info "  would: run systemctl --user enable --now ${UNIT_NAME}"
+	info "  would: run loginctl enable-linger <user>, so the service survives logout"
 }
 
 main() {
@@ -682,6 +1142,7 @@ main() {
 	detect_platform
 	build_urls
 	resolve_install_dir
+	resolve_service_paths
 
 	if [ "$DRY_RUN" -eq 1 ]; then
 		report_dry_run
@@ -692,10 +1153,14 @@ main() {
 	require_writable_install_dir
 	report_existing
 
-	TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/${PROG_NAME}-install.XXXXXX")" || die "could not create a temporary directory"
+	if [ "$BINARY_CURRENT" -eq 0 ]; then
+		TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/${PROG_NAME}-install.XXXXXX")" || die "could not create a temporary directory"
 
-	fetch_and_verify "${TMPDIR_WORK}/${CHECKSUMS_NAME}" "${TMPDIR_WORK}/${ASSET_NAME}"
-	install_binary "$VERIFIED_BINARY"
+		fetch_and_verify "${TMPDIR_WORK}/${CHECKSUMS_NAME}" "${TMPDIR_WORK}/${ASSET_NAME}"
+		install_binary "$VERIFIED_BINARY"
+	fi
+
+	install_service
 	report_installed
 }
 
