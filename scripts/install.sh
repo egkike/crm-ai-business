@@ -23,6 +23,11 @@
 #     file with no line for the exact asset, or a digest that does not match
 #     aborts BEFORE anything is written to the install directory. Downloads land
 #     in `mktemp -d` and a trap removes them on every exit path, errors included.
+#   - Bounded network with distinguishable failures: every download retries a
+#     transient error inside a fixed --connect-timeout/--max-time, and a refusal
+#     names the class — "no response from <url>" when the server never answered,
+#     "the server answered HTTP <status>" when it did. `--fail` is not used: it
+#     would collapse every HTTP error into curl's exit 22 and hide the status.
 #   - No sudo, ever: an install directory that cannot be written is a refusal
 #     that names the path and the reason, never a privilege escalation.
 #   - No guessing: without an explicit version (`--version <v>` or $VERSION) the
@@ -47,12 +52,24 @@ readonly SUPPORTED_PLATFORMS="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64"
 # be able to give up. 20 ticks of 0.1s = 2s.
 readonly PROBE_TIMEOUT_TICKS=20
 
+# Network bounds, so a hanging or flapping release server becomes a deterministic
+# refusal instead of an installer that waits forever or retries silently.
+readonly CURL_CONNECT_TIMEOUT=10 # seconds allowed to establish the connection
+readonly CURL_MAX_TIME=300       # ceiling for one whole attempt
+readonly CURL_RETRIES=3          # extra attempts on a transient failure
+readonly CURL_RETRY_DELAY=2      # seconds between attempts
+
 # Scratch state, initialised so the EXIT trap can read it under `set -u`.
 TMPDIR_WORK=""
 STAGED=""
 VERIFIED_BINARY=""
+# Failure detail of the last download attempt; the caller puts it in the refusal.
+DOWNLOAD_ERROR=""
 
-VERSION=""
+# `${VERSION:-}` rather than a plain assignment: VERSION is also the documented
+# environment input (`VERSION=1.2.3 bash install.sh`), so overwriting it here
+# would discard the inherited value before --version is even parsed.
+VERSION="${VERSION:-}"
 INSTALL_DIR=""
 DRY_RUN=0
 PATH_HINT=1
@@ -194,6 +211,27 @@ build_urls() {
 	CHECKSUMS_URL="${RELEASE_URL}/${CHECKSUMS_NAME}"
 }
 
+# normalise_dir strips trailing slashes and redundant trailing `/.` components,
+# so `/home/u/.local/bin/`, `/home/u/.local/bin/.` and `/home/u/.local/bin` are
+# the same destination. The PATH check below is textual, so a non-normalised
+# value would print the hint for a directory that is already on PATH. The root
+# path is kept intact.
+normalise_dir() {
+	local dir="$1"
+
+	while :; do
+		case "$dir" in
+		*/) dir="${dir%/}" ;;
+		*/".") dir="${dir%/.}" ;;
+		*) break ;;
+		esac
+	done
+	if [ -z "$dir" ]; then
+		dir="/"
+	fi
+	printf '%s\n' "$dir"
+}
+
 resolve_install_dir() {
 	if [ -z "$INSTALL_DIR" ]; then
 		if [ -z "${HOME:-}" ]; then
@@ -201,25 +239,43 @@ resolve_install_dir() {
 		fi
 		INSTALL_DIR="${HOME}/.local/bin"
 	fi
+	INSTALL_DIR="$(normalise_dir "$INSTALL_DIR")"
 	TARGET="${INSTALL_DIR}/${PROG_NAME}"
 }
 
-sha256_tool() {
+# sha256_tool_name prints the NAME of the available SHA256 tool, never a command
+# string with flags: `shasum` needs `-a 256`, which the caller passes directly.
+# A bare name keeps every call site a quoted, ordinary invocation.
+sha256_tool_name() {
 	if command -v sha256sum >/dev/null 2>&1; then
 		printf 'sha256sum'
 		return 0
 	fi
 	if command -v shasum >/dev/null 2>&1; then
-		printf 'shasum -a 256'
+		printf 'shasum'
 		return 0
 	fi
 	return 1
 }
 
+# sha256_of prints the lowercase hex SHA256 digest of one file. One
+# implementation for the whole script: the tool is invoked directly, so a digest
+# is computed the same way at every call site and nothing is re-split.
+sha256_of() {
+	local file="$1" tool=""
+
+	tool="$(sha256_tool_name)" || return 1
+	case "$tool" in
+	sha256sum) sha256sum "$file" | awk '{print $1}' ;;
+	shasum) shasum -a 256 "$file" | awk '{print $1}' ;;
+	*) return 1 ;;
+	esac
+}
+
 require_commands() {
 	command -v curl >/dev/null 2>&1 || die "curl is required but was not found in PATH"
 	command -v tar >/dev/null 2>&1 || die "tar is required but was not found in PATH"
-	if ! sha256_tool >/dev/null; then
+	if ! sha256_tool_name >/dev/null; then
 		die "a SHA256 tool is required: sha256sum (coreutils) or shasum (macOS)"
 	fi
 }
@@ -323,17 +379,39 @@ report_existing() {
 	info "${TARGET} exists but reports no readable version; installing ${VERSION} over it"
 }
 
-# download fetches one release file into the scratch directory.
+# download fetches one release file into the scratch directory and leaves the
+# reason of a failure in DOWNLOAD_ERROR. The two failure classes stay apart on
+# purpose: "the server never answered" (refused, unreachable, timed out) is a
+# different problem from "the server answered with an error status", and the
+# operator needs the HTTP status in the message. `--fail` is deliberately
+# absent: it collapses every HTTP error into curl's exit 22 and hides it.
 download() {
-	local url="$1" out="$2"
-	curl --fail --silent --show-error --location --output "$out" "$url"
-}
+	local url="$1" out="$2" status="" rc=0
 
-sha256_of() {
-	local file="$1" tool
-	tool="$(sha256_tool)" || return 1
-	# shellcheck disable=SC2086 # $tool is a command plus its fixed flag ("shasum -a 256")
-	$tool "$file" | awk '{print $1}'
+	DOWNLOAD_ERROR=""
+	status="$(curl --silent --show-error --location \
+		--connect-timeout "$CURL_CONNECT_TIMEOUT" \
+		--max-time "$CURL_MAX_TIME" \
+		--retry "$CURL_RETRIES" \
+		--retry-delay "$CURL_RETRY_DELAY" \
+		--write-out '%{http_code}' \
+		--output "$out" "$url")" || rc=$?
+
+	if [ "$rc" -ne 0 ]; then
+		rm -f "$out" 2>/dev/null || true
+		DOWNLOAD_ERROR="no response from ${url} after ${CURL_RETRIES} retries (curl exit ${rc}: connection refused, unreachable, or a transfer timeout past ${CURL_MAX_TIME}s)"
+		return 1
+	fi
+	case "$status" in
+	2[0-9][0-9]) return 0 ;;
+	esac
+	rm -f "$out" 2>/dev/null || true
+	if [ -z "$status" ] || [ "$status" = "000" ]; then
+		DOWNLOAD_ERROR="no response from ${url} (curl reported no HTTP status)"
+		return 1
+	fi
+	DOWNLOAD_ERROR="the server answered HTTP ${status} for ${url}"
+	return 1
 }
 
 # expected_digest prints the digest lines the checksums file carries for the
@@ -353,7 +431,7 @@ fetch_and_verify() {
 
 	info "fetching checksums: ${CHECKSUMS_URL}"
 	if ! download "$CHECKSUMS_URL" "$checksums"; then
-		die "could not download the checksums file: ${CHECKSUMS_URL} (refusing to install an unverified release)"
+		die "could not download the checksums file: ${DOWNLOAD_ERROR} (refusing to install an unverified release)"
 	fi
 	if [ ! -s "$checksums" ]; then
 		die "the checksums file is empty: ${CHECKSUMS_NAME} (refusing to install an unverified release)"
@@ -382,7 +460,7 @@ fetch_and_verify() {
 
 	info "fetching asset: ${ASSET_URL}"
 	if ! download "$ASSET_URL" "$archive"; then
-		die "could not download the release asset: ${ASSET_URL}"
+		die "could not download the release asset: ${DOWNLOAD_ERROR} (refusing to install an unverified release)"
 	fi
 
 	actual="$(sha256_of "$archive")" || die "could not compute the SHA256 of the downloaded asset"
@@ -448,7 +526,7 @@ report_installed() {
 # written anywhere.
 report_dry_run() {
 	local state="absent" digest_tool="none"
-	digest_tool="$(sha256_tool)" || digest_tool="none"
+	digest_tool="$(sha256_tool_name)" || digest_tool="none"
 	if [ -e "$TARGET" ]; then
 		state="present"
 	fi

@@ -24,6 +24,15 @@ INSTALLER="${ROOT}/scripts/install.sh"
 # The version every case installs; it is also what the fixture binary reports.
 VERSION_UNDER_TEST="1.0.0"
 
+# Release asset names derived from VERSION_UNDER_TEST, so the naming contract has
+# exactly one source: the version. `_checksums_name` is declared before the
+# function that reads it, and `asset_name` builds the OS/ARCH half on demand.
+_checksums_name="crm-ai-business_${VERSION_UNDER_TEST}_checksums.txt"
+
+asset_name() {
+	printf 'crm-ai-business_%s_%s_%s.tar.gz\n' "${VERSION_UNDER_TEST}" "$1" "$2"
+}
+
 WORK=""
 STUBS=""
 FIXTURES=""
@@ -35,9 +44,12 @@ TESTS_FAILED=0
 # Per-case state, set by run_case and the case body.
 SANDBOX=""
 CURL_LOG=""
+CURL_ARGS_LOG=""
 FIXDIR=""
 SET_OS="Linux"
 SET_ARCH="x86_64"
+PATH_EXTRA=""
+TRANSPORT_FAIL=""
 OUT=""
 STATUS=0
 
@@ -85,6 +97,18 @@ assert_output_contains() {
 	return 1
 }
 
+assert_output_not_contains() {
+	local needle="$1"
+	case "$OUT" in
+	*"$needle"*)
+		fail_msg "expected the output NOT to contain '${needle}'; got:"
+		show_output
+		return 1
+		;;
+	esac
+	return 0
+}
+
 assert_dir_empty() {
 	local dir="$1" entries=""
 	if [ ! -d "$dir" ]; then
@@ -126,30 +150,51 @@ download_count() {
 	wc -l <"$CURL_LOG" | tr -d ' '
 }
 
-# sha256_of prints the lowercase hex digest of a file, with whichever tool the
-# host provides (the installer itself has the same fallback).
+# sha256_of prints the lowercase hex digest of a file with whichever tool the
+# host provides. Fixtures need their own digests; the tool is invoked directly
+# (coreutils `sha256sum`, or macOS `shasum -a 256`), never through a command
+# string that would have to be re-split.
 sha256_of() {
 	if command -v sha256sum >/dev/null 2>&1; then
 		sha256sum "$1" | awk '{print $1}'
-	else
-		shasum -a 256 "$1" | awk '{print $1}'
+		return 0
 	fi
+	if command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 "$1" | awk '{print $1}'
+		return 0
+	fi
+	fail_msg "no SHA256 tool on this host: sha256sum (coreutils) or shasum (macOS)"
+	return 1
 }
 
 write_stubs() {
 	mkdir -p "$STUBS"
 
-	# curl stub: maps the URL's last path segment to a fixture file. A URL with
-	# no fixture fails the way `curl --fail` does (exit 22).
+	# curl stub: maps the URL's last path segment to a fixture file and answers a
+	# 2xx status through --write-out, the way the real curl does for a completed
+	# transfer. A missing fixture answers 404 with exit 0 (the installer does not
+	# pass --fail, so an HTTP error is NOT a curl error), and
+	# FAKE_CURL_TRANSPORT_FAIL simulates a server that never answers at all.
 	cat >"$STUBS/curl" <<'STUB'
 #!/usr/bin/env bash
 set -uo pipefail
+if [ -n "${FAKE_CURL_ARGS_LOG:-}" ]; then
+	printf '%s\n' "$*" >>"$FAKE_CURL_ARGS_LOG"
+fi
 out=""
 url=""
+write_out=""
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--output | -o)
 		out="$2"
+		shift 2
+		;;
+	--write-out | -w)
+		write_out="$2"
+		shift 2
+		;;
+	--connect-timeout | --max-time | --retry | --retry-delay | --retry-max-time)
 		shift 2
 		;;
 	--fail | --silent | --show-error | --location | -f | -s | -S | -L)
@@ -164,12 +209,19 @@ done
 if [ -n "${FAKE_CURL_LOG:-}" ]; then
 	printf '%s\n' "$url" >>"$FAKE_CURL_LOG"
 fi
+if [ -n "${FAKE_CURL_TRANSPORT_FAIL:-}" ]; then
+	printf 'curl: (7) Failed to connect to the release host\n' >&2
+	exit 7
+fi
 fixture="${FAKE_FIXTURE_DIR:-}/${url##*/}"
 if [ -z "$out" ] || [ ! -f "$fixture" ]; then
-	printf 'curl-stub: 404 for %s\n' "$url" >&2
-	exit 22
+	printf 'curl: (22) The requested URL returned error: 404\n' >&2
+	if [ -n "$write_out" ]; then printf '404'; fi
+	exit 0
 fi
 cp "$fixture" "$out"
+if [ -n "$write_out" ]; then printf '200'; fi
+exit 0
 STUB
 
 	# uname stub: the platform of the case, not the platform of the host.
@@ -187,12 +239,16 @@ STUB
 }
 
 # build_fixtures creates the fake release server, one directory per scenario.
+# The asset names are derived from VERSION_UNDER_TEST here, not passed in: the
+# naming contract has a single source.
 build_fixtures() {
 	local build="$WORK/build" ok="$FIXTURES/ok" corrupt="$FIXTURES/corrupt"
 	local no_checksums="$FIXTURES/no-checksums" no_line="$FIXTURES/no-asset-line"
 	local darwin="$FIXTURES/darwin-arm64"
-	local asset="${1}"
-	local digest=""
+	local asset darwin_asset digest=""
+
+	asset="$(asset_name linux amd64)"
+	darwin_asset="$(asset_name darwin arm64)"
 
 	mkdir -p "$build" "$ok" "$corrupt" "$no_checksums" "$no_line" "$darwin"
 
@@ -206,9 +262,9 @@ build_fixtures() {
 	digest="$(sha256_of "${ok}/${asset}")"
 	printf '%s  %s\n' "$digest" "${asset}" >"${ok}/${_checksums_name}"
 	# A darwin/arm64 fixture proves the platform mapping selects the right asset.
-	cp "${ok}/${asset}" "${darwin}/crm-ai-business_${VERSION_UNDER_TEST}_darwin_arm64.tar.gz"
+	cp "${ok}/${asset}" "${darwin}/${darwin_asset}"
 	cp "${ok}/${_checksums_name}" "${darwin}/${_checksums_name}"
-	printf '%s  %s\n' "$digest" "crm-ai-business_${VERSION_UNDER_TEST}_darwin_arm64.tar.gz" \
+	printf '%s  %s\n' "$digest" "${darwin_asset}" \
 		>>"${darwin}/${_checksums_name}"
 
 	# Same archive with trailing bytes: still a readable tar, different digest.
@@ -222,26 +278,48 @@ build_fixtures() {
 	cp "${ok}/${asset}" "${no_checksums}/${asset}"
 
 	# The checksums file exists but names a different asset than the one we ask for.
-	printf '%s  %s\n' "$digest" "crm-ai-business_${VERSION_UNDER_TEST}_plan9_mips.tar.gz" >"${no_line}/${_checksums_name}"
+	printf '%s  %s\n' "$digest" "$(asset_name plan9 mips)" >"${no_line}/${_checksums_name}"
 }
 
-_checksums_name=""
+# invoke_installer is the single launcher every case goes through: it pins the
+# sandbox, the stubs and the case's fake server, then records the combined output
+# in OUT and the status in STATUS. `clear_version` decides whether the caller's
+# VERSION reaches the installer — run_install clears it on purpose, so every other
+# case states its version only through a flag.
+invoke_installer() {
+	local clear_version="$1"
+	shift
+	local -a envargs
 
-# run_install invokes the installer in the current sandbox with the current case
-# environment and records the combined output in OUT and the status in STATUS.
-run_install() {
-	OUT="$(env \
-		-u VERSION \
-		PATH="${STUBS}:${PATH}" \
-		HOME="${SANDBOX}/home" \
-		TMPDIR="${SANDBOX}/tmp" \
-		FAKE_FIXTURE_DIR="${FIXDIR}" \
-		FAKE_CURL_LOG="${CURL_LOG}" \
-		FAKE_UNAME_S="${SET_OS}" \
-		FAKE_UNAME_M="${SET_ARCH}" \
-		bash "$INSTALLER" "$@" 2>&1)"
+	envargs=()
+	if [ "$clear_version" -eq 1 ]; then
+		envargs+=(-u VERSION)
+	fi
+	envargs+=(
+		PATH="${STUBS}${PATH_EXTRA}:${PATH}"
+		HOME="${SANDBOX}/home"
+		TMPDIR="${SANDBOX}/tmp"
+		FAKE_FIXTURE_DIR="${FIXDIR}"
+		FAKE_CURL_LOG="${CURL_LOG}"
+		FAKE_CURL_ARGS_LOG="${CURL_ARGS_LOG}"
+		FAKE_CURL_TRANSPORT_FAIL="${TRANSPORT_FAIL}"
+		FAKE_UNAME_S="${SET_OS}"
+		FAKE_UNAME_M="${SET_ARCH}"
+	)
+	OUT="$(env "${envargs[@]}" bash "$INSTALLER" "$@" 2>&1)"
 	STATUS=$?
 	return 0
+}
+
+run_install() {
+	invoke_installer 1 "$@"
+}
+
+# run_install_inheriting_version forwards the caller's VERSION instead of
+# clearing it, which is what the documented `VERSION=<v> bash install.sh` form
+# needs to be exercised at all.
+run_install_inheriting_version() {
+	invoke_installer 0 "$@"
 }
 
 run_case() {
@@ -251,9 +329,12 @@ run_case() {
 	SANDBOX="${WORK}/cases/${CASE_INDEX}"
 	mkdir -p "${SANDBOX}/home" "${SANDBOX}/tmp"
 	CURL_LOG="${SANDBOX}/curl.log"
+	CURL_ARGS_LOG="${SANDBOX}/curl-args.log"
 	FIXDIR="${FIXTURES}/ok"
 	SET_OS="Linux"
 	SET_ARCH="x86_64"
+	PATH_EXTRA=""
+	TRANSPORT_FAIL=""
 	OUT=""
 	STATUS=0
 
@@ -328,7 +409,49 @@ case_checksums_missing_aborts() {
 	run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
 	assert_status_nonzero || return 1
 	assert_output_contains 'could not download the checksums file' || return 1
+	# The server answered: the refusal must name the status, not a connection failure.
+	assert_output_contains 'answered HTTP 404' || return 1
+	assert_output_not_contains 'no response from' || return 1
 	assert_dir_empty "$dir" || return 1
+}
+
+# A server that never answers is a different failure from an HTTP error status,
+# and it must be reported as such (curl exit + the timeout that bounded it).
+case_download_transport_failure_aborts() {
+	local dir="${SANDBOX}/install"
+	mkdir -p "$dir"
+	TRANSPORT_FAIL=1
+	run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
+	assert_status_nonzero || return 1
+	assert_output_contains 'no response from' || return 1
+	assert_output_contains 'curl exit 7' || return 1
+	assert_output_not_contains 'answered HTTP' || return 1
+	assert_dir_empty "$dir" || return 1
+}
+
+# The download is bounded and retried, and it must not use --fail (which would
+# collapse an HTTP error into curl's exit 22 and hide the status).
+case_download_uses_timeouts_and_retries() {
+	local dir="${SANDBOX}/install" flag=""
+	run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
+	assert_status_zero || return 1
+	if [ ! -f "$CURL_ARGS_LOG" ]; then
+		fail_msg "the installer never invoked curl"
+		return 1
+	fi
+	for flag in --connect-timeout --max-time --retry --retry-delay; do
+		# Exact token match: `--retry` must not be satisfied by `--retry-delay`.
+		if ! grep -Eq -- "(^| )${flag}( |\$)" "$CURL_ARGS_LOG"; then
+			fail_msg "expected curl to be called with ${flag}; invocations:"
+			sed 's/^/      | /' "$CURL_ARGS_LOG" >&2
+			return 1
+		fi
+	done
+	if grep -q -- '--fail' "$CURL_ARGS_LOG"; then
+		fail_msg "curl must not be called with --fail (it hides the HTTP status):"
+		sed 's/^/      | /' "$CURL_ARGS_LOG" >&2
+		return 1
+	fi
 }
 
 case_checksums_without_asset_line_aborts() {
@@ -340,6 +463,38 @@ case_checksums_without_asset_line_aborts() {
 	assert_output_contains 'has no entry for' || return 1
 	assert_output_contains 'crm-ai-business_1.0.0_linux_amd64.tar.gz' || return 1
 	assert_dir_empty "$dir" || return 1
+}
+
+case_version_from_environment_installs() {
+	local dir="${SANDBOX}/install"
+
+	export VERSION="$VERSION_UNDER_TEST"
+	run_install_inheriting_version --install-dir "$dir"
+	unset VERSION
+	assert_status_zero || return 1
+	assert_output_contains "installed ${VERSION_UNDER_TEST}" || return 1
+	if [ ! -x "${dir}/crm-ai-business" ]; then
+		fail_msg "expected an executable at ${dir}/crm-ai-business"
+		show_output
+		return 1
+	fi
+}
+
+# The PATH check is textual, so a trailing slash in --install-dir must not make
+# the installer announce a directory that IS on PATH as missing from it.
+case_path_hint_with_trailing_slash() {
+	local bin="${SANDBOX}/home/.local/bin"
+
+	PATH_EXTRA=":${bin}"
+	run_install --version "$VERSION_UNDER_TEST" --install-dir "${bin}/"
+	assert_status_zero || return 1
+	assert_output_contains "${bin} is already on your PATH" || return 1
+	assert_output_not_contains 'is not on your PATH' || return 1
+	if [ ! -x "${bin}/crm-ai-business" ]; then
+		fail_msg "expected the binary at the normalised destination ${bin}/crm-ai-business"
+		show_output
+		return 1
+	fi
 }
 
 case_dry_run_writes_nothing() {
@@ -455,20 +610,23 @@ main() {
 	}
 	STUBS="${WORK}/stubs"
 	FIXTURES="${WORK}/fixtures"
-	_checksums_name="crm-ai-business_${VERSION_UNDER_TEST}_checksums.txt"
 
 	write_stubs || exit 1
-	build_fixtures "crm-ai-business_${VERSION_UNDER_TEST}_linux_amd64.tar.gz" || exit 1
+	build_fixtures || exit 1
 
 	run_case help_exits_zero case_help_exits_zero
 	run_case unknown_flag_aborts case_unknown_flag_aborts
 	run_case missing_version_aborts case_missing_version_aborts
+	run_case version_from_environment_installs case_version_from_environment_installs
 	run_case unsupported_os_aborts case_unsupported_os_aborts
 	run_case unsupported_arch_aborts case_unsupported_arch_aborts
 	run_case checksum_mismatch_aborts case_checksum_mismatch_aborts
 	run_case checksums_missing_aborts case_checksums_missing_aborts
+	run_case download_transport_failure_aborts case_download_transport_failure_aborts
+	run_case download_uses_timeouts_and_retries case_download_uses_timeouts_and_retries
 	run_case checksums_without_asset_line_aborts case_checksums_without_asset_line_aborts
 	run_case dry_run_writes_nothing case_dry_run_writes_nothing
+	run_case path_hint_with_trailing_slash case_path_hint_with_trailing_slash
 	run_case happy_path_installs case_happy_path_installs
 	run_case reinstall_same_version_is_noop case_reinstall_same_version_is_noop
 	run_case darwin_arm64_asset_selected case_darwin_arm64_asset_selected

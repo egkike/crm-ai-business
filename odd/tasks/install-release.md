@@ -102,6 +102,7 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   asset `crm-ai-business_${VERSION}_${OS}_${ARCH}.tar.gz` + `crm-ai-business_${VERSION}_checksums.txt`
   desde `https://github.com/egkike/crm-ai-business/releases/download/v${VERSION}` (constantes del header
   del script; T10 los publica tal cual).
+  · **T1b** (endurecimiento que pagó el review de T1, `review-7c157bbdc56c8652`): paga `VERSION` heredada pisada (el CRITICAL que el review marcó «refuted» por error), `R4-002` (timeouts/reintentos y fallo de transporte distinguido del status HTTP, sin `--fail`), `R3-003` (hint de PATH con `INSTALL_DIR` normalizado), `R2-sha256-tool-string` y la higiene `R2-checksums-name-ordering`/`R2-fixture-coupling` · commit: `fix(install): honor inherited VERSION, bound downloads and normalise paths`
 - **T2 · S5** · inline · `scripts/install.sh`: servicio systemd `--user` + `linger` en Linux,
   instalación idempotente de la unidad, rutas por XDG. · commit: —
 - **T3 · S5,S14** · writer · `scripts/install.sh`: plist `launchd` en macOS (sin root, `KeepAlive`
