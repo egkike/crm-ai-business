@@ -1,0 +1,172 @@
+# install-release — F6: instalación y release
+
+Última fase del PRD (`docs/PRD.md` §7, «Fase 6: install-release», Estimación S/M): instalación
+reproducible y segura por documentación, más el gate de release. Issue #228.
+Documento de referencia: `docs/PRD.md` es el canon; los `S#` de abajo lo citan **verbatim**.
+
+## Specs
+
+**S1 — RF20, descripción** (`docs/PRD.md:622-632`)
+> **Descripción**: la documentación de instalación manda la allowlist mínima de Hermes por
+> plataforma (`whatsapp`, `telegram`): MCP server propio + `skills` + `clarify` + `memory` +
+> `todo`; todo lo demás (`code_execution`, `terminal`, `file`, `browser`, `web`,
+> `computer_use`, `delegation`, `cronjob`, `image_gen`, `tts`, `vision`, `session_search`,
+> `connections`, plugins de terceros) deshabilitado, con el comando exacto, la advertencia
+> de que un `disable` suelto de `code_execution` no alcanza, backup previo del
+> `~/.hermes/config.yaml`, la prueba final (pedir "ejecutá `echo hola` en la terminal" →
+> negarse; pedir catálogo → venir del CRM) y la obligación de re-auditar tras cada upgrade
+> del runtime o re-pairing. El auditor es documentación (decisión de producto); el producto
+> solo garantiza funcionamiento con esa allowlist.
+
+**S2 — RF20, prioridad y criterio de aceptación** (`docs/PRD.md:633-637`)
+> **Prioridad**: Must (F6)
+> **Criterios de Aceptación**:
+> - [ ] Dada una instalación con allowlist mínima aplicada, cuando se pide al bot un
+>   comando de terminal, entonces responde que no tiene esa herramienta, y el catálogo
+>   sigue funcionando.
+
+**S3 — RF21, descripción** (`docs/PRD.md:640-644`)
+> **Descripción**: wizard interactivo + `install.sh` pineado por versión exacta con SHA256;
+> servicio user-level (systemd/launchd) sin root; uninstall con dry-run por defecto y
+> preservación de datos salvo `--purge-data` con doble gate; recetas de acceso remoto al
+> panel (túnel SSH / **Tailcat** — recomendada para staff sin SSH — / Caddy+HTTPS /
+> Tailscale) documentadas como opt-in.
+
+**S4 — RF21, prioridad** (`docs/PRD.md:645`)
+> **Prioridad**: Must (F6)
+
+**S5 — Fase 6, entregable installer** (`docs/PRD.md:864-865`)
+> Wizard interactivo + `install.sh` pineado con SHA256 + servicio user-level + uninstall
+> (dry-run por defecto).
+
+**S6 — Fase 6, entregables de documentación** (`docs/PRD.md:866-869`)
+> Documentación: instalación completa, **allowlist mínima de Hermes con comandos y prueba
+> final**, recetas de acceso remoto (túnel SSH / **Tailcat** — recomendada para staff sin
+> SSH — / Caddy+HTTPS / Tailscale), deployment, mantenimiento.
+
+**S7 — Fase 6, entregable skill** (`docs/PRD.md:870-872`)
+> **Skill de Hermes**: paso opcional del wizard de `install.sh` con consent explícito
+> (template estático versionado del repo; igual que el viejo: consentimiento al escribir
+> en el home de Hermes).
+
+**S8 — Fase 6, entregable release** (`docs/PRD.md:873`)
+> GoReleaser + checksums + smoke e2e del installer en CI (Linux y macOS).
+
+**S9 — Fase 6, Definition of Done** (`docs/PRD.md:875-880`)
+> **Definition of Done**:
+> - [ ] RF20, RF21 verificados; instalación end-to-end desde cero documentada y probada en
+>   CI.
+> - [ ] La sección de seguridad del canal sigue el formato probado del proyecto de
+>   referencia (comandos verificados, no de memoria).
+
+**S10 — RF22, instalación por installer** (`docs/PRD.md:664-665`)
+> Instalación: F1 instrucciones manuales exactas en la doc de pairing; F6 paso opcional del
+> wizard de `install.sh` con consent explícito.
+
+**S11 — RF18, bootstrap en dos pasos** (`docs/PRD.md:598-601`)
+> **Descripción**: `crm-ai-business setup --create-owner` crea la cuenta Owner; junto con
+> `setup --timezone` (RF10) son los dos pasos de bootstrap por terminal del producto, y el
+> resto del setup se hace en el panel. Hasta F4 (panel), las fases de desarrollo usan
+> fixtures documentadas.
+
+**S12 — KPI de instalación** (`docs/PRD.md:91`)
+> Tiempo de instalación end-to-end documentado (VPS limpia → demo) | — | < 30 min | F6
+
+**S13 — Decisión del owner: política de `--purge-data`** (2026-12-10, verbatim)
+> Sí, como la recomendé
+>
+> Política fijada: el `uninstall` sin flags quita **sólo la huella del programa** (binario +
+> unidad) y reporta qué quedó, con rutas exactas. `--purge-data` borra **la DB, sus backups y
+> el `.env`** con doble gate: dry-run por defecto (hace falta `--yes`) y confirmación
+> interactiva leída de `/dev/tty`, imposible de satisfacer por pipe. La skill en
+> `~/.hermes/skills/` **no** entra en ese flag: tiene su propio `--purge-skill` con su propio
+> gate.
+
+**S14 — Decisión del owner: macOS** (2026-12-10, verbatim)
+> macOS entregable real
+
+**S15 — Decisión del owner: pinneo** (2026-12-10, verbatim)
+> Checksums de GoReleaser
+
+**S16 — Decisión del owner: alcance de la allowlist** (2026-12-10, verbatim)
+> Documentar las dos, con advertencia
+
+## Tasks
+
+Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anota al aterrizar la unidad.
+
+- **T1 · S5,S8,S15** · inline · `scripts/install.sh` base: detección de plataforma, descarga del
+  asset de release, verificación contra los checksums de GoReleaser **fail-closed** (checksum
+  ausente o distinto ⇒ aborta antes de escribir), `--help`, `--dry-run`, `--version`. · commit:
+  `feat(install): install.sh base con el contrato de release pinneado` · contrato de release fijado:
+  asset `crm-ai-business_${VERSION}_${OS}_${ARCH}.tar.gz` + `crm-ai-business_${VERSION}_checksums.txt`
+  desde `https://github.com/egkike/crm-ai-business/releases/download/v${VERSION}` (constantes del header
+  del script; T10 los publica tal cual).
+  · **T1b** (endurecimiento que pagó el review de T1, `review-7c157bbdc56c8652`): paga `VERSION` heredada pisada (el CRITICAL que el review marcó «refuted» por error), `R4-002` (timeouts/reintentos y fallo de transporte distinguido del status HTTP, sin `--fail`), `R3-003` (hint de PATH con `INSTALL_DIR` normalizado), `R2-sha256-tool-string` y la higiene `R2-checksums-name-ordering`/`R2-fixture-coupling` · commit: `fix(install): honor inherited VERSION, bound downloads and normalise paths`
+  · **T1c** (mensajería de `download()`, los siete hallazgos no bloqueantes del review de T1b
+  `review-23a82386c0a01136`): clasifica el fallo por exit de `curl` en vez de agruparlo
+  (`R3-001`/`R2-download-error-class-lumping`: 6,7 «could not reach the release host» · 28 timeout con el
+  valor usado · 23,26 I/O local · 35,51,58,60 TLS/certificado · 18,56 transferencia interrumpida · otro
+  «curl failed with exit N», y el status HTTP queda como su propia clase); `R4-002` imprime una línea por
+  intento y por espera, con el bucle de reintento en el script (un `curl` por intento, ya no `--retry`);
+  `R4-003`/`R2-download-error-retry-wording` cuenta los intentos realmente hechos («4 of 4 attempts made»)
+  o dice «not retried» cuando la clase no es transitoria, nunca «after N retries»; `R4-001` sube el techo
+  **por intento** a 900 s con `--download-timeout <segundos>`; `R2-test-sha256-of-duplication` se deja
+  como está y el header del script explica por qué la copia del test es deliberada · commit:
+  `fix(install): classify download failures and make retries visible`
+- **T2 · S5** · inline · `scripts/install.sh`: servicio systemd `--user` + `linger` en Linux,
+  instalación idempotente de la unidad, rutas por XDG. · commit: —
+- **T3 · S5,S14** · writer · `scripts/install.sh`: plist `launchd` en macOS (sin root, `KeepAlive`
+  equivalente al restart del systemd), instalación y descarga idempotente. · commit: —
+- **T4 · S5** · writer · Wizard interactivo sobre T1–T3: detección de instalación previa, rutas,
+  resumen y confirmación final; el wizard **no** crea el Owner (S11: los dos pasos de bootstrap son
+  por terminal y los documenta T12). · commit: —
+- **T5 · S7,S10** · inline · Paso opcional de la skill: copia del template versionado
+  (`skills/recepcionista-negocio/SKILL.md`) al home de Hermes **sólo** con consent explícito; sin
+  consent no escribe nada y lo dice. · commit: —
+- **T6 · S3,S13** · writer · `scripts/uninstall.sh`: dry-run por defecto, `--yes`, `--purge-data`
+  con doble gate por `/dev/tty`, `--purge-skill` separado; reporta siempre lo que deja. · commit: —
+- **T7 · S1,S2,S16** · writer · Documentación de la allowlist por plataforma (`telegram` y
+  `whatsapp` con la advertencia del inyector): backup de `~/.hermes/config.yaml`, comandos
+  exactos, por qué un `disable` suelto de `code_execution` no alcanza, prueba final y re-auditoría
+  tras upgrade o re-pairing; extiende `docs/pairing.md:172-206`. · commit: —
+- **T8 · S3,S6** · writer · Recetas de acceso remoto consolidadas (túnel SSH / Tailcat / Caddy+HTTPS
+  / Tailscale) como opt-in, con sus invariantes (`--allow` de Tailcat, canal privado, panel nunca
+  público); absorbe `docs/remote-access-tailcat.md`. · commit: —
+- **T9 · S3** · inline · Tope de body del panel cuando las recetas lo dejan detrás de un proxy:
+  paga `R3-panel-body-size-unbounded` con su test. · commit: —
+- **T10 · S8,S15** · writer · GoReleaser (`.goreleaser.yml`) con checksums SHA256 y workflow de
+  release sobre tag. · commit: —
+- **T11 · S8,S14** · writer · Smoke e2e del installer en CI con matriz Linux + macOS: instala,
+  arranca el servicio, responde el panel, desinstala limpio. · commit: —
+- **T12 · S6,S11,S12** · writer · `docs/installation.md` end-to-end (VPS limpia → demo, < 30 min),
+  deployment y mantenimiento, bootstrap en dos pasos; actualiza `README.md:21-22` y `:79`.
+  Paga `f3-demo-accounts-cannot-log-in` y la receta del operador de `R4-001`. · commit: —
+- **T13 · S9** · inline · Barrido de cierre de fase (regla 11): cada fila con dueño `F6` pagada o
+  re-dueñada con la razón escrita; `verify-backlog.sh` y su self-test verdes; DoD de S9 corrido
+  sobre el binario único. · commit: —
+
+## Deuda del backlog en esta fase
+
+- Pagan acá: `R3-panel-body-size-unbounded` (T9), `f3-demo-accounts-cannot-log-in` (T12) y la parte
+  de documentación de `R4-001` (T12).
+- No entra: `password-reset-flow-missing` — decisión de producto abierta; el wizard no inventa un
+  flujo de reseteo.
+- Al cerrar la fase (T13) ninguna fila puede quedar escrita contra `F6` sin pagar: la regla 11
+  prohíbe cerrar una fase con deuda propia sin disposición escrita.
+
+## Log
+
+- **L1** — Pedido del owner (verbatim): «Dale con F6... luz verde».
+- **L2** — Corrección del owner (verbatim): «Tuviste en cuenta los pendientes del backlog que deben
+  entrar en esta F6 y los que debemos cerrar al terminar la fase?». Consecuencia: la deuda de la
+  fase se nombra en `## Deuda del backlog en esta fase` y la de T13, y ninguna fila del ledger tenía
+  dueño `F6` antes de este documento (`grep '\*\*F6\*\*'` → 0 coincidencias).
+- **L3** — Decisión S13 (`--purge-data`): el owner pidió recomendación («tu pregunta se refiere a
+  qué borrar o a qué preservar? necesito recomendación») y aceptó la política propuesta.
+- **L4** — Decisión S14 (macOS): «macOS entregable real».
+- **L5** — Decisión S16 (allowlist): «Documentar las dos, con advertencia».
+- **L6** — Decisión S15 (pinneo): «Checksums de GoReleaser».
+- **L7** — Estado inicial verificado: `scripts/` no existía, no había `.goreleaser*` ni workflow de
+  release, `docs/pairing.md` sólo documentaba la allowlist de `telegram` (`:172-206`) y no había
+  `launchd`/macOS en ningún doc. `README.md:21-22` decía «No installers yet — those land with F6».

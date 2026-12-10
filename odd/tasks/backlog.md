@@ -69,7 +69,7 @@
 > **cada** fila de `Abiertos` nombre una de esas formas (`stale-owner`), así que un id de fase cerrada
 > sin fase nombrada es un `FAIL`, no un dueño.
 
-## Abiertos (45)
+## Abiertos (47)
 
 | R3-sentinel-order-asserted-not-proven | **Segundo barrido post-F6** — PRIMERO de la lista (decisión del owner 2026-12-09). La identidad del rechazo en `mapAccountConstraint` sale de lecturas de existencia, y el **orden** («owner gana sobre email, email sobre phone») está medido pero **no pineado por ningún test**. Si una versión del driver ordena distinto, una colisión de email durante el alta del Owner respondería «ya existe un owner» y el operador arreglaría el campo equivocado. Es un hueco de prueba que introdujo L5 al cambiar texto por orden: fix anotado, un test que fuerce dos constraints violadas a la vez y pina cuál gana |
 | R3-diagnostic-read-toctou | **Segundo barrido post-F6** — PRIMERO de la lista (decisión del owner 2026-12-09). Las lecturas de diagnóstico corren **después** del insert fallido: una fila que colisionaba al escribir puede borrarse antes de leer (el rechazo degrada a error interno) y una insertada en la ventana puede hacer match sin haber causado el fallo |
@@ -126,7 +126,10 @@
 | R3-5 (review-68f3ef68636ecdaa) | La tabla de hashes ilegibles duplica dos casos de `TestVerifyRejectsForeignParameters`; con dos suites separadas los bordes (vacío, campos de más, base64 roto, largos, cola truncada) pueden derivar | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **Próxima unidad que toque `password_test.go`** — consolidar en una sola tabla sin perder ningún borde |
 | R4-001 (review-a66bc54473160a48) | Con la escalera como única regla, un atacante que falla una vez por ventana mantiene al identificador en denegación indefinida (RF13 prohíbe el lock-out permanente); las salidas son un login exitoso o el comando del operador, y hoy no hay handler que llame al gate | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216) — al conectar el handler: emitir la alerta de `SustainedThrottle` y documentar la receta del operador en el README de instalación. Decisión del owner registrada en L15 |
 
-## Aceptados (46)
+| R3-timeout-overflow (review-5dcbced921c9f549) | **F6** — `--download-timeout` acepta un valor numérico mayor que el rango entero del shell: la comparación `[ "$2" -le 0 ]` falla y el guard se saltea, así que el valor gigante pasa a `curl --max-time`. Es cosmético (ningún operador escribe 20 dígitos) pero el guard está para rechazar, no para fallar de costado. Fix: validar por forma (sólo dígitos) y con un techo explícito antes de comparar, en el mismo unit que toque T1 |
+| R4-002 (review-5dcbced921c9f549) | **F6** — el techo por intento subió a 900 s y hay hasta 4 intentos por archivo, así que un host colgado puede stallar una descarga hasta 3600 s (dos archivos ⇒ ~2 h de peor caso). Sigue siendo mejor que la línea base —que no tenía techo alguno y colgaba para siempre—, pero el peor caso y el comando para bajarlo (`--download-timeout`) deben estar declarados en la documentación de instalación (T12), no descubiertos por el operador |
+
+## Aceptados (47)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
@@ -178,9 +181,11 @@
 | R3-001 (review-c678ffaf1e71ea84) | `design/internal-panel/handoffs.json` guarda **un** artboard «chosen» mientras la decisión fue una por pantalla (`01` para el acceso, `02` para el board): un consumidor que lea sólo ese archivo puede tomar la elección de una pantalla como la decisión completa | **Aceptado** — la fuente de verdad es L10 de `odd/tasks/internal-panel.md`; `handoffs.json` es estado de la herramienta y no se lee como decisión |
 | R1-selfdeclared-owner-list (review-8f329ebb30c70232) | El guard nuevo lee su lista de dueños admitidos del mismo ledger que valida, así que un autor puede admitir cualquier forma —incluso un task id de una fase cerrada— editando la línea de declaración en vez de arreglar la fila: la herramienta obliga consistencia con la declaración, no corrección de la declaración | **Aceptado por diseño** — es el precio de que la lista no pueda derivar de la fase que exige, y el blind spot está declarado en el encabezado del script (regla 3). El control es humano: la declaración se lee en el diff de cada cambio al ledger. Endurecerlo exigiría un registro de fases abiertas y cerradas fuera del ledger, otra fuente de verdad que mantener |
 
-## Cerrados (205)
+| R2-test-sha256-of-duplication (review-23a82386c0a01136) | **Aceptado por diseño** — el installer es un archivo único (`bash install.sh`), así que no puede importar un helper del repo sin depender de su propia ruta o de un segundo archivo descargado; la copia del digest en el test es deliberada y ahora está declarada en el header para que el próximo lector no intente unificarla. Nota de la misma unidad: los HTTP no-2xx **no** se reintentan a propósito (5xx incluido) —el status es la evidencia accionable y reintentar un 404/403 hace esperar 6 s por una respuesta que ya explicó el problema—, y el conjunto de clases transitorias queda escrito en `download_is_transient` por si el owner quiere ampliarlo |
 
-### Fixed (194)
+## Cerrados (219)
+
+### Fixed (208)
 
 | ID | Evidencia |
 |---|---|
@@ -378,6 +383,22 @@
 | R3-001 (review-582051e9f0478646) | **Fixed — T4, slice S2 de la unidad (advisories de T3)**: el flag se bindea (`createOwner := flags.Bool(...)`, `cmd/server/setup.go:101`) y el camino se elige por `*createOwner` (`:127`), no por la presencia en `flags.Visit`, así que `=false` ya no pide el alta; los cuatro flags del Owner se siguen rechazando cuando el alta no se pidió. `TestRunSetupCreateOwnerFalseCreatesNothing` (`cmd/server/setup_test.go:574`) pinnea que `--create-owner=false --phone --email --password-stdin` falla nombrando la regla y no deja ni archivo de base |
 | R3-002 (review-582051e9f0478646) | **Fixed — T4, slice S2 de la unidad (advisories de T3)**: `readPassword` (`cmd/server/setup.go:264`) exige que la segunda lectura conteste `io.EOF` y rechaza con un `setup: ` en español —«la contraseña no puede tener saltos de línea»— cualquier stream que traiga otra línea, antes de resolver la base, en vez de truncar el secreto. `TestRunSetupCreateOwnerRejectsAPasswordWithALineBreak` (`cmd/server/setup_test.go:603`) pinea el rechazo y la ausencia de archivo |
 | R3-003 (review-582051e9f0478646) | **Fixed — T4, slice S2 de la unidad (advisories de T3)**: `mapOwnerConstraint` (`internal/repository/owner.go:72`) exige primero la frase `UNIQUE constraint failed` (`:77`) y sólo entonces matchea el token de columna o el nombre del índice, así que un fallo que no es de unicidad vuelve envuelto como error interno; los tres sentinels y su comportamiento ante violaciones reales quedan intactos. `TestCreateOwnerLeavesANonUniqueFailureInternal` (`internal/repository/owner_test.go:153`) lo fuerza con un trigger que aborta con «write failed: accounts.role check» y comprueba que no es ningún sentinel |
+
+| R3-001 (review-7c157bbdc56c8652) | **Fixed (T1b, 8536c04)** — `VERSION=""` pisaba la env heredada y el `--help` prometía `VERSION=<v>`: ahora `scripts/install.sh:72` usa `VERSION="${VERSION:-}"` y el caso `version_from_environment_installs` la ejerce con la env propagada (`run_install_inheriting_version`), no con `env -u VERSION`. El refuter del review de T1 lo había marcado `refuted`; la medición del padre dice lo contrario y esta fila conserva la corrección |
+| R3-004 (review-7c157bbdc56c8652) | **Fixed (T1b, 8536c04)** — el harness hacía `env -u VERSION` en todos los casos, así que el camino de la env no tenía aserción: ahora un helper la propaga y un caso la verifica, que es lo que hacía falta para que `R3-001` no pudiera volver sin que se note |
+| R4-002 (review-7c157bbdc56c8652) | **Fixed (T1b, 8536c04)** — la descarga no tenía timeouts ni reintentos: `download()` (`scripts/install.sh:382-410`) usa `--connect-timeout 10 --max-time 300 --retry 3 --retry-delay 2` y `--write-out '%{http_code}'`, y `DOWNLOAD_ERROR` separa «no response from <url>» de «the server answered HTTP <status>»; el caso `download_uses_timeouts_and_retries` lo pinea con match de token exacto (un primer intento pasaba por matchear `--retry-delay`) |
+| R3-003 (review-7c157bbdc56c8652) | **Fixed (T1b, 8536c04)** — el hint comparaba por substring: `normalise_dir()` + `resolve_install_dir` normalizan barras finales antes del chequeo, con el caso `path_hint_with_trailing_slash` |
+| R2-sha256-tool-string (review-7c157bbdc56c8652) | **Fixed (T1b, 8536c04)** — `sha256_tool()` devolvía «comando + flags» que había que partir sin comillas (con un `shellcheck disable` tapando el patrón): ahora `sha256_tool_name()` da el nombre pelado y `sha256_of()` es la única implementación del digest |
+| R2-checksums-name-ordering (review-7c157bbdc56c8652) | **Fixed (T1b, 8536c04)** — `_checksums_name` se declara antes de la función que la lee, así que su dependencia dejó de ser invisible en el sitio de definición |
+| R2-fixture-coupling (review-7c157bbdc56c8652) | **Fixed (T1b, 8536c04)** — `build_fixtures` deriva el nombre del asset de `VERSION_UNDER_TEST` con el helper `asset_name`, en vez de recibirlo como `$1` anónimo que debía coincidir a mano con el stub de curl |
+| R3-002 (review-7c157bbdc56c8652) | **Fixed (5455f10, corrección de T1)** — el watchdog del probe mataba el subshell y no el binario: el subshell ahora hace `exec env`, el pid del watchdog **es** el binario, y el timeout escala TERM → KILL. El caso de regresión pinea el estado final (ningún hijo vivo al salir el installer); en bash ≥5 el código viejo también lo pasa por la exec-optimization, que es exactamente lo que `exec` deja de asumir |
+
+| R3-001 (review-23a82386c0a01136) | **Fixed (T1c)** — cada exit ≠ 0 de `curl` se clasifica por código (`download_failure_class`, `scripts/install.sh:421-433`): DNS/conexión 6/7, timeout 28 con el techo usado, transferencia interrumpida 18/56, escritura/lectura local 23/26, TLS 35/51/58/60 y `curl failed with exit N` para el resto. Un fallo de disco ya no se reporta como «no response from». Casos: `download_local_write_failure_is_not_retried`, `download_unknown_exit_names_curl` |
+| R2-download-error-class-lumping (review-23a82386c0a01136) | **Fixed (T1c)** — la misma corrección: el header prometía dos clases distinguibles y ahora el fallo no-transporte tiene la suya, así que el operador no es apuntado a la red cuando el problema es local |
+| R4-003 (review-23a82386c0a01136) | **Fixed (T1c)** — el script hace su propio bucle de intentos (un `curl` por intento, sin `--retry`), así que la negativa cuenta los intentos **hechos** («4 of 4 attempts made») y usa «not retried» para los no transitorios, en vez de afirmar reintentos que `curl` no hizo |
+| R2-download-error-retry-wording (review-23a82386c0a01136) | **Fixed (T1c)** — cubierto por lo anterior: no quedó ningún conteo de reintentos hardcodeado en el texto de negativa |
+| R4-002 (review-23a82386c0a01136) | **Fixed (T1c)** — cada intento imprime su línea y cada espera anuncia el siguiente (`attempt 1/4 to <url>`, `retrying in 2s: attempt 2/4 to <url>`), así que el operador no mira veinte minutos de silencio |
+| R4-001 (review-23a82386c0a01136) | **Fixed (T1c)** — el techo es **por intento**, subió a 900 s por defecto y es configurable con `--download-timeout <s>` (validado: entero > 0; `--dry-run` imprime los límites de red). El mensaje de timeout nombra el valor usado: `download_timeout_failure_names_the_ceiling` |
 
 ### Obsolete (11)
 
