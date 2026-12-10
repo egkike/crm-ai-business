@@ -23,17 +23,34 @@
 #     file with no line for the exact asset, or a digest that does not match
 #     aborts BEFORE anything is written to the install directory. Downloads land
 #     in `mktemp -d` and a trap removes them on every exit path, errors included.
-#   - Bounded network with distinguishable failures: every download retries a
-#     transient error inside a fixed --connect-timeout/--max-time, and a refusal
-#     names the class — "no response from <url>" when the server never answered,
-#     "the server answered HTTP <status>" when it did. `--fail` is not used: it
-#     would collapse every HTTP error into curl's exit 22 and hide the status.
+#   - Bounded network with distinguishable failures: every attempt is bounded
+#     on its own by --connect-timeout and a PER-ATTEMPT transfer ceiling
+#     (--max-time, 900s by default, adjustable with --download-timeout <seconds>),
+#     and the refusal names the class of the failure taken from curl's exit code —
+#     a DNS/connect failure, a timeout (quoting the ceiling used), a local
+#     write/read error, a TLS/certificate problem, an interrupted transfer, or an
+#     unknown exit quoted as-is — instead of lumping every non-zero exit into one
+#     "connection problem" that sends the operator chasing the network when the
+#     fault is local. `--fail` is not used: it would collapse every HTTP error
+#     into curl's exit 22 and hide the status, so "the server answered HTTP
+#     <status>" stays its own class.
+#   - Visible, honest retries: the retry loop lives in this script, not in curl's
+#     --retry. Every attempt prints a line and every wait prints the attempt it
+#     leads to, so a slow link is never twenty minutes of silence, and the
+#     attempt count a refusal reports is the number of attempts this script
+#     actually made — never an assumption about retries curl may or may not have
+#     performed.
 #   - No sudo, ever: an install directory that cannot be written is a refusal
 #     that names the path and the reason, never a privilege escalation.
 #   - No guessing: without an explicit version (`--version <v>` or $VERSION) the
 #     script aborts; it never resolves "latest".
 #   - Only `curl`, `tar` and `sha256sum` (or macOS `shasum -a 256`) are required,
 #     which is what a clean VPS and a stock macOS provide.
+#   - `sha256_of` is deliberately duplicated in scripts/install_test.sh: this file
+#     must stay a single self-contained script that is fetched and run on its own,
+#     so it cannot import a helper from the repository, and the suite needs the
+#     same tool choice to build the fixtures it verifies. That copy is on purpose —
+#     do not "fix" the duplication.
 #   - Every refusal is an English, parseable line on stderr and a non-zero exit:
 #     1 for a runtime refusal, 2 for a usage error.
 #
@@ -53,11 +70,14 @@ readonly SUPPORTED_PLATFORMS="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64"
 readonly PROBE_TIMEOUT_TICKS=20
 
 # Network bounds, so a hanging or flapping release server becomes a deterministic
-# refusal instead of an installer that waits forever or retries silently.
-readonly CURL_CONNECT_TIMEOUT=10 # seconds allowed to establish the connection
-readonly CURL_MAX_TIME=300       # ceiling for one whole attempt
-readonly CURL_RETRIES=3          # extra attempts on a transient failure
-readonly CURL_RETRY_DELAY=2      # seconds between attempts
+# refusal instead of an installer that waits forever or retries silently. The
+# transfer ceiling is PER ATTEMPT: a slow but healthy link must not be cut off
+# because four attempts share one budget, which is why the default is generous
+# and why --download-timeout exists.
+readonly CURL_CONNECT_TIMEOUT=10      # seconds allowed to establish the connection
+readonly DEFAULT_DOWNLOAD_TIMEOUT=900 # per-attempt transfer ceiling, in seconds
+readonly DOWNLOAD_RETRIES=3           # extra attempts after a transient failure
+readonly DOWNLOAD_RETRY_DELAY=2       # seconds to wait between attempts
 
 # Scratch state, initialised so the EXIT trap can read it under `set -u`.
 TMPDIR_WORK=""
@@ -73,6 +93,8 @@ VERSION="${VERSION:-}"
 INSTALL_DIR=""
 DRY_RUN=0
 PATH_HINT=1
+# Per-attempt transfer ceiling; --download-timeout overrides it per run.
+DOWNLOAD_TIMEOUT="${DEFAULT_DOWNLOAD_TIMEOUT}"
 
 usage() {
 	cat <<EOF
@@ -88,6 +110,11 @@ Options:
                       v1.2.3). May also be given as the VERSION environment
                       variable. There is no default: without it the script aborts.
   --install-dir <dir> destination directory (default: \$HOME/.local/bin)
+  --download-timeout <seconds>
+                      ceiling for ONE download attempt (default: 900). A
+                      transient failure is retried up to 3 times, so a full
+                      download can take up to 4 x this value; raise it on a slow
+                      link instead of editing this script.
   --dry-run           print every action and its destination; downloads and
                       writes nothing
   --no-path-hint      do not print the PATH instructions after installing
@@ -148,6 +175,21 @@ parse_args() {
 				usage_error "--install-dir requires a directory"
 			fi
 			INSTALL_DIR="$2"
+			shift 2
+			;;
+		--download-timeout)
+			if [ "$#" -lt 2 ]; then
+				usage_error "--download-timeout requires a number of seconds (e.g. --download-timeout 900)"
+			fi
+			case "$2" in
+			'' | *[!0-9]*)
+				usage_error "invalid --download-timeout: '$2' (expected a whole number of seconds)"
+				;;
+			esac
+			if [ "$2" -le 0 ]; then
+				usage_error "invalid --download-timeout: '$2' (must be greater than 0)"
+			fi
+			DOWNLOAD_TIMEOUT="$2"
 			shift 2
 			;;
 		--dry-run)
@@ -379,39 +421,114 @@ report_existing() {
 	info "${TARGET} exists but reports no readable version; installing ${VERSION} over it"
 }
 
+# download_failure_class names the layer that failed behind one curl exit code,
+# so the refusal points the operator at the real cause. A single "no response /
+# connection refused / timeout" message for every non-zero exit is worse than no
+# message: it blames the network for a local write error and hides that a
+# certificate was rejected.
+download_failure_class() {
+	local rc="$1" url="$2"
+
+	case "$rc" in
+	6 | 7) printf 'could not reach the release host: %s' "$url" ;;
+	28) printf 'the transfer timed out after %ss: %s' "$DOWNLOAD_TIMEOUT" "$url" ;;
+	23 | 26) printf 'could not write or read the temporary file: %s' "$url" ;;
+	35 | 51 | 58 | 60) printf 'TLS certificate or handshake problem: %s' "$url" ;;
+	18 | 56) printf 'the transfer was interrupted: %s' "$url" ;;
+	*) printf 'curl failed with exit %s: %s' "$rc" "$url" ;;
+	esac
+}
+
+# download_is_transient decides whether another attempt can help. A DNS/connect
+# failure, a timeout and an interrupted transfer are worth retrying; a local
+# write/read error, a TLS/certificate problem and an unknown exit code are not,
+# so those are refused at once and the message says they were not retried instead
+# of implying a retry that never happened.
+download_is_transient() {
+	case "$1" in
+	6 | 7 | 18 | 28 | 56) return 0 ;;
+	esac
+	return 1
+}
+
+# download_status_is_transient says whether an HTTP status is worth another
+# attempt. These are the classes curl's own --retry used to cover before the
+# script owned the loop: a rate limit and the server-side 5xx family, which is
+# what a release host answers during a rollout. Everything else (404 for a
+# missing asset, 401/403 for a private release) is the operator's evidence and is
+# reported at once instead of costing seconds of wait.
+download_status_is_transient() {
+	case "$1" in
+	408 | 429 | 5[0-9][0-9]) return 0 ;;
+	esac
+	return 1
+}
+
 # download fetches one release file into the scratch directory and leaves the
-# reason of a failure in DOWNLOAD_ERROR. The two failure classes stay apart on
-# purpose: "the server never answered" (refused, unreachable, timed out) is a
-# different problem from "the server answered with an error status", and the
-# operator needs the HTTP status in the message. `--fail` is deliberately
-# absent: it collapses every HTTP error into curl's exit 22 and hides it.
+# reason of a failure in DOWNLOAD_ERROR. Three things are deliberate:
+#   - The retry loop is here, not in curl's --retry. One curl call per attempt is
+#     what makes an attempt printable as it starts and the attempt count in the
+#     refusal a fact; curl's internal retries are invisible and skip failures it
+#     does not consider transient, so "after N retries" would be a guess.
+#   - A non-zero exit is classified by curl's exit code (see
+#     download_failure_class), and only a transient class is retried.
+#   - An HTTP error status stays its own class and is NOT retried: the status the
+#     server answered is the actionable evidence, and `--fail` is deliberately
+#     absent because it would collapse every HTTP error into curl's exit 22 and
+#     hide that status.
 download() {
-	local url="$1" out="$2" status="" rc=0
+	local url="$1" out="$2" status="" rc=0 attempt=1 class=""
+	local total=$((DOWNLOAD_RETRIES + 1))
 
 	DOWNLOAD_ERROR=""
-	status="$(curl --silent --show-error --location \
-		--connect-timeout "$CURL_CONNECT_TIMEOUT" \
-		--max-time "$CURL_MAX_TIME" \
-		--retry "$CURL_RETRIES" \
-		--retry-delay "$CURL_RETRY_DELAY" \
-		--write-out '%{http_code}' \
-		--output "$out" "$url")" || rc=$?
+	while :; do
+		info "attempt ${attempt}/${total} to ${url}"
+		rc=0
+		status="$(curl --silent --show-error --location \
+			--connect-timeout "$CURL_CONNECT_TIMEOUT" \
+			--max-time "$DOWNLOAD_TIMEOUT" \
+			--write-out '%{http_code}' \
+			--output "$out" "$url")" || rc=$?
 
-	if [ "$rc" -ne 0 ]; then
+		if [ "$rc" -eq 0 ]; then
+			case "$status" in
+			2[0-9][0-9]) return 0 ;;
+			esac
+			rm -f "$out" 2>/dev/null || true
+			if [ -z "$status" ] || [ "$status" = "000" ]; then
+				DOWNLOAD_ERROR="no response from ${url} (curl reported no HTTP status)"
+				return 1
+			fi
+			# The baseline delegated this to curl's --retry, so dropping it would fail an
+			# install on a rollout blip that used to succeed.
+			if download_status_is_transient "$status"; then
+				if [ "$attempt" -ge "$total" ]; then
+					DOWNLOAD_ERROR="the server answered HTTP ${status} for ${url} (${attempt} of ${total} attempts made)"
+					return 1
+				fi
+				attempt=$((attempt + 1))
+				info "retrying in ${DOWNLOAD_RETRY_DELAY}s: attempt ${attempt}/${total} to ${url} (HTTP ${status})"
+				sleep "$DOWNLOAD_RETRY_DELAY"
+				continue
+			fi
+			DOWNLOAD_ERROR="the server answered HTTP ${status} for ${url} (not retried)"
+			return 1
+		fi
+
 		rm -f "$out" 2>/dev/null || true
-		DOWNLOAD_ERROR="no response from ${url} after ${CURL_RETRIES} retries (curl exit ${rc}: connection refused, unreachable, or a transfer timeout past ${CURL_MAX_TIME}s)"
-		return 1
-	fi
-	case "$status" in
-	2[0-9][0-9]) return 0 ;;
-	esac
-	rm -f "$out" 2>/dev/null || true
-	if [ -z "$status" ] || [ "$status" = "000" ]; then
-		DOWNLOAD_ERROR="no response from ${url} (curl reported no HTTP status)"
-		return 1
-	fi
-	DOWNLOAD_ERROR="the server answered HTTP ${status} for ${url}"
-	return 1
+		class="$(download_failure_class "$rc" "$url")"
+		if ! download_is_transient "$rc"; then
+			DOWNLOAD_ERROR="${class} (curl exit ${rc}; not retried, this failure is not transient)"
+			return 1
+		fi
+		if [ "$attempt" -ge "$total" ]; then
+			DOWNLOAD_ERROR="${class} (curl exit ${rc}; ${attempt} of ${total} attempts made)"
+			return 1
+		fi
+		attempt=$((attempt + 1))
+		info "retrying in ${DOWNLOAD_RETRY_DELAY}s: attempt ${attempt}/${total} to ${url}"
+		sleep "$DOWNLOAD_RETRY_DELAY"
+	done
 }
 
 # expected_digest prints the digest lines the checksums file carries for the
@@ -546,6 +663,7 @@ report_dry_run() {
 	info "  destination:    ${TARGET} (${state})"
 	info "  checksums url:  ${CHECKSUMS_URL}"
 	info "  asset url:      ${ASSET_URL}"
+	info "  network bounds: ${DOWNLOAD_TIMEOUT}s per attempt, up to $((DOWNLOAD_RETRIES + 1)) attempts"
 	info "  would: download ${CHECKSUMS_NAME} and ${ASSET_NAME} into a temporary directory"
 	info "  would: verify the SHA256 of ${ASSET_NAME} with ${digest_tool} and abort on any mismatch"
 	info "  would: extract the archive and check that the '${PROG_NAME}' binary is at its root"

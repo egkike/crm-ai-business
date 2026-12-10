@@ -103,6 +103,17 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   desde `https://github.com/egkike/crm-ai-business/releases/download/v${VERSION}` (constantes del header
   del script; T10 los publica tal cual).
   · **T1b** (endurecimiento que pagó el review de T1, `review-7c157bbdc56c8652`): paga `VERSION` heredada pisada (el CRITICAL que el review marcó «refuted» por error), `R4-002` (timeouts/reintentos y fallo de transporte distinguido del status HTTP, sin `--fail`), `R3-003` (hint de PATH con `INSTALL_DIR` normalizado), `R2-sha256-tool-string` y la higiene `R2-checksums-name-ordering`/`R2-fixture-coupling` · commit: `fix(install): honor inherited VERSION, bound downloads and normalise paths`
+  · **T1c** (mensajería de `download()`, los siete hallazgos no bloqueantes del review de T1b
+  `review-23a82386c0a01136`): clasifica el fallo por exit de `curl` en vez de agruparlo
+  (`R3-001`/`R2-download-error-class-lumping`: 6,7 «could not reach the release host» · 28 timeout con el
+  valor usado · 23,26 I/O local · 35,51,58,60 TLS/certificado · 18,56 transferencia interrumpida · otro
+  «curl failed with exit N», y el status HTTP queda como su propia clase); `R4-002` imprime una línea por
+  intento y por espera, con el bucle de reintento en el script (un `curl` por intento, ya no `--retry`);
+  `R4-003`/`R2-download-error-retry-wording` cuenta los intentos realmente hechos («4 of 4 attempts made»)
+  o dice «not retried» cuando la clase no es transitoria, nunca «after N retries»; `R4-001` sube el techo
+  **por intento** a 900 s con `--download-timeout <segundos>`; `R2-test-sha256-of-duplication` se deja
+  como está y el header del script explica por qué la copia del test es deliberada · commit:
+  `fix(install): classify download failures and make retries visible`
 - **T2 · S5** · inline · `scripts/install.sh`: servicio systemd `--user` + `linger` en Linux,
   instalación idempotente de la unidad, rutas por XDG. · commit: —
 - **T3 · S5,S14** · writer · `scripts/install.sh`: plist `launchd` en macOS (sin root, `KeepAlive`

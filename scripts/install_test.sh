@@ -50,6 +50,7 @@ SET_OS="Linux"
 SET_ARCH="x86_64"
 PATH_EXTRA=""
 TRANSPORT_FAIL=""
+CURL_EXIT=""
 OUT=""
 STATUS=0
 
@@ -173,8 +174,10 @@ write_stubs() {
 	# curl stub: maps the URL's last path segment to a fixture file and answers a
 	# 2xx status through --write-out, the way the real curl does for a completed
 	# transfer. A missing fixture answers 404 with exit 0 (the installer does not
-	# pass --fail, so an HTTP error is NOT a curl error), and
-	# FAKE_CURL_TRANSPORT_FAIL simulates a server that never answers at all.
+	# pass --fail, so an HTTP error is NOT a curl error). Two knobs simulate a
+	# transport failure: FAKE_CURL_EXIT injects one concrete curl exit code, and
+	# FAKE_CURL_TRANSPORT_FAIL is the shorthand for a server that never answers
+	# (exit 7). FAKE_CURL_EXIT wins when both are set.
 	cat >"$STUBS/curl" <<'STUB'
 #!/usr/bin/env bash
 set -uo pipefail
@@ -209,9 +212,18 @@ done
 if [ -n "${FAKE_CURL_LOG:-}" ]; then
 	printf '%s\n' "$url" >>"$FAKE_CURL_LOG"
 fi
+if [ -n "${FAKE_CURL_EXIT:-}" ]; then
+	printf 'curl: (%s) simulated failure\n' "$FAKE_CURL_EXIT" >&2
+	exit "$FAKE_CURL_EXIT"
+fi
 if [ -n "${FAKE_CURL_TRANSPORT_FAIL:-}" ]; then
 	printf 'curl: (7) Failed to connect to the release host\n' >&2
 	exit 7
+fi
+if [ -n "${FAKE_CURL_STATUS:-}" ]; then
+	if [ -n "$write_out" ]; then printf '%s' "$FAKE_CURL_STATUS"; fi
+	printf 'curl: (22) The requested URL returned error: %s\n' "$FAKE_CURL_STATUS" >&2
+	exit 0
 fi
 fixture="${FAKE_FIXTURE_DIR:-}/${url##*/}"
 if [ -z "$out" ] || [ ! -f "$fixture" ]; then
@@ -303,6 +315,8 @@ invoke_installer() {
 		FAKE_CURL_LOG="${CURL_LOG}"
 		FAKE_CURL_ARGS_LOG="${CURL_ARGS_LOG}"
 		FAKE_CURL_TRANSPORT_FAIL="${TRANSPORT_FAIL}"
+		FAKE_CURL_EXIT="${CURL_EXIT}"
+		FAKE_CURL_STATUS="${STATUS_HTTP:-}"
 		FAKE_UNAME_S="${SET_OS}"
 		FAKE_UNAME_M="${SET_ARCH}"
 	)
@@ -335,6 +349,7 @@ run_case() {
 	SET_ARCH="x86_64"
 	PATH_EXTRA=""
 	TRANSPORT_FAIL=""
+	CURL_EXIT=""
 	OUT=""
 	STATUS=0
 
@@ -411,47 +426,174 @@ case_checksums_missing_aborts() {
 	assert_output_contains 'could not download the checksums file' || return 1
 	# The server answered: the refusal must name the status, not a connection failure.
 	assert_output_contains 'answered HTTP 404' || return 1
-	assert_output_not_contains 'no response from' || return 1
+	assert_output_not_contains 'could not reach the release host' || return 1
+	# An HTTP error status is its own class and is not retried.
+	if [ "$(download_count)" -ne 1 ]; then
+		fail_msg "expected exactly 1 attempt for an HTTP error status, got $(download_count)"
+		return 1
+	fi
 	assert_dir_empty "$dir" || return 1
 }
 
 # A server that never answers is a different failure from an HTTP error status,
-# and it must be reported as such (curl exit + the timeout that bounded it).
+# and it must be reported as such: the class comes from curl's exit code, every
+# attempt and every wait is printed, and the refusal counts the attempts the
+# SCRIPT made instead of claiming retries curl may never have performed.
 case_download_transport_failure_aborts() {
 	local dir="${SANDBOX}/install"
 	mkdir -p "$dir"
-	TRANSPORT_FAIL=1
+	CURL_EXIT=7
 	run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
 	assert_status_nonzero || return 1
-	assert_output_contains 'no response from' || return 1
+	assert_output_contains 'could not reach the release host' || return 1
 	assert_output_contains 'curl exit 7' || return 1
+	assert_output_contains 'attempt 1/4 to' || return 1
+	assert_output_contains 'attempt 4/4 to' || return 1
+	assert_output_contains 'retrying in' || return 1
+	assert_output_contains 'attempt 2/4 to' || return 1
+	# The attempt count is the script's, so no lumped "after N retries" claim.
+	assert_output_contains '4 of 4 attempts made' || return 1
+	assert_output_not_contains 'retries' || return 1
 	assert_output_not_contains 'answered HTTP' || return 1
 	assert_dir_empty "$dir" || return 1
 }
 
-# The download is bounded and retried, and it must not use --fail (which would
-# collapse an HTTP error into curl's exit 22 and hide the status).
-case_download_uses_timeouts_and_retries() {
+# A timeout names the ceiling that was actually used, and that ceiling is what
+# --download-timeout set.
+case_download_timeout_failure_names_the_ceiling() {
+	local dir="${SANDBOX}/install"
+	mkdir -p "$dir"
+	CURL_EXIT=28
+	run_install --version "$VERSION_UNDER_TEST" --download-timeout 60 --install-dir "$dir"
+	assert_status_nonzero || return 1
+	assert_output_contains 'the transfer timed out after 60s' || return 1
+	assert_output_contains 'curl exit 28' || return 1
+	assert_output_contains '4 of 4 attempts made' || return 1
+	assert_dir_empty "$dir" || return 1
+}
+
+# A partial transfer is transient, so it is retried and the class says so.
+case_download_interrupted_transfer_is_retried() {
+	local dir="${SANDBOX}/install"
+	mkdir -p "$dir"
+	CURL_EXIT=18
+	run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
+	assert_status_nonzero || return 1
+	assert_output_contains 'the transfer was interrupted' || return 1
+	assert_output_contains 'curl exit 18' || return 1
+	assert_output_contains '4 of 4 attempts made' || return 1
+	assert_dir_empty "$dir" || return 1
+}
+
+# A local write/read failure is not a network problem and retrying cannot fix it:
+# the refusal names the class and says the attempt was not retried.
+case_download_local_write_failure_is_not_retried() {
+	local dir="${SANDBOX}/install"
+	mkdir -p "$dir"
+	CURL_EXIT=23
+	run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
+	assert_status_nonzero || return 1
+	assert_output_contains 'could not write or read the temporary file' || return 1
+	assert_output_contains 'curl exit 23' || return 1
+	assert_output_contains 'not retried' || return 1
+	if [ "$(download_count)" -ne 1 ]; then
+		fail_msg "expected exactly 1 attempt, got $(download_count); curl was asked for:"
+		sed 's/^/      | /' "$CURL_LOG" >&2
+		return 1
+	fi
+	assert_dir_empty "$dir" || return 1
+}
+
+# A rejected certificate is not transient either, and the message must not send
+# the operator looking for a network fault.
+case_download_tls_failure_is_not_retried() {
+	local dir="${SANDBOX}/install"
+	mkdir -p "$dir"
+	CURL_EXIT=60
+	run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
+	assert_status_nonzero || return 1
+	assert_output_contains 'TLS certificate or handshake problem' || return 1
+	assert_output_contains 'curl exit 60' || return 1
+	assert_output_contains 'not retried' || return 1
+	if [ "$(download_count)" -ne 1 ]; then
+		fail_msg "expected exactly 1 attempt, got $(download_count); curl was asked for:"
+		sed 's/^/      | /' "$CURL_LOG" >&2
+		return 1
+	fi
+	assert_dir_empty "$dir" || return 1
+}
+
+# An exit code outside the known classes still has to be reported verbatim.
+case_download_unknown_exit_names_curl() {
+	local dir="${SANDBOX}/install"
+	mkdir -p "$dir"
+	CURL_EXIT=12
+	run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
+	assert_status_nonzero || return 1
+	assert_output_contains 'curl failed with exit 12' || return 1
+	assert_output_contains 'not retried' || return 1
+	assert_dir_empty "$dir" || return 1
+}
+
+# Each attempt is bounded on its own, the script owns the retry loop (so one curl
+# call per attempt and the attempt count is real), and --fail stays absent because
+# it would collapse an HTTP error into curl's exit 22 and hide the status.
+case_download_bounds_each_attempt() {
 	local dir="${SANDBOX}/install" flag=""
+
 	run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
 	assert_status_zero || return 1
 	if [ ! -f "$CURL_ARGS_LOG" ]; then
 		fail_msg "the installer never invoked curl"
 		return 1
 	fi
-	for flag in --connect-timeout --max-time --retry --retry-delay; do
-		# Exact token match: `--retry` must not be satisfied by `--retry-delay`.
+	for flag in --connect-timeout --max-time; do
 		if ! grep -Eq -- "(^| )${flag}( |\$)" "$CURL_ARGS_LOG"; then
 			fail_msg "expected curl to be called with ${flag}; invocations:"
 			sed 's/^/      | /' "$CURL_ARGS_LOG" >&2
 			return 1
 		fi
 	done
+	if ! grep -Eq -- '--max-time 900( |$)' "$CURL_ARGS_LOG"; then
+		fail_msg "expected the default per-attempt ceiling --max-time 900; invocations:"
+		sed 's/^/      | /' "$CURL_ARGS_LOG" >&2
+		return 1
+	fi
 	if grep -q -- '--fail' "$CURL_ARGS_LOG"; then
 		fail_msg "curl must not be called with --fail (it hides the HTTP status):"
 		sed 's/^/      | /' "$CURL_ARGS_LOG" >&2
 		return 1
 	fi
+	if grep -Eq -- '(^| )--retry( |$)' "$CURL_ARGS_LOG"; then
+		fail_msg "curl must not retry internally: the script owns the retry loop, so a single call is one attempt:"
+		sed 's/^/      | /' "$CURL_ARGS_LOG" >&2
+		return 1
+	fi
+}
+
+# --download-timeout raises the per-attempt ceiling without editing the script.
+case_download_timeout_flag_is_honoured() {
+	local dir="${SANDBOX}/install"
+
+	run_install --version "$VERSION_UNDER_TEST" --download-timeout 1200 --install-dir "$dir"
+	assert_status_zero || return 1
+	if ! grep -Eq -- '--max-time 1200( |$)' "$CURL_ARGS_LOG"; then
+		fail_msg "expected --max-time 1200 after --download-timeout 1200; invocations:"
+		sed 's/^/      | /' "$CURL_ARGS_LOG" >&2
+		return 1
+	fi
+}
+
+case_invalid_download_timeout_aborts() {
+	run_install --version "$VERSION_UNDER_TEST" --download-timeout abc
+	assert_status_nonzero || return 1
+	assert_output_contains 'invalid --download-timeout' || return 1
+	assert_no_download || return 1
+
+	run_install --version "$VERSION_UNDER_TEST" --download-timeout 0
+	assert_status_nonzero || return 1
+	assert_output_contains 'must be greater than 0' || return 1
+	assert_no_download || return 1
 }
 
 case_checksums_without_asset_line_aborts() {
@@ -504,6 +646,8 @@ case_dry_run_writes_nothing() {
 	assert_status_zero || return 1
 	assert_output_contains 'dry-run' || return 1
 	assert_output_contains "${dir}/crm-ai-business" || return 1
+	# The bounds are part of the plan, so the operator sees them before running.
+	assert_output_contains 's per attempt' || return 1
 	assert_dir_empty "$dir" || return 1
 	assert_no_download || return 1
 	assert_dir_empty "${SANDBOX}/tmp" || return 1
@@ -587,6 +731,33 @@ STUB
 	return 1
 }
 
+# The baseline let curl's --retry cover a transient server status; the script now
+owns the loop, so a 503 must still be retried instead of failing the install on the
+first attempt of a rollout blip.
+case_transient_http_status_is_retried() {
+	local dir="${SANDBOX}/install"
+	STATUS_HTTP=503 run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
+	assert_status_nonzero || return 1
+	assert_output_contains "HTTP 503" || return 1
+	assert_output_contains "4 of 4 attempts made" || return 1
+	assert_path_absent "${dir}/crm-ai-business" || return 1
+	return 0
+}
+
+case_nontransient_http_status_is_not_retried() {
+	local dir="${SANDBOX}/install" attempts=0
+	STATUS_HTTP=403 run_install --version "$VERSION_UNDER_TEST" --install-dir "$dir"
+	assert_status_nonzero || return 1
+	assert_output_contains "not retried" || return 1
+	attempts="$(grep -c . "$CURL_LOG" 2>/dev/null || true)"
+	if [ "$attempts" -ne 1 ]; then
+		fail_msg "expected exactly one download attempt for a non-transient status; saw ${attempts}"
+		return 1
+	fi
+	assert_path_absent "${dir}/crm-ai-business" || return 1
+	return 0
+}
+
 case_unwritable_install_dir_aborts() {
 	local dir="${SANDBOX}/readonly"
 	if [ "$(id -u)" -eq 0 ]; then
@@ -623,7 +794,14 @@ main() {
 	run_case checksum_mismatch_aborts case_checksum_mismatch_aborts
 	run_case checksums_missing_aborts case_checksums_missing_aborts
 	run_case download_transport_failure_aborts case_download_transport_failure_aborts
-	run_case download_uses_timeouts_and_retries case_download_uses_timeouts_and_retries
+	run_case download_timeout_failure_names_the_ceiling case_download_timeout_failure_names_the_ceiling
+	run_case download_interrupted_transfer_is_retried case_download_interrupted_transfer_is_retried
+	run_case download_local_write_failure_is_not_retried case_download_local_write_failure_is_not_retried
+	run_case download_tls_failure_is_not_retried case_download_tls_failure_is_not_retried
+	run_case download_unknown_exit_names_curl case_download_unknown_exit_names_curl
+	run_case download_bounds_each_attempt case_download_bounds_each_attempt
+	run_case download_timeout_flag_is_honoured case_download_timeout_flag_is_honoured
+	run_case invalid_download_timeout_aborts case_invalid_download_timeout_aborts
 	run_case checksums_without_asset_line_aborts case_checksums_without_asset_line_aborts
 	run_case dry_run_writes_nothing case_dry_run_writes_nothing
 	run_case path_hint_with_trailing_slash case_path_hint_with_trailing_slash
@@ -631,6 +809,8 @@ main() {
 	run_case reinstall_same_version_is_noop case_reinstall_same_version_is_noop
 	run_case darwin_arm64_asset_selected case_darwin_arm64_asset_selected
 	run_case unwritable_install_dir_aborts case_unwritable_install_dir_aborts
+	run_case transient_http_status_is_retried case_transient_http_status_is_retried
+	run_case nontransient_http_status_is_not_retried case_nontransient_http_status_is_not_retried
 	run_case probe_kills_the_child_it_started case_probe_kills_the_child_it_started
 
 	printf '\n%d passed, %d failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
