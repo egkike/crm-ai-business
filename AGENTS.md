@@ -251,8 +251,14 @@ summary — the native lifecycle owns the mechanics; these rules bind the agent.
     **Before committing a unit that adds rows**, check that every new row's owner is valid by that
     rule: no review gate and no CI check catches a vague owner, so it is caught here or nowhere.
     `bash .github/scripts/verify-backlog.sh` checks that, plus the section counts against the rows
-    they declare and duplicate `id + lineage` pairs, in one run; it is a manual tool, so running it
-    is part of the check — a green run is evidence of that run, never a guarantee for the next edit.
+    they declare, duplicate `id + lineage` pairs and — since 2026-12-10 — that **every row of
+    `Abiertos` names an admitted owner form** (`stale-owner`), in one run. The admitted forms are
+    declared in the ledger itself, in its **Dueños admitidos en `## Abiertos`** line: a task id of a
+    phase that already closed (`T4` of `internal-panel`, `L4` of the sweep) is not one of them, so
+    editing that line is part of opening or closing a phase, and a ledger that never declares the
+    forms is rejected before any row is judged (`owner-forms-undeclared`). It is a manual tool, so
+    running it — and `bash .github/scripts/test-verify-backlog.sh` after touching the guard — is part
+    of the check: a green run is evidence of that run, never a guarantee for the next edit.
     **Phase closure sweeps its own rows**: before closing a phase, every row owned by a unit of
     that phase is either paid or re-owned with the reason written in the row — a phase does not
     close with rows written against it and never paid. An advisory that outlives one work unit
