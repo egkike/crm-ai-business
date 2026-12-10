@@ -64,7 +64,7 @@
 > `R3-002 (8e517be1)`, `R3-001 (c678ffaf)`—, y **seis** siguen siendo trabajo real y quedan con la fase
 > nombrada del segundo barrido post-F6 —`R3-001 (2de1e4cc)`, `R3-board-assignee-shows-uuid`,
 > `R3-001 (8e517be1)`, `R3-003 (2a037ca5)`, `R3-4 (68f3ef68)`, `R4-001 (a66bc544)`—. Conteos recontados
-> por fila: `Abiertos 45`, `Aceptados 45`, `Cerrados 205 = 194 Fixed + 11 Obsolete`. Y la clase no
+> por fila: `Abiertos 45`, `Aceptados 46`, `Cerrados 205 = 194 Fixed + 11 Obsolete` (la 46 es el advisory que dejó el review de este cambio: `R1-selfdeclared-owner-list`, aceptado por diseño con su razón escrita). Y la clase no
 > puede volver: la línea **Dueños admitidos** de arriba es obligatoria y el verificador exige que
 > **cada** fila de `Abiertos` nombre una de esas formas (`stale-owner`), así que un id de fase cerrada
 > sin fase nombrada es un `FAIL`, no un dueño.
@@ -126,7 +126,7 @@
 | R3-5 (review-68f3ef68636ecdaa) | La tabla de hashes ilegibles duplica dos casos de `TestVerifyRejectsForeignParameters`; con dos suites separadas los bordes (vacío, campos de más, base64 roto, largos, cola truncada) pueden derivar | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **Próxima unidad que toque `password_test.go`** — consolidar en una sola tabla sin perder ningún borde |
 | R4-001 (review-a66bc54473160a48) | Con la escalera como única regla, un atacante que falla una vez por ventana mantiene al identificador en denegación indefinida (RF13 prohíbe el lock-out permanente); las salidas son un login exitoso o el comando del operador, y hoy no hay handler que llame al gate | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216) — al conectar el handler: emitir la alerta de `SustainedThrottle` y documentar la receta del operador en el README de instalación. Decisión del owner registrada en L15 |
 
-## Aceptados (45)
+## Aceptados (46)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
@@ -176,6 +176,8 @@
 | R1-flash-name-path-mismatch (review-565c8859b18401a2) | Cosmético y de ventana: la cookie de flash tiene `Max-Age=60` aunque no se consuma, así que un kind viejo podría reaparecer tras reiniciar el navegador dentro de ese minuto. El borrado coincide con el alta (mismos atributos), y el comentario de la constante ya acota el caso | **Aceptado — sin acción**: el riesgo es nulo con un navegador que honra el borrado (probado con cookiejar). Se registra para que la decisión esté escrita, no reinventada |
 | R3-002 (review-8e517be1e68f32ee) | La rama no-op de `TakeTicket` (tomar un ticket que ya es mío) no revalida membresía de área ni estado: un staff que ya no pertenece al área del ticket recibe éxito silencioso. Coincide con la regla literal de RF9 («tomar un ticket **no asignado**») y la rama no escribe nada | **Aceptado — borde documentado**: no se cambia el comportamiento; si el owner quiere revalidar membresía incluso en el no-op, es una línea en el caso de uso y un test |
 | R3-001 (review-c678ffaf1e71ea84) | `design/internal-panel/handoffs.json` guarda **un** artboard «chosen» mientras la decisión fue una por pantalla (`01` para el acceso, `02` para el board): un consumidor que lea sólo ese archivo puede tomar la elección de una pantalla como la decisión completa | **Aceptado** — la fuente de verdad es L10 de `odd/tasks/internal-panel.md`; `handoffs.json` es estado de la herramienta y no se lee como decisión |
+| R1-selfdeclared-owner-list (review-8f329ebb30c70232) | El guard nuevo lee su lista de dueños admitidos del mismo ledger que valida, así que un autor puede admitir cualquier forma —incluso un task id de una fase cerrada— editando la línea de declaración en vez de arreglar la fila: la herramienta obliga consistencia con la declaración, no corrección de la declaración | **Aceptado por diseño** — es el precio de que la lista no pueda derivar de la fase que exige, y el blind spot está declarado en el encabezado del script (regla 3). El control es humano: la declaración se lee en el diff de cada cambio al ledger. Endurecerlo exigiría un registro de fases abiertas y cerradas fuera del ledger, otra fuente de verdad que mantener |
+
 ## Cerrados (205)
 
 ### Fixed (194)
