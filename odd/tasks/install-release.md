@@ -151,7 +151,20 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   por terminal y los documenta T12). · commit: —
 - **T5 · S7,S10** · inline · Paso opcional de la skill: copia del template versionado
   (`skills/recepcionista-negocio/SKILL.md`) al home de Hermes **sólo** con consent explícito; sin
-  consent no escribe nada y lo dice. · commit: —
+  consent no escribe nada y lo dice.
+  · commit: `feat(install): paso opcional de la skill de Hermes con consent explícito`
+  · nota: tres formas de decidir, ninguna implícita: `--install-skill` **es** el consent,
+  `--skip-skill` no pregunta y no escribe, y sin flag el installer **pregunta por `/dev/tty`** —
+  sin terminal, sin respuesta o con cualquier cosa que no sea `y`/`yes` la respuesta es **no** y el
+  run lo dice, nombrando `--install-skill`. El template va **embebido** en `install.sh` con heredoc
+  **entrecomillado** (`<<'SKILL_TEMPLATE_EOF'`), porque el archivo se baja y se ejecuta solo y no
+  puede leer el repositorio: es el mismo patrón que `render_unit` y `render_plist`, y el caso
+  `install_skill_flag_writes_the_versioned_template` diffea el archivo instalado contra
+  `skills/recepcionista-negocio/SKILL.md` para que la copia no derive. Idempotente como la unidad y
+  el plist (idéntico ⇒ no se toca), y un archivo que el operador editó **nunca** se pisa sin
+  `--force` (ese camino es un rechazo, no un warning). El paso escribe **exactamente un archivo**
+  y no toca el resto del home de Hermes. `--dry-run` imprime el plan del paso (pregunta, escritura o
+  `--skip-skill`) sin crear el directorio ni preguntar. Diez casos nuevos, **64 en total** verdes.
 - **T6 · S3,S13** · inline · `scripts/uninstall.sh`: dry-run por defecto, `--yes`, `--purge-data`
   con doble gate por `/dev/tty`, `--purge-skill` separado; reporta siempre lo que deja.
   · commit: `feat(install): uninstall con doble gate para los datos y purga de skill aparte`
@@ -201,6 +214,9 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
 - **Registradas por T6** (regla 11, no pagadas): las seis filas de los ocho advisories del review de
   T3 (`review-68f5b519b090f25b`) — `Abiertos` pasa de 53 a 59 con dueño `F6`. T6 no paga ninguna:
   son del paso del servicio y del suite de instalación, no del uninstaller nuevo.
+- **Registradas por T5** (regla 11, no pagadas): las seis filas de los advisories del review de T6
+  (`review-fb00dc92fade564e`) — `Abiertos` pasa de 59 a 65 con dueño `F6`. Las seis son del
+  desinstalador, no del paso de skill: T5 no paga ninguna.
 - No entra: `password-reset-flow-missing` — decisión de producto abierta; el wizard no inventa un
   flujo de reseteo.
 - Al cerrar la fase (T13) ninguna fila puede quedar escrita contra `F6` sin pagar: la regla 11
@@ -263,6 +279,22 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   Pendiente de esta unidad, declarado: el header de `scripts/install.sh` todavía dice que el
   uninstall y el paso de skill están fuera de alcance (`:9`) — se corrige cuando T5 entre, para no
   crear un delta de docs sobre un commit ya revisado.
+- **L11** — T5 (paso opcional de la skill) entregado. `install.sh` gana el step con consent
+  explícito y `install_test.sh` pasa de 54 a **64 casos**, todos verdes. Decisiones que quedaron
+  fijadas: (a) el consent es **explícito y por tres vías** — `--install-skill` lo da, `--skip-skill`
+  lo niega sin preguntar, y sin flag se **pregunta por `/dev/tty`** con default NO, así que un pipe
+  o una corrida sin terminal nunca escriben en el home de Hermes; (b) el template va embebido con
+  heredoc **entrecomillado** para que sus backticks y `$` no se expandan, y un caso diffea el
+  archivo instalado contra `skills/recepcionista-negocio/SKILL.md` (la plantilla de registro), así
+  que la copia no puede derivar en silencio; (c) un SKILL.md que el operador editó es un **rechazo**
+  que nombra `--force`, nunca un reemplazo silencioso; (d) el paso escribe **un solo archivo** y no
+  toca nada más del home de Hermes; (e) `--dry-run` no pregunta ni crea el directorio. El header de
+  `install.sh` dejó de decir que el uninstall y el paso de skill están fuera de alcance (era deuda
+  declarada en L10): ahora nombra T5 adentro y al uninstaller en su propio script. Registradas las
+  **seis filas** de los advisories del review de T6 (`review-fb00dc92fade564e`) con dueño `F6`;
+  `verify-backlog.sh` exit 0 y self-test 16/16 con `Abiertos 65` · `Aceptados 50` · `Cerrados 221`.
+  Nota de proceso: al insertar el heredoc de 124 líneas se rompió una asignación (`SKILL_PATH="`) y
+  `bash -n` lo cazó antes que nada — el chequeo de sintaxis no es ceremonia.
   **Slice**: una sola unidad de 1.418 líneas autoradas en un commit (código, suite, filas del ledger
   y este log juntos), el mismo orden de magnitud que T3 (~1.350) y bien por debajo del presupuesto
   de lens del nativo (~3.2k). Se entrega como un PR único: partir el suite del script que prueba
