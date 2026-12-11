@@ -17,8 +17,11 @@
 #
 # Usage: bash scripts/install_test.sh
 # Exit 0 only when every case passes. Each case prints one line:
-#   ok - <case name>     /     FAIL - <case name>
-# and a failure prints the observed status and output indented below it.
+#   ok - <case name>     /     FAIL - <case name>     /     skip - <case name> (<why>)
+# and a failure prints the observed status and output indented below it. A case whose
+# proof needs a TEST tool this host lacks (`script` for the pty cases) prints `skip - `
+# and is counted as skipped, never as a failure: a missing test tool says nothing about
+# the installer.
 #
 # It must run under bash 3.2 (macOS ships that), so no bash-4 features here.
 
@@ -50,8 +53,13 @@ FIXTURES=""
 NO_SERVICE_TOOLS_PATH=""
 
 CASE_INDEX=0
+CASE_NAME=""
 TESTS_PASSED=0
 TESTS_FAILED=0
+# Cases that could not run because this host lacks a TEST tool (a usable `script`,
+# `setsid`): they are counted and named, never turned into a failure — a missing
+# test tool says nothing about the installer.
+TESTS_SKIPPED=0
 
 # Per-case state, set by run_case and the case body.
 SANDBOX=""
@@ -61,6 +69,14 @@ SERVICE_LOG=""
 STUB_DIR=""
 HERMETIC_PATH=0
 FAKE_SYSTEMCTL_EXIT=""
+# Fails only `systemctl --user restart`: the knob that leaves daemon-reload, the state
+# probes and enable --now working, so the upgrade-restart failure is reachable on its own.
+FAKE_SYSTEMCTL_RESTART_EXIT=""
+# What the systemd stub reports from is-enabled/is-active: `enabled`/`active` by
+# default (a serving service), overridable per case to represent a unit the operator
+# stopped on purpose or disabled.
+SERVICE_ENABLED_STATE="enabled"
+SERVICE_ACTIVE_STATE="active"
 FAKE_LOGINCTL_EXIT=""
 FAKE_SYSTEMD_ANALYZE_EXIT=""
 FAKE_LAUNCHCTL_BOOTSTRAP_EXIT=""
@@ -264,6 +280,15 @@ assert_service_not_invoked() {
 	return 0
 }
 
+# skip_case is the SKIP pattern the uninstaller suite uses: a case whose proof needs
+# a test tool this host does not have stops here, prints one `skip - <name>` line and
+# the suite stays green. A missing tool is never a defect of the product.
+skip_case() {
+	TESTS_SKIPPED=$((TESTS_SKIPPED + 1))
+	printf 'skip - %s (%s)\n' "$CASE_NAME" "$1"
+	return 0
+}
+
 # download_count prints how many URLs the stub served (0 when it never ran).
 download_count() {
 	if [ ! -f "$CURL_LOG" ]; then
@@ -372,6 +397,13 @@ STUB
 	# systemd stubs: they record what the installer ASKED for and answer success,
 	# so the suite asserts the invocation (daemon-reload, enable --now, linger,
 	# verify) without a user session. The exit knobs simulate a refusing systemd.
+	# Two names per knob, on purpose: a CASE sets the case-facing SERVICE_*_STATE and
+	# build_env_args forwards it as the stub-facing FAKE_SYSTEMCTL_* value, so a case
+	# never has to know the stub's argument names and the stub never reads suite state.
+	# `is-enabled` and `is-active` are PROBES, not actions: the installer reads them
+	# to tell a serving service from one the operator stopped on purpose, so the stub
+	# answers with the real tool's shape — the word plus systemd's exit status — and
+	# two knobs decide what it reports.
 	cat >"$STUBS/systemctl" <<'STUB'
 #!/usr/bin/env bash
 set -uo pipefail
@@ -380,6 +412,36 @@ if [ -n "${FAKE_SYSTEMCTL_EXIT:-}" ]; then
 	printf 'systemctl: simulated failure\n' >&2
 	exit "$FAKE_SYSTEMCTL_EXIT"
 fi
+case "${1:-} ${2:-}" in
+'--user is-enabled')
+	if [ "${FAKE_SYSTEMCTL_ENABLED:-enabled}" = "enabled" ]; then
+		printf 'enabled\n'
+		exit 0
+	fi
+	printf '%s\n' "${FAKE_SYSTEMCTL_ENABLED}"
+	exit 1
+	;;
+'--user is-active')
+	if [ "${FAKE_SYSTEMCTL_ACTIVE:-active}" = "active" ]; then
+		printf 'active\n'
+		exit 0
+	fi
+	printf '%s\n' "${FAKE_SYSTEMCTL_ACTIVE}"
+	exit 3
+	;;
+'--user restart')
+	if [ -n "${FAKE_SYSTEMCTL_RESTART_EXIT:-}" ]; then
+		printf 'systemctl: simulated restart failure\n' >&2
+		exit "$FAKE_SYSTEMCTL_RESTART_EXIT"
+	fi
+	;;
+'--user enable'*)
+	if [ -n "${FAKE_SYSTEMCTL_ENABLE_EXIT:-}" ]; then
+		printf 'systemctl: simulated enable failure\n' >&2
+		exit "$FAKE_SYSTEMCTL_ENABLE_EXIT"
+	fi
+	;;
+esac
 exit 0
 STUB
 
@@ -442,39 +504,89 @@ STUB
 	build_path_without_service_tools "$NO_SERVICE_TOOLS_PATH" || return 1
 }
 
-# build_path_without_service_tools creates a private PATH holding every tool the
-# installer needs and NO service tool — neither systemd's nor launchctl, because the
-# suite runs on Linux AND on macOS, where the host's real launchctl would otherwise
-# satisfy `command -v launchctl` and turn the degradation case into a different test.
-# Symlinks to the host's own binaries keep it cheap; the release stubs are copied so
-# the fake server is what runs. The tool list is explicit on purpose: a missing entry
-# fails this suite loudly instead of silently turning the degradation case into a
-# different test.
-build_path_without_service_tools() {
+# DECLARED_TOOLS is the requirement set the installer declares in its header and in
+# the `Requires:` line of --help, and it is the list build_path_with_declared_tools
+# symlinks: one source for the case that proves the declaration is enough. A tool the
+# installer starts and this list omits breaks that case with "command not found",
+# which is exactly the drift the declaration exists to prevent.
+DECLARED_TOOLS="bash env awk cat chmod cmp cp dirname grep gzip head id mkdir mktemp mv rm sleep tar tr uname wc"
+# Either digest tool satisfies the gate; the host only has one of them in practice.
+DIGEST_TOOLS="sha256sum shasum"
+
+# link_declared_tools symlinks the declared tools into $1. A host that lacks a
+# declared tool is reported by the caller, except for the digest pair: the installer
+# needs ONE of the two and checks which one exists at runtime.
+link_declared_tools() {
 	local dir="$1" tool="" resolved="" missing=""
 
 	mkdir -p "$dir"
-	for tool in bash env awk cmp cp cat chmod dirname grep gzip head id mktemp mkdir mv rm sleep tar tr wc; do
+	for tool in $DECLARED_TOOLS $DIGEST_TOOLS; do
 		resolved="$(command -v "$tool" 2>/dev/null)" || resolved=""
 		if [ -z "$resolved" ]; then
+			case " ${DIGEST_TOOLS} " in
+			*" ${tool} "*) continue ;;
+			esac
 			missing="${missing} ${tool}"
 			continue
 		fi
 		ln -sf "$resolved" "${dir}/${tool}"
 	done
-	for tool in sha256sum shasum; do
-		resolved="$(command -v "$tool" 2>/dev/null)" || resolved=""
-		if [ -n "$resolved" ]; then
-			ln -sf "$resolved" "${dir}/${tool}"
-		fi
-	done
-	cp "$STUBS/curl" "$STUBS/uname" "$dir/"
-	chmod +x "${dir}/curl" "${dir}/uname"
-
 	if [ -n "$missing" ]; then
-		fail_msg "the no-service-tool PATH is missing tools:${missing}"
+		fail_msg "this host lacks declared tools:${missing}"
 		return 1
 	fi
+	return 0
+}
+
+# copy_stubs copies the named release/service stubs into $1. They are copies, not
+# symlinks, so the fake server and the fake service manager are what runs, and they
+# need `env` and `bash` to interpret them — both are declared tools.
+copy_stubs() {
+	local dir="$1" tool=""
+	shift
+	for tool in "$@"; do
+		# The stub REPLACES any symlink link_declared_tools made for the same name
+		# (uname is a declared tool AND a stub): copying through the link would write
+		# into the host's real binary.
+		rm -f "${dir}/${tool}"
+		cp "$STUBS/${tool}" "${dir}/${tool}" || return 1
+		chmod +x "${dir}/${tool}" || return 1
+	done
+	return 0
+}
+
+# build_path_without_service_tools creates a private PATH holding every tool the
+# installer declares and NO service tool — neither systemd's nor launchctl, because the
+# suite runs on Linux AND on macOS, where the host's real launchctl would otherwise
+# satisfy `command -v launchctl` and turn the degradation case into a different test.
+# Symlinks to the host's own binaries keep it cheap; the release stubs are copied so
+# the fake server is what runs.
+build_path_without_service_tools() {
+	local dir="$1"
+
+	link_declared_tools "$dir" || return 1
+	copy_stubs "$dir" curl uname || return 1
+	return 0
+}
+
+# build_path_without_loginctl is a host with systemd but no logind client: the unit is
+# written and enabled, and only the linger step degrades.
+build_path_without_loginctl() {
+	local dir="$1"
+
+	link_declared_tools "$dir" || return 1
+	copy_stubs "$dir" curl uname systemctl systemd-analyze || return 1
+	return 0
+}
+
+# build_path_with_declared_tools is the declared set plus the stubs of the host's
+# service managers: on such a host the complete service step runs, so this is the PATH
+# that proves the requirement list is neither over- nor under-declared.
+build_path_with_declared_tools() {
+	local dir="$1"
+
+	link_declared_tools "$dir" || return 1
+	copy_stubs "$dir" curl uname systemctl loginctl systemd-analyze launchctl || return 1
 	return 0
 }
 
@@ -560,6 +672,10 @@ build_env_args() {
 		FAKE_UNAME_M="${SET_ARCH}"
 		FAKE_SERVICE_LOG="${SERVICE_LOG}"
 		FAKE_SYSTEMCTL_EXIT="${FAKE_SYSTEMCTL_EXIT}"
+		FAKE_SYSTEMCTL_RESTART_EXIT="${FAKE_SYSTEMCTL_RESTART_EXIT}"
+		FAKE_SYSTEMCTL_ENABLE_EXIT="${FAKE_SYSTEMCTL_ENABLE_EXIT}"
+		FAKE_SYSTEMCTL_ENABLED="${SERVICE_ENABLED_STATE}"
+		FAKE_SYSTEMCTL_ACTIVE="${SERVICE_ACTIVE_STATE}"
 		FAKE_LOGINCTL_EXIT="${FAKE_LOGINCTL_EXIT}"
 		FAKE_SYSTEMD_ANALYZE_EXIT="${FAKE_SYSTEMD_ANALYZE_EXIT}"
 		FAKE_LAUNCHCTL_BOOTSTRAP_EXIT="${FAKE_LAUNCHCTL_BOOTSTRAP_EXIT}"
@@ -625,18 +741,28 @@ script_style() {
 # is a backdoor. The child's status travels inside the pty as a sentinel because
 # BSD script does not report it.
 run_install_with_tty() {
-	local answer="$1" style="" inner=""
+	local answer="$1" style="" inner="" quoted="" arg="" raw=""
 	shift
-	style="$(script_style)" || return 2
+	# A host without a usable `script` cannot prove a pty case at all: STATUS=2 is the
+	# signal every pty case turns into one `skip - ` line instead of a failure.
+	if ! style="$(script_style)"; then
+		STATUS=2
+		OUT=""
+		return 2
+	fi
 	build_env_args 1
-	inner="bash '${INSTALLER}'"
-	local arg
+	# Every word of the inner command is quoted with `printf %q` (bash 3.2 has it)
+	# instead of being wrapped in single quotes: an argument that CONTAINS a quote —
+	# a destination like o'brien — would otherwise break or silently alter the command
+	# that runs inside the pty.
+	quoted="$(printf '%q' "${INSTALLER}")"
+	inner="bash ${quoted}"
 	for arg in "$@"; do
-		inner="${inner} '${arg}'"
+		quoted="$(printf '%q' "${arg}")"
+		inner="${inner} ${quoted}"
 	done
 	inner="${inner}; printf '__STATUS:%s\\n' \$?"
 
-	local raw=""
 	if [ "${style}" = "gnu" ]; then
 		if [ -n "${answer}" ]; then
 			raw="$(printf '%s\n' "${answer}" | env "${ENVARGS[@]}" \
@@ -687,8 +813,8 @@ case_wizard_without_a_terminal_fails_closed() {
 case_wizard_installs_with_the_answers() {
 	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "" "y" "n" "y")" --wizard
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_output_contains "wizard: confirmed" || return 1
@@ -705,8 +831,8 @@ case_wizard_detects_the_previous_version_as_the_default() {
 	rm -f "$CURL_LOG"
 	run_install_with_tty "$(wizard_answers "" "" "y" "n" "y")" --wizard
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_output_contains "found an installed binary" || return 1
@@ -718,8 +844,8 @@ case_wizard_detects_the_previous_version_as_the_default() {
 case_wizard_declining_the_summary_installs_nothing() {
 	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "" "y" "n" "n")" --wizard
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_output_contains "wizard: cancelled" || return 1
@@ -730,8 +856,8 @@ case_wizard_declining_the_summary_installs_nothing() {
 case_wizard_never_creates_the_owner() {
 	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "" "y" "n" "y")" --wizard
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_output_contains "NOT run here" || return 1
@@ -745,8 +871,8 @@ case_wizard_never_creates_the_owner() {
 case_wizard_skill_answer_yes_installs_the_skill() {
 	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "" "y" "y" "y")" --wizard
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_path_present "$(skill_path)" || return 1
@@ -757,8 +883,8 @@ case_wizard_skill_answer_yes_installs_the_skill() {
 case_wizard_custom_directory_is_honored() {
 	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "${SANDBOX}/opt/bin" "y" "n" "y")" --wizard
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_path_present "${SANDBOX}/opt/bin/crm-ai-business" || return 1
@@ -768,8 +894,8 @@ case_wizard_custom_directory_is_honored() {
 case_wizard_dry_run_prints_the_plan_and_installs_nothing() {
 	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "" "y" "n" "y")" --wizard --dry-run
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_output_contains "dry-run: nothing is downloaded" || return 1
@@ -780,18 +906,55 @@ case_wizard_dry_run_prints_the_plan_and_installs_nothing() {
 case_wizard_rejects_an_unexpected_service_answer() {
 	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "" "maybe" "n" "y")" --wizard
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_nonzero || return 1
 	assert_output_contains "expected y or n" || return 1
 	assert_path_absent "$(installed_binary_path)" || return 1
 }
 
+# S5/T4: the same EOF-on-an-open-pty branch on the wizard's first question: the
+# terminal exists, the answer never arrives, and the wizard refuses instead of
+# guessing. Nothing is downloaded or written, and its refusal says so honestly —
+# naming the hermetic version probe as the only process this run started.
+case_wizard_eof_on_an_open_pty_refuses() {
+	run_install_with_tty "" --wizard
+	if [ "${STATUS}" -eq 2 ]; then
+		skip_case "no usable 'script' on this host"
+		return 0
+	fi
+	assert_status_nonzero || return 1
+	assert_output_contains "could not read the version from /dev/tty" || return 1
+	assert_output_contains "Nothing was downloaded and nothing was written" || return 1
+	assert_output_contains "hermetic" || return 1
+	assert_path_absent "$(installed_binary_path)" || return 1
+}
+
+# R1-pty-inner-shell-quote-fragile: the inner command of the pty launcher is built
+# with `printf %q`, so an argument that carries a quote reaches the installer intact
+# instead of breaking the command that runs inside the terminal.
+case_pty_arguments_with_a_quote_are_passed_intact() {
+	local dir="${SANDBOX}/o'brien"
+
+	run_install_with_tty "n" --version "$VERSION_UNDER_TEST" --install-dir "$dir"
+	if [ "${STATUS}" -eq 2 ]; then
+		skip_case "no usable 'script' on this host"
+		return 0
+	fi
+	assert_status_zero || return 1
+	assert_output_contains "installed ${VERSION_UNDER_TEST} at ${dir}/crm-ai-business" || return 1
+	assert_path_present "${dir}/crm-ai-business" || return 1
+	# The quote makes the destination unfit for the unit, so the service degrades and
+	# the binary stays: the argument reached the script whole either way.
+	assert_output_contains 'service skipped' || return 1
+}
+
 run_case() {
 	local name="$1" fn="$2"
 
 	CASE_INDEX=$((CASE_INDEX + 1))
+	CASE_NAME="$name"
 	SANDBOX="${WORK}/cases/${CASE_INDEX}"
 	mkdir -p "${SANDBOX}/home" "${SANDBOX}/tmp"
 	CURL_LOG="${SANDBOX}/curl.log"
@@ -801,6 +964,10 @@ run_case() {
 	HERMETIC_PATH=0
 	XDG_CONFIG_FOR_TEST=""
 	FAKE_SYSTEMCTL_EXIT=""
+	FAKE_SYSTEMCTL_RESTART_EXIT=""
+	FAKE_SYSTEMCTL_ENABLE_EXIT=""
+	SERVICE_ENABLED_STATE="enabled"
+	SERVICE_ACTIVE_STATE="active"
 	FAKE_LOGINCTL_EXIT=""
 	FAKE_SYSTEMD_ANALYZE_EXIT=""
 	FAKE_LAUNCHCTL_BOOTSTRAP_EXIT=""
@@ -815,9 +982,14 @@ run_case() {
 	OUT=""
 	STATUS=0
 
+	local before_skip="${TESTS_SKIPPED}"
 	if "$fn"; then
-		printf 'ok - %s\n' "$name"
-		TESTS_PASSED=$((TESTS_PASSED + 1))
+		# A case that skipped already printed its own line and is not counted as a
+		# pass: the suite never inflates a green count with a case that did not run.
+		if [ "${TESTS_SKIPPED}" -eq "${before_skip}" ]; then
+			printf 'ok - %s\n' "$name"
+			TESTS_PASSED=$((TESTS_PASSED + 1))
+		fi
 	else
 		printf 'FAIL - %s\n' "$name"
 		TESTS_FAILED=$((TESTS_FAILED + 1))
@@ -831,6 +1003,12 @@ case_help_exits_zero() {
 	assert_status_zero || return 1
 	assert_output_contains 'Usage:' || return 1
 	assert_output_contains '--install-dir' || return 1
+	# The requirement list is read BEFORE installing, so --help has to carry the
+	# complete set the service step really needs, not just the download tools.
+	assert_output_contains 'Requires:' || return 1
+	assert_output_contains 'tar (with gzip)' || return 1
+	assert_output_contains 'cmp' || return 1
+	assert_output_contains 'id,' || return 1
 	assert_no_download || return 1
 	assert_path_absent "${SANDBOX}/home/.local/bin" || return 1
 }
@@ -1330,6 +1508,12 @@ case_service_install_is_idempotent() {
 	assert_output_contains 'unit already installed and identical' || return 1
 	assert_output_contains 'environment file already exists' || return 1
 	assert_no_download || return 1
+	# R4-003, the other direction: a re-run whose binary did NOT change restarts
+	# nothing, because bouncing a serving host on every reinstall is not an upgrade.
+	assert_service_log_not_contains 'systemctl --user restart' || return 1
+	# The snapshot is asserted FIRST: a cmp against a file that was never taken fails
+	# for a different reason than "the unit changed", and must not be read as that.
+	assert_path_present "${SANDBOX}/unit.before" || return 1
 	if ! cmp -s "$unit" "${SANDBOX}/unit.before"; then
 		fail_msg "the second run rewrote the unit; it must stay byte-identical"
 		return 1
@@ -1483,20 +1667,200 @@ case_rejected_unit_is_not_installed() {
 	return 0
 }
 
-# A refusing systemctl is a refusal, not a silent success: the unit is in place and
-# the message says how to inspect the service.
-case_systemctl_failure_is_reported() {
+# R3-002: a host with `systemctl` on PATH but NO usable user bus (a container that
+# does not run systemd as PID 1, a session without logind) refuses every `--user`
+# call. That is a service degradation, exactly like an absent systemctl: the unit is
+# already written, the binary is installed, one warning names the refused call and
+# the run exits 0 instead of failing an installation that worked.
+case_systemctl_refusal_degrades_the_service() {
 	FAKE_SYSTEMCTL_EXIT=1
 
 	run_install --version "$VERSION_UNDER_TEST"
-	assert_status_nonzero || return 1
-	assert_output_contains 'systemctl --user daemon-reload failed' || return 1
-	assert_output_contains 'journalctl --user -u crm-ai-business.service' || return 1
-	if [ ! -f "$(service_unit_path)" ]; then
-		fail_msg "the unit should be on disk when systemctl refuses; the refusal must name it"
+	assert_status_zero || return 1
+	assert_output_contains 'service skipped: systemctl --user daemon-reload was refused' || return 1
+	assert_output_contains '--no-service' || return 1
+	assert_service_log_contains 'systemctl --user daemon-reload' || return 1
+	assert_service_log_not_contains 'systemctl --user enable' || return 1
+	assert_path_present "$(service_unit_path)" || return 1
+	if [ ! -x "$(installed_binary_path)" ]; then
+		fail_msg "the degraded run must leave the installed binary in place: $(installed_binary_path)"
+		show_output
 		return 1
 	fi
-	return 0
+}
+
+# R3-003: an identical unit that is enabled but currently INACTIVE was stopped on
+# purpose, so a re-run must not start it again. The installer reads the state, names
+# the command that starts it, and touches nothing: no daemon-reload, no enable --now,
+# no restart.
+case_stopped_service_is_left_stopped() {
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	rm -f "$SERVICE_LOG"
+	SERVICE_ENABLED_STATE="enabled"
+	SERVICE_ACTIVE_STATE="inactive"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'enabled but NOT running: it was stopped on purpose' || return 1
+	assert_output_contains 'systemctl --user start crm-ai-business.service' || return 1
+	assert_service_log_contains 'systemctl --user is-enabled crm-ai-business.service' || return 1
+	assert_service_log_contains 'systemctl --user is-active crm-ai-business.service' || return 1
+	assert_service_log_not_contains 'systemctl --user enable --now' || return 1
+	assert_service_log_not_contains 'systemctl --user daemon-reload' || return 1
+	assert_service_log_not_contains 'systemctl --user restart' || return 1
+	assert_path_present "$(service_unit_path)" || return 1
+}
+
+# R4-003: an upgrade replaces the binary at the same path while the unit stays
+# byte-identical, and `enable --now` on an already-active unit does NOT restart it,
+# so without the restart the host keeps serving the OLD binary. The restart happens
+# on the upgrade and NOT on a re-run that changed nothing (the idempotent case pins
+# that side).
+# A service that CRASHED is not a service the operator stopped: systemd keeps a
+# failed unit `enabled` while is-active reports `failed`, and the baseline brought
+# it back on every run (`enable --now`). Treating it as "stopped on purpose" would
+# leave a dead service behind a message that blames the operator.
+case_failed_service_is_started_again() {
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	rm -f "$SERVICE_LOG"
+	# The unit is current and enabled; the process crashed or hit its start limit.
+	SERVICE_ENABLED_STATE="enabled"
+	SERVICE_ACTIVE_STATE="failed"
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains "systemd reports 'failed'" || return 1
+	assert_output_contains "brings it back" || return 1
+	assert_output_contains "started the failed service again" || return 1
+	assert_output_not_contains "stopped on purpose" || return 1
+	assert_service_log_contains 'systemctl --user start crm-ai-business.service' || return 1
+}
+
+# Every re-run path must still retry linger: it is about the USER session, not the
+# unit, and an operator whose linger never took effect has no other warning.
+case_linger_is_retried_on_a_rerun() {
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	rm -f "$SERVICE_LOG"
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_service_log_contains 'loginctl enable-linger' || return 1
+}
+
+# A unit the operator DISABLED that gets restarted by an upgrade must be enabled
+# too: `restart` starts it, it does not survive a reboot.
+case_disabled_unit_is_enabled_when_the_binary_changed() {
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	# An older release at the destination, exactly like the upgrade case above: the
+	# next run rewrites the binary, which is what makes it touch a live service.
+	printf '#!/usr/bin/env bash\nprintf "crm-ai-business 0.9.0\\n"\n' >"$(installed_binary_path)"
+	rm -f "$SERVICE_LOG"
+	SERVICE_ENABLED_STATE="disabled"
+	SERVICE_ACTIVE_STATE="inactive"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_service_log_contains 'systemctl --user enable crm-ai-business.service' || return 1
+	assert_service_log_contains 'systemctl --user restart crm-ai-business.service' || return 1
+	assert_output_contains "the unit was disabled, so this run enabled it again" || return 1
+}
+
+# A refused enable on an INSTALLED unit must not advise --no-service: that is the
+# vocabulary for a service that was never written, and the unit is right there.
+case_enable_refusal_does_not_advise_no_service() {
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	printf '#!/usr/bin/env bash\nprintf "crm-ai-business 0.9.0\\n"\n' >"$(installed_binary_path)"
+	rm -f "$SERVICE_LOG"
+	SERVICE_ENABLED_STATE="disabled"
+	SERVICE_ACTIVE_STATE="inactive"
+	FAKE_SYSTEMCTL_ENABLE_EXIT=1
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains "will not come back after a reboot" || return 1
+	assert_output_not_contains "re-run with --no-service to skip the service explicitly" || return 1
+}
+
+
+case_upgrade_restarts_the_service() {
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	# An older release at the destination: this run rewrites the binary at the same
+	# path and renders the very same unit, which is the normal upgrade path.
+	printf '#!/usr/bin/env bash\nprintf "crm-ai-business 0.9.0\\n"\n' >"$(installed_binary_path)"
+	rm -f "$SERVICE_LOG"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'upgrading' || return 1
+	assert_output_contains 'restarted the service so it takes the binary this run wrote' || return 1
+	assert_service_log_contains 'systemctl --user restart crm-ai-business.service' || return 1
+	assert_service_log_order 'systemctl --user daemon-reload' 'systemctl --user restart crm-ai-business.service' || return 1
+	# `enable --now` on an active unit is exactly what does not restart it.
+	assert_service_log_not_contains 'systemctl --user enable --now' || return 1
+}
+
+# R4-003 + R4-002: a restart that the service manager refuses leaves the host serving
+# the OLD binary, so the warning must say the service is installed but not running and
+# name the Linux command that brings it back — never the --no-service advice, because
+# the service is already installed.
+case_upgrade_restart_failure_names_the_recovery_command() {
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	printf '#!/usr/bin/env bash\nprintf "crm-ai-business 0.9.0\\n"\n' >"$(installed_binary_path)"
+	rm -f "$SERVICE_LOG"
+	FAKE_SYSTEMCTL_RESTART_EXIT=1
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_service_log_contains 'systemctl --user restart crm-ai-business.service' || return 1
+	assert_output_contains 'the service is installed but NOT running' || return 1
+	assert_output_contains 'systemctl --user restart crm-ai-business.service' || return 1
+	assert_output_not_contains '--no-service' || return 1
+	assert_path_present "$(installed_binary_path)" || return 1
+}
+
+# R3-005: a host with systemd but no logind client still installs the unit: the
+# linger step degrades to one warning that names the command, and the run exits 0.
+case_missing_loginctl_warns_and_keeps_the_unit() {
+	local dir="${SANDBOX}/no-loginctl"
+
+	build_path_without_loginctl "$dir" || return 1
+	STUB_DIR="$dir"
+	HERMETIC_PATH=1
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'loginctl was not found' || return 1
+	assert_output_contains 'stop when your last session on this host ends' || return 1
+	assert_output_contains 'loginctl enable-linger' || return 1
+	assert_service_log_contains 'systemctl --user enable --now crm-ai-business.service' || return 1
+	assert_path_present "$(service_unit_path)" || return 1
+	if [ ! -x "$(installed_binary_path)" ]; then
+		fail_msg "the binary must be installed even when linger cannot be enabled"
+		show_output
+		return 1
+	fi
+}
+
+# R3-005 + R1-linger-nonfailure: a refused `enable-linger` keeps the exit code at 0
+# (the binary and the unit are the contract) but the warning states the consequence
+# — the service dies at logout — and gives the exact command that fixes it, so the
+# exit code cannot be read as a complete success.
+case_rejected_linger_warns_with_the_consequence() {
+	FAKE_LOGINCTL_EXIT=1
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'loginctl enable-linger' || return 1
+	assert_output_contains 'was refused' || return 1
+	assert_output_contains 'stop when your last session on this host ends' || return 1
+	assert_output_contains 'answers only while somebody is logged in' || return 1
+	assert_output_contains 'fix it with exactly: loginctl enable-linger' || return 1
+	assert_path_present "$(service_unit_path)" || return 1
 }
 
 # The unit the installer writes and the template committed in the repository are the
@@ -1536,6 +1900,38 @@ case_service_paths_follow_xdg_config_home() {
 	assert_file_mode "$envfile" 600 || return 1
 	assert_path_absent "${SANDBOX}/home/.config/systemd" || return 1
 	return 0
+}
+
+# R3-001/R3-003/R3-004: the requirement set the header and the `Requires:` line of
+# --help declare is exactly the one the installer needs. This case builds a PATH that
+# holds ONLY those tools (as symlinks, like the other hermetic paths) plus the stubs of
+# the host's service managers, and runs the whole service step on both platforms: the
+# Linux re-run reaches `cmp`, the macOS agent reaches `id`, and any tool the script
+# started that the declaration omits would fail with "command not found".
+case_service_step_needs_only_declared_tools() {
+	local dir="${SANDBOX}/declared-tools"
+
+	build_path_with_declared_tools "$dir" || return 1
+	STUB_DIR="$dir"
+	HERMETIC_PATH=1
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'wrote the unit' || return 1
+	assert_service_log_contains 'systemctl --user enable --now crm-ai-business.service' || return 1
+	assert_service_log_contains 'loginctl enable-linger' || return 1
+	# A re-run over an installed unit renders it and compares it with `cmp`.
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'unit already installed and identical' || return 1
+
+	# The macOS agent: `id -u` names the GUI domain and `cmp` compares the plist.
+	use_darwin
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'wrote the launch agent' || return 1
+	assert_service_log_contains 'launchctl bootstrap gui/' || return 1
+	assert_path_present "$(launchd_plist_path)" || return 1
 }
 
 # A fresh macOS install writes the LaunchAgent under ~/Library/LaunchAgents — never
@@ -1603,6 +1999,7 @@ case_launchd_plist_is_idempotent() {
 	assert_output_contains 'not reloading it: neither the environment nor the binary changed' || return 1
 	assert_no_download || return 1
 	assert_service_not_invoked || return 1
+	assert_path_present "${SANDBOX}/plist.before" || return 1
 	if ! cmp -s "$plist" "${SANDBOX}/plist.before"; then
 		fail_msg "the second run rewrote the launch agent; it must stay byte-identical"
 		return 1
@@ -1623,6 +2020,7 @@ case_launchd_failed_reload_loads_the_previous_agent_back() {
 	use_darwin
 	run_install --version "$VERSION_UNDER_TEST"
 	assert_status_zero || return 1
+	cp "$plist" "${SANDBOX}/plist.before"
 	# An older release at the destination: the next run rewrites the binary at the
 	# same path while rendering the very same plist, so it takes the reload branch.
 	printf '#!/usr/bin/env bash\nprintf "crm-ai-business 0.9.0\\n"\n' >"${SANDBOX}/home/.local/bin/crm-ai-business"
@@ -1646,8 +2044,10 @@ case_launchd_failed_reload_loads_the_previous_agent_back() {
 		sed 's/^/      | /' "$SERVICE_LOG" >&2
 		return 1
 	fi
-	if ! cmp -s "$plist" "${SANDBOX}/plist.before" 2>/dev/null; then
-		: # no snapshot in this case: the plist assertion belongs to the reload case
+	assert_path_present "${SANDBOX}/plist.before" || return 1
+	if ! cmp -s "$plist" "${SANDBOX}/plist.before"; then
+		fail_msg "the failed reload rewrote the agent; the plist had to stay byte-identical"
+		return 1
 	fi
 	return 0
 }
@@ -1670,8 +2070,54 @@ case_launchd_identical_plist_reloads_on_binary_change() {
 	assert_output_contains 'agent already installed and identical' || return 1
 	assert_output_contains 'reloading the agent so it takes the binary this run wrote' || return 1
 	assert_service_log_order 'launchctl bootout' 'launchctl bootstrap' || return 1
+	assert_path_present "${SANDBOX}/plist.before" || return 1
 	if ! cmp -s "$plist" "${SANDBOX}/plist.before"; then
 		fail_msg "the reload must not rewrite the agent: only the job changes"
+		return 1
+	fi
+	return 0
+}
+
+# R2-001/R4-002: when the reload of an installed agent fails in BOTH of its forms,
+# the agent IS installed and this run took it down. The warning must not read like the
+# `--no-service` path: it says "installed but NOT running", names the reason and gives
+# the macOS command that brings the agent back.
+case_launchd_reload_failure_names_the_recovery_command() {
+	use_darwin
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	# A different release at the destination takes the reload branch; both load forms
+	# refuse, so even the rollback's load of the unchanged plist fails.
+	printf '#!/usr/bin/env bash\nprintf "crm-ai-business 0.9.0\\n"\n' >"$(installed_binary_path)"
+	FAKE_LAUNCHCTL_BOOTSTRAP_EXIT=1
+	FAKE_LAUNCHCTL_LOAD_EXIT=1
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains 'the service is installed but NOT running' || return 1
+	assert_output_contains "launchctl kickstart -k gui/$(id -u)/com.crm-ai-business.server" || return 1
+	assert_output_not_contains '--no-service' || return 1
+}
+
+# R2-002: the copy of the previous agent this run takes lives in the scratch directory
+# the EXIT trap removes, so no warning may announce it as available: an operator who
+# reads that path after the run finds nothing. The branch that used to do it needs an
+# I/O failure mid-run (the restore copy itself fails) and no hermetic case can force
+# one, so the guard is structural: the warning lines of install.sh never name the
+# scratch copy, and the preserved copy has a stable name next to the agent.
+case_no_warning_announces_the_scratch_plist_copy() {
+	local offenders=""
+
+	# A message is a line that hands text to the operator: `info`, a warn_* helper or
+	# a printf. Such a line must never interpolate the scratch copy.
+	offenders="$(grep -n 'PLIST_BACKUP' "$INSTALLER" | grep -E '(info|printf|warn_service_[a-z_]+) ' || true)"
+	if [ -n "$offenders" ]; then
+		fail_msg "a warning names the scratch copy the EXIT trap removes; it must name the preserved copy instead:"
+		printf '%s\n' "$offenders" | sed 's/^/      | /' >&2
+		return 1
+	fi
+	if ! grep -Fq 'PLIST_NAME}.previous' "$INSTALLER"; then
+		fail_msg "the preserved copy of the previous agent must live under a stable name, not in \$TMPDIR"
 		return 1
 	fi
 	return 0
@@ -2083,8 +2529,8 @@ case_skill_dry_run_plans_without_writing() {
 case_skill_prompt_answered_yes_writes_it() {
 	run_install_with_tty "y" --version "$VERSION_UNDER_TEST"
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the consent prompt cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_path_present "$(skill_path)" || return 1
@@ -2095,12 +2541,27 @@ case_skill_prompt_answered_yes_writes_it() {
 case_skill_prompt_answered_no_writes_nothing() {
 	run_install_with_tty "n" --version "$VERSION_UNDER_TEST"
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the consent prompt cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_path_absent "$(skill_path)" || return 1
 	assert_output_contains "no consent was given" || return 1
+}
+
+# R3-001 (review-eca9a1d1b4843d02): an EOF on an OPEN pty — the terminal exists but
+# the input stream ends without an answer — is the branch neither prompt case above
+# reaches: the read fails, so consent is refused and nothing is written.
+case_skill_prompt_without_an_answer_writes_nothing() {
+	run_install_with_tty "" --version "$VERSION_UNDER_TEST"
+	if [ "${STATUS}" -eq 2 ]; then
+		skip_case "no usable 'script' on this host"
+		return 0
+	fi
+	assert_status_zero || return 1
+	assert_path_absent "$(skill_path)" || return 1
+	assert_output_contains "no consent was given" || return 1
+	assert_output_contains "--install-skill" || return 1
 }
 
 # The step owns exactly one file: it must not drop scratch files or touch the
@@ -2166,13 +2627,25 @@ main() {
 	run_case missing_systemctl_degrades case_missing_systemctl_degrades
 	run_case unfit_destination_skips_the_service case_unfit_destination_skips_the_service
 	run_case rejected_unit_is_not_installed case_rejected_unit_is_not_installed
-	run_case systemctl_failure_is_reported case_systemctl_failure_is_reported
+	run_case systemctl_refusal_degrades_the_service case_systemctl_refusal_degrades_the_service
+	run_case stopped_service_is_left_stopped case_stopped_service_is_left_stopped
+	run_case failed_service_is_started_again case_failed_service_is_started_again
+	run_case linger_is_retried_on_a_rerun case_linger_is_retried_on_a_rerun
+	run_case disabled_unit_is_enabled_when_the_binary_changed case_disabled_unit_is_enabled_when_the_binary_changed
+	run_case enable_refusal_does_not_advise_no_service case_enable_refusal_does_not_advise_no_service
+	run_case upgrade_restarts_the_service case_upgrade_restarts_the_service
+	run_case upgrade_restart_failure_names_the_recovery_command case_upgrade_restart_failure_names_the_recovery_command
+	run_case missing_loginctl_warns_and_keeps_the_unit case_missing_loginctl_warns_and_keeps_the_unit
+	run_case rejected_linger_warns_with_the_consequence case_rejected_linger_warns_with_the_consequence
 	run_case unit_matches_the_versioned_template case_unit_matches_the_versioned_template
+	run_case service_step_needs_only_declared_tools case_service_step_needs_only_declared_tools
 	run_case launchd_plist_installed case_launchd_plist_installed
 	run_case launchd_plist_is_idempotent case_launchd_plist_is_idempotent
 	run_case launchd_identical_plist_reloads_on_binary_change case_launchd_identical_plist_reloads_on_binary_change
 	run_case launchd_failed_reload_loads_the_previous_agent_back case_launchd_failed_reload_loads_the_previous_agent_back
+	run_case launchd_reload_failure_names_the_recovery_command case_launchd_reload_failure_names_the_recovery_command
 	run_case launchd_replace_failure_restores_the_previous_plist case_launchd_replace_failure_restores_the_previous_plist
+	run_case no_warning_announces_the_scratch_plist_copy case_no_warning_announces_the_scratch_plist_copy
 	run_case launchd_conflicting_plist_requires_force case_launchd_conflicting_plist_requires_force
 	run_case launchd_dry_run_writes_nothing case_launchd_dry_run_writes_nothing
 	run_case launchd_no_service_writes_no_plist case_launchd_no_service_writes_no_plist
@@ -2192,6 +2665,7 @@ main() {
 	run_case skill_dry_run_plans_without_writing case_skill_dry_run_plans_without_writing
 	run_case skill_prompt_answered_yes_writes_it case_skill_prompt_answered_yes_writes_it
 	run_case skill_prompt_answered_no_writes_nothing case_skill_prompt_answered_no_writes_nothing
+	run_case skill_prompt_without_an_answer_writes_nothing case_skill_prompt_without_an_answer_writes_nothing
 	run_case skill_step_writes_only_skill_md case_skill_step_writes_only_skill_md
 	run_case wizard_without_a_terminal_fails_closed case_wizard_without_a_terminal_fails_closed
 	run_case wizard_installs_with_the_answers case_wizard_installs_with_the_answers
@@ -2202,8 +2676,10 @@ main() {
 	run_case wizard_custom_directory_is_honored case_wizard_custom_directory_is_honored
 	run_case wizard_dry_run_prints_the_plan_and_installs_nothing case_wizard_dry_run_prints_the_plan_and_installs_nothing
 	run_case wizard_rejects_an_unexpected_service_answer case_wizard_rejects_an_unexpected_service_answer
+	run_case wizard_eof_on_an_open_pty_refuses case_wizard_eof_on_an_open_pty_refuses
+	run_case pty_arguments_with_a_quote_are_passed_intact case_pty_arguments_with_a_quote_are_passed_intact
 
-	printf '\n%d passed, %d failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
+	printf '\n%d passed, %d failed, %d skipped\n' "$TESTS_PASSED" "$TESTS_FAILED" "$TESTS_SKIPPED"
 	if [ "$TESTS_FAILED" -ne 0 ]; then
 		exit 1
 	fi

@@ -56,16 +56,23 @@
 #     --force) or the agent keeps the old values. Nothing is ever written to
 #     /Library on any path.
 #   - The binary is the contract; the service is BEST-EFFORT. A host without
-#     systemctl (Linux) or launchctl (macOS), a destination the service cannot
+#     systemctl (Linux) or launchctl (macOS), a systemctl that refuses every `--user`
+#     call (no user bus, no logind), a destination the service cannot
 #     carry verbatim (whitespace, quotes, $, %, backslash for systemd; a control
 #     character for a plist), an unwritable unit or LaunchAgents directory:
 #     every one of those installs the binary, skips the service with one warning
 #     that names the reason and --no-service, and exits 0. Download, checksum,
 #     platform and unwritable-destination failures stay hard refusals.
 #   - Idempotent, never silently destructive: a unit or agent identical to the one
-#     this installer writes is left untouched and not reloaded; one that DIFFERS is
-#     never overwritten without --force (on macOS a changed env file also makes the
-#     plist differ, because the values live inside it).
+#     this installer writes is left untouched; one that DIFFERS is never overwritten
+#     without --force (on macOS a changed env file also makes the plist differ,
+#     because the values live inside it). A service this installer already manages is
+#     left ALONE when it is enabled and the operator stopped it: a re-run never starts
+#     it again, and it says so. When the binary this run wrote really replaced one,
+#     the running service IS reloaded (`systemctl --user restart` on Linux, a
+#     bootout+bootstrap on macOS), because `enable --now` does not restart an active
+#     unit and a plist carries no version — without that the host would keep serving
+#     the OLD binary after an upgrade.
 #   - The rendered unit is validated with `systemd-analyze verify` when that tool
 #     exists (one line says it was skipped when it does not), and a rejected unit
 #     is neither written nor enabled. launchd ships no unit verifier, so the plist
@@ -77,8 +84,21 @@
 #     each file, so neither copy can drift unnoticed.
 #   - No guessing: without an explicit version (`--version <v>` or $VERSION) the
 #     script aborts; it never resolves "latest".
-#   - Only `curl`, `tar` and `sha256sum` (or macOS `shasum -a 256`) are required,
-#     which is what a clean VPS and a stock macOS provide.
+#   - The COMPLETE requirement set is declared here and in the `Requires:` line of
+#     --help, because the list is read BEFORE installing, so it is a contract:
+#     `bash` (3.2 or later), `curl`, `tar` with its `gzip` filter and a SHA256 tool
+#     (`sha256sum`, or macOS `shasum -a 256`) for the download and checksum gate,
+#     plus the POSIX utilities every path touches — `awk`, `cat`, `chmod`, `cmp`,
+#     `cp`, `dirname`, `env`, `grep`, `head`, `id`, `mkdir`, `mktemp`, `mv`, `rm`,
+#     `sleep`, `tr`, `uname` and `wc`. The service step is what adds `cmp` (the
+#     installed unit or agent is compared byte for byte against the rendered one)
+#     and `id` (the launchd GUI domain, and the user name linger reports about).
+#     The service managers themselves — `systemctl`, `loginctl`, `systemd-analyze`
+#     on Linux, `launchctl` on macOS — belong to the host and are NEVER required:
+#     their absence degrades to a warning, never to a refusal. Nothing outside this
+#     list and those host tools is invoked, and scripts/install_test.sh runs the whole
+#     service step with a PATH that holds only these tools, so the declaration cannot
+#     silently drift.
 #   - `sha256_of` is deliberately duplicated in scripts/install_test.sh: this file
 #     must stay a single self-contained script that is fetched and run on its own,
 #     so it cannot import a helper from the repository, and the suite needs the
@@ -178,6 +198,17 @@ ENV_ASSIGNMENT_COUNT=0
 # the service is installed; non-empty is a warning, never a refusal: the binary is
 # the contract.
 SERVICE_SKIP_REASON=""
+# What `systemctl --user is-active` PRINTED (active, inactive, failed, ...) and
+# whether the unit is enabled. The word decides whether a stopped unit is the
+# operator's decision or a crash this run must recover. Read by
+# systemd_unit_state and consumed only in install_systemd_user_service's
+# "unit is current" block, which is the single caller that branches on it.
+SERVICE_ACTIVE_STATE=""
+# What `systemctl --user is-enabled` and `is-active` reported for an already
+# installed unit, read by install_systemd_user_service to tell a serving service
+# from one the operator stopped on purpose. Set by systemd_unit_state.
+SERVICE_ENABLED=0
+SERVICE_ACTIVE=0
 # Scratch and partial-write state, so the EXIT trap can clean up a failed run.
 UNIT_SCRATCH=""
 PARTIAL_UNIT=""
@@ -246,7 +277,12 @@ Options:
   --help, -h          show this help and exit 0
 
 Platforms: ${SUPPORTED_PLATFORMS}
-Requires: curl, tar and sha256sum (or shasum -a 256 on macOS).
+Requires: bash 3.2 or later, curl, tar (with gzip) and sha256sum (or shasum -a 256
+on macOS), plus the POSIX utilities awk, cat, chmod, cmp, cp, dirname, env, grep,
+head, id, mkdir, mktemp, mv, rm, sleep, tr, uname and wc. The service managers
+(systemctl, loginctl, systemd-analyze on Linux; launchctl on macOS) belong to the
+host: without them the service is skipped with a warning and the binary is still
+installed.
 
 Release contract: ${RELEASE_BASE_URL}/v<VERSION>/ with the asset
 ${PROG_NAME}_\${VERSION}_\${OS}_\${ARCH}.tar.gz and the checksums file
@@ -1117,21 +1153,49 @@ ensure_env_template() {
 	info "created the environment file with mode 600 (template only: the product's defaults apply): ${ENV_PATH}"
 }
 
-# systemctl_user runs one user-scoped systemctl call and refuses when it fails:
-# the unit is on disk at that point, so the operator needs to know the service did
-# not come up — and how to look.
+# systemctl_user runs one user-scoped systemctl call and RETURNS its status
+# instead of dying. A host with systemctl on PATH but no usable user bus — a
+# container that does not run systemd as PID 1, a session without logind — refuses
+# every `--user` call while the unit and the binary are already installed, and that
+# is a service degradation exactly like an absent systemctl: the binary is the
+# contract. The caller names the refused call in one warning and the run exits 0.
 systemctl_user() {
 	info "running: systemctl --user $*"
-	if ! systemctl --user "$@"; then
-		die "systemctl --user $* failed: the unit is installed at ${UNIT_PATH} but the service is not confirmed running (inspect 'systemctl --user status ${UNIT_NAME}' and 'journalctl --user -u ${UNIT_NAME}')"
+	systemctl --user "$@"
+}
+
+# systemd_unit_state records whether the installed unit is enabled and currently
+# active, which is what tells "enabled and serving" from "enabled but stopped on
+# purpose". Both probes are read as data, never as errors: a host without a user
+# bus answers neither, and that host is handled by the daemon-reload refusal in the
+# caller, not by a failure here.
+systemd_unit_state() {
+	SERVICE_ENABLED=0
+	SERVICE_ACTIVE=0
+	SERVICE_ACTIVE_STATE="unknown"
+	info "checking the installed service: systemctl --user is-enabled ${UNIT_NAME} and is-active ${UNIT_NAME}"
+	if systemctl --user is-enabled "$UNIT_NAME" >/dev/null 2>&1; then
+		SERVICE_ENABLED=1
 	fi
+	# The WORD matters, not only the exit status: systemd keeps a unit that crashed or
+	# hit its start limit as enabled + `failed`, and that is not a service anybody
+	# stopped on purpose. `is-active` prints the state and exits non-zero for every
+	# non-active one, so the output is read and the status only says "not active".
+	SERVICE_ACTIVE_STATE="$(systemctl --user is-active "$UNIT_NAME" 2>/dev/null || true)"
+	if [ -z "$SERVICE_ACTIVE_STATE" ]; then
+		SERVICE_ACTIVE_STATE="unknown"
+	fi
+	case "$SERVICE_ACTIVE_STATE" in
+	active | activating | reloading) SERVICE_ACTIVE=1 ;;
+	esac
 }
 
 # enable_linger keeps the user instance (and so the service) alive after logout.
 # Without it the service stops when the operator's last session ends, so the host
 # would answer only while somebody is logged in. A host without logind, or a
-# refusal from it, is reported with the exact command to run instead of silently
-# leaving a service that dies at logout.
+# refusal from it, is reported with the exact command that fixes it — including the
+# consequence, because this run exits 0 and the exit code alone would read like a
+# complete success.
 enable_linger() {
 	local user="${USER:-}"
 
@@ -1139,17 +1203,18 @@ enable_linger() {
 		user="$(id -un 2>/dev/null)" || user=""
 	fi
 	if [ -z "$user" ]; then
-		info "warning: could not resolve the current user; enable lingering by hand: loginctl enable-linger <user>"
+		info "warning: could not resolve the current user, so the service will stop when you log out; enable lingering by hand with: loginctl enable-linger <user>"
 		return 0
 	fi
 	if ! command -v loginctl >/dev/null 2>&1; then
-		info "warning: loginctl was not found, so the service stops when you log out; on a host with logind run: loginctl enable-linger ${user}"
+		info "warning: loginctl was not found, so the service will stop when your last session on this host ends: the host answers only while somebody is logged in. On a host with logind run: loginctl enable-linger ${user}"
 		return 0
 	fi
 	info "running: loginctl enable-linger ${user}"
 	if ! loginctl enable-linger "$user"; then
-		info "warning: loginctl enable-linger ${user} failed, so the service stops when you log out; re-run it as ${user} to keep it serving without a session"
+		info "warning: loginctl enable-linger ${user} was refused, so the service is enabled but will stop when your last session on this host ends: the host answers only while somebody is logged in. This run still exits 0 because the binary and the unit are installed; fix it with exactly: loginctl enable-linger ${user}"
 	fi
+	return 0
 }
 
 install_systemd_user_service() {
@@ -1184,8 +1249,92 @@ install_systemd_user_service() {
 	fi
 
 	ensure_env_template
-	systemctl_user daemon-reload
-	systemctl_user enable --now "$UNIT_NAME"
+
+	# R3-003: an identical unit that is enabled but currently INACTIVE was stopped on
+	# purpose, so a re-run must not start it again — not even to take a binary this run
+	# rewrote. The state is read (is-enabled/is-active) and reported with the command
+	# that starts it, and NOTHING is touched: a reinstall is not a reason to override
+	# the operator's decision to stop the service.
+	if [ "$unit_state" = "current" ]; then
+		systemd_unit_state
+		if [ "$SERVICE_ENABLED" -eq 1 ] && [ "$SERVICE_ACTIVE" -eq 0 ]; then
+			case "$SERVICE_ACTIVE_STATE" in
+			failed | deactivating)
+				# RECOVERY, not the operator's decision: systemd keeps `is-enabled` at
+				# enabled for a unit that crashed or hit its start limit. Leaving it dead
+				# would be a regression of the baseline, which ran `enable --now` on every
+				# run and therefore brought a failed service back.
+				info "the service is enabled but NOT running: systemd reports '${SERVICE_ACTIVE_STATE}', so this run brings it back instead of treating it as a deliberate stop"
+				if ! systemctl_user start "$UNIT_NAME"; then
+					warn_service_not_running "systemctl --user start ${UNIT_NAME} was refused: the unit is enabled but systemd reports '${SERVICE_ACTIVE_STATE}'"
+					enable_linger
+					return 0
+				fi
+				info "started the failed service again at ${TARGET}"
+				enable_linger
+				return 0
+				;;
+			*)
+				info "the service is installed and enabled but NOT running: it was stopped on purpose, so this run leaves it stopped and touches nothing (the unit at ${UNIT_PATH} is unchanged). Start it when you want it back with: systemctl --user start ${UNIT_NAME}"
+				# Linger is about the USER session, not about the unit: a re-run still
+				# retries it, because an operator whose linger never took effect would
+				# otherwise keep losing the service at logout with no warning at all.
+				enable_linger
+				return 0
+				;;
+			esac
+		fi
+		# R4-003: `enable --now` on a unit that is already active does NOT restart it,
+		# so an upgrade — the new binary at the same path, a byte-identical unit — would
+		# keep the OLD binary serving. Restart it and say so. A run that changed nothing
+		# (BINARY_CURRENT) restarts nothing, because bouncing a serving host on every
+		# reinstall is not an upgrade.
+		if [ "$BINARY_CURRENT" -eq 0 ]; then
+			if ! systemctl_user daemon-reload; then
+				# The service is INSTALLED and still serving the binary this run just
+				# replaced, so this is not a skipped service: the vocabulary and the
+				# recovery command are the ones for a service that is not running the
+				# new binary.
+				warn_service_not_running "systemctl --user daemon-reload was refused after this run rewrote ${TARGET}, so the service is still serving the OLD binary"
+				enable_linger
+				return 0
+			fi
+			# A unit the operator disabled must also be enabled, or this run would leave
+			# it answering until the next reboot and then gone: `restart` starts a unit,
+			# it does not make it persist.
+			if [ "$SERVICE_ENABLED" -eq 0 ]; then
+				if ! systemctl_user enable "$UNIT_NAME"; then
+					warn_service_not_running "systemctl --user enable ${UNIT_NAME} was refused, so the unit answers now but will not come back after a reboot"
+				else
+					info "the unit was disabled, so this run enabled it again before restarting it"
+				fi
+			fi
+			if ! systemctl_user restart "$UNIT_NAME"; then
+				warn_service_not_running "systemctl --user restart ${UNIT_NAME} was refused after this run rewrote ${TARGET}, so the unit is installed but the process serving it is still the old one"
+				enable_linger
+				return 0
+			fi
+			info "restarted the service so it takes the binary this run wrote at ${TARGET} (Restart=on-failure leaves a healthy process alone, so an upgrade needs the restart)"
+			enable_linger
+			return 0
+		fi
+		if [ "$SERVICE_ENABLED" -eq 1 ]; then
+			info "the unit, the service and the binary are already up to date: nothing is enabled, restarted or reloaded again"
+			enable_linger
+			return 0
+		fi
+		info "the unit is installed but the service is not enabled, so this run enables it (the unit and the binary did not change)"
+	fi
+
+	if ! systemctl_user daemon-reload; then
+		warn_service_skipped "systemctl --user daemon-reload was refused, so this host has no usable systemd user manager and the service was not enabled"
+		return 0
+	fi
+	if ! systemctl_user enable --now "$UNIT_NAME"; then
+		warn_service_not_running "systemctl --user enable --now ${UNIT_NAME} was refused, so the unit at ${UNIT_PATH} is installed but the service is not enabled"
+		enable_linger
+		return 0
+	fi
 	enable_linger
 }
 
@@ -1247,8 +1396,11 @@ plist_path_problem() {
 # read_env_assignments turns the operator's environment file into the plist's
 # EnvironmentVariables block: launchd has no EnvironmentFile, so the values are
 # copied in at install time. Sets PLIST_ENV_BLOCK (the rendered lines, empty when
-# the file holds no live assignment), ENV_ASSIGNMENT_COUNT, and ENV_READ_PROBLEM —
-# a non-empty problem means the file cannot be carried and the caller degrades.
+# the file holds no live assignment) and ENV_ASSIGNMENT_COUNT, and returns a REAL
+# status: 0 when the whole file was carried, 1 when it cannot be, with the reason
+# in ENV_READ_PROBLEM. The status is not decoration — every caller checks it and
+# degrades, because `if read_env_assignments; then` is the idiom the rest of this
+# script uses and a caller must not read success on the failure path.
 #
 # Only whole `KEY=value` lines are live: blanks and `#` comments are skipped and a
 # value is taken verbatim (no quote stripping, no shell expansion, so the agent
@@ -1282,7 +1434,7 @@ read_env_assignments() {
 		*=*) ;;
 		*)
 			ENV_READ_PROBLEM="the environment file line ${lineno} is not a KEY=value assignment"
-			return 0
+			return 1
 			;;
 		esac
 		key="${trimmed%%=*}"
@@ -1290,19 +1442,19 @@ read_env_assignments() {
 		case "$key" in
 		'' | [0-9]* | *[!A-Za-z0-9_]*)
 			ENV_READ_PROBLEM="the environment file line ${lineno} does not name a valid variable"
-			return 0
+			return 1
 			;;
 		esac
 		case "$seen" in
 		*"|${key}|"*)
 			ENV_READ_PROBLEM="the environment file assigns ${key} more than once (line ${lineno}), and a plist dictionary holds one value per key"
-			return 0
+			return 1
 			;;
 		esac
 		case "${key}${value}" in
 		*[[:cntrl:]]*)
 			ENV_READ_PROBLEM="the environment file assigns ${key} a value containing a control character a plist cannot carry"
-			return 0
+			return 1
 			;;
 		esac
 		seen="${seen}|${key}|"
@@ -1311,6 +1463,7 @@ read_env_assignments() {
 "
 		ENV_ASSIGNMENT_COUNT=$((ENV_ASSIGNMENT_COUNT + 1))
 	done <"$ENV_PATH"
+	return 0
 }
 
 # render_env_section prints the EnvironmentVariables dictionary, or nothing when the
@@ -1331,9 +1484,12 @@ render_env_section() {
 # scripts/crm-ai-business.plist rendered with the default paths and an untouched
 # env file: the test suite diffs the two so the embedded copy cannot drift from the
 # versioned template. It refreshes PLIST_ENV_BLOCK from the env file first, so no
-# caller can render stale values.
+# caller can render stale values. An env file that cannot be carried whole is a
+# refusal to render (read_env_assignments' status): the callers refuse or degrade
+# BEFORE getting here, so this only guards a future caller from baking half an
+# environment into the agent.
 render_plist() {
-	read_env_assignments
+	read_env_assignments || return 1
 	cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1536,8 +1692,31 @@ drop_plist_backup() {
 	fi
 }
 
+# preserve_plist_backup keeps the copy of the previous agent OUTSIDE the EXIT trap's
+# reach and prints where it landed, or returns non-zero when the copy could not be
+# kept. It is the recovery artifact of a run that overwrote the agent, could not load
+# the new one, and then could not put the old file back either: the temp file the
+# trap removes is no help to the operator who reads the warning ten seconds later, so
+# the copy goes next to the agent under a stable name and keeps mode 600 (the plist
+# carries the baked environment).
+preserve_plist_backup() {
+	local kept="${PLIST_DIR}/${PLIST_NAME}.previous"
+
+	if [ -z "$PLIST_BACKUP" ] || [ ! -e "$PLIST_BACKUP" ]; then
+		return 1
+	fi
+	if ! cp "$PLIST_BACKUP" "$kept"; then
+		return 1
+	fi
+	chmod 0600 "$kept" 2>/dev/null || true
+	rm -f "$PLIST_BACKUP" 2>/dev/null || true
+	PLIST_BACKUP=""
+	printf '%s\n' "$kept"
+	return 0
+}
+
 install_launchd_user_service() {
-	local agent_state="absent" problem="" replacing=0 reason=""
+	local agent_state="absent" problem="" replacing=0 reason="" kept=""
 
 	info "user-level launchd agent (no root): ${PLIST_PATH}"
 
@@ -1556,8 +1735,7 @@ install_launchd_user_service() {
 
 	# The env file is read before the state is computed: its live assignments are
 	# part of the plist, so a changed value makes a different plist.
-	read_env_assignments
-	if [ -n "$ENV_READ_PROBLEM" ]; then
+	if ! read_env_assignments; then
 		warn_service_skipped "${ENV_READ_PROBLEM}, so ${ENV_PATH} cannot be baked into the agent"
 		return 0
 	fi
@@ -1598,7 +1776,10 @@ install_launchd_user_service() {
 			if load_launchd_agent 0; then
 				info "the previous agent is serving again: the reload that takes the new binary failed, so the unchanged plist was loaded back"
 			else
-				warn_service_skipped "${reason}. The agent is NOT running: the reload failed and loading the unchanged plist back failed too"
+				# R2-001/R4-002: the agent IS installed and this run took it down, so the
+				# warning must not read like the --no-service path: it names the real state
+				# and the command that recovers it on this platform.
+				warn_service_not_running "${reason}. The reload failed and loading the unchanged plist back failed too"
 			fi
 		fi
 		return 0
@@ -1624,7 +1805,16 @@ install_launchd_user_service() {
 	fi
 	reason="${LOAD_FAILURE}"
 	if ! cp "$PLIST_BACKUP" "$PLIST_PATH"; then
-		warn_service_skipped "${reason}. The previous agent could not be put back in place; its copy is at ${PLIST_BACKUP}"
+		# R2-002: the EXIT trap removes PLIST_BACKUP with the rest of this run's scratch
+		# state, so a warning that named it would point at a path that is gone by the
+		# time the operator opens it. The copy is preserved at a stable name next to the
+		# agent instead, and the warning says where it is.
+		kept="$(preserve_plist_backup)" || kept=""
+		if [ -n "$kept" ]; then
+			warn_service_not_running "${reason}. The previous agent could not be put back in place; its copy is kept at ${kept}"
+		else
+			warn_service_not_running "${reason}. The previous agent could not be put back in place, and the copy this run took could not be kept either"
+		fi
 		return 0
 	fi
 	drop_plist_backup
@@ -1658,6 +1848,14 @@ resolve_skill_paths() {
 # read skills/${SKILL_NAME}/SKILL.md from the repository.
 # skills/${SKILL_NAME}/SKILL.md is the template of record;
 # scripts/install_test.sh diffs the two, so the embedded copy cannot drift.
+#
+# REQUISITE — the template ends with EXACTLY ONE trailing newline, and heredocs
+# cannot state that on their own: install_skill_step writes `"$(render_skill)"`
+# plus one `printf` newline, and command substitution strips EVERY trailing newline
+# before that newline is put back. A template (or an edit to the heredoc below) that
+# ended with none, or with two, would change the installed bytes and break the
+# byte-identity case against skills/${SKILL_NAME}/SKILL.md. Keep one, and keep that
+# file at one too.
 render_skill() {
 	cat <<'SKILL_TEMPLATE_EOF'
 ---
@@ -1901,6 +2099,34 @@ warn_service_skipped() {
 	info "warning: service skipped: $1. The binary at ${TARGET} is installed and this run exits 0; re-run with --no-service to skip the service explicitly."
 }
 
+# service_recovery_command prints the command that starts (or restarts) the service
+# this platform installs. It is what the "installed but not running" warning tells
+# the operator to run: naming a state without a way out of it is not a recovery, and
+# each platform has exactly one such command. On macOS the agent may also be booted
+# out with nothing loaded, which kickstart cannot start, so the load form is named
+# too instead of promising that one command always works.
+service_recovery_command() {
+	local uid=""
+
+	case "$PLATFORM_OS" in
+	linux) printf 'systemctl --user restart %s' "$UNIT_NAME" ;;
+	darwin)
+		uid="$(id -u)"
+		printf 'launchctl kickstart -k gui/%s/%s (or, if the job is not loaded at all: launchctl bootstrap gui/%s %s, falling back to launchctl load -w %s)' "$uid" "$LAUNCHD_LABEL" "$uid" "$PLIST_PATH" "$PLIST_PATH"
+		;;
+	*) printf 'see --help' ;;
+	esac
+}
+
+# warn_service_not_running is the warning for a service that IS installed but is not
+# serving: a reload or restart that did not take, a load that failed over an agent
+# whose job never came up. It is deliberately NOT warn_service_skipped, because
+# `--no-service` is the opposite advice here — the operator already has the service
+# installed, and what they need is the exact command that brings it back.
+warn_service_not_running() {
+	info "warning: the service is installed but NOT running: $1. The binary at ${TARGET} is installed and this run exits 0; bring the service back with: $(service_recovery_command)"
+}
+
 # install_service is the single dispatch point: each platform owns its service
 # manager and neither is ever installed with root.
 install_service() {
@@ -2021,6 +2247,8 @@ report_systemd_dry_run() {
 	info "  would: validate the unit with systemd-analyze verify when available"
 	info "  would: run systemctl --user daemon-reload"
 	info "  would: run systemctl --user enable --now ${UNIT_NAME}"
+	info "  would: read is-enabled/is-active on a unit that already exists, and leave a service the operator stopped on purpose stopped"
+	info "  would: run systemctl --user restart ${UNIT_NAME} when this run replaces the binary, so the service does not keep the old one"
 	info "  would: run loginctl enable-linger <user>, so the service survives logout"
 }
 
@@ -2032,11 +2260,10 @@ report_launchd_dry_run() {
 	local log_state="would be created"
 	local launchctl_state="not found: a real run would skip the service and exit 0"
 
-	read_env_assignments
-	if [ -n "$ENV_READ_PROBLEM" ]; then
+	read_env_assignments || {
 		info "  service:        skipped: ${ENV_READ_PROBLEM} (a real run installs the binary and exits 0)"
 		return 0
-	fi
+	}
 	if [ -e "$ENV_PATH" ]; then
 		env_state="exists: would be left untouched"
 	fi
@@ -2093,9 +2320,13 @@ ask_tty() {
 }
 
 # wizard_die is the refusal every unanswered question ends in: the wizard never
-# substitutes a guess for an answer, and it says plainly that nothing happened.
+# substitutes a guess for an answer, and it says plainly what did and did not
+# happen. It cannot claim that nothing ran: prior-install detection has already
+# executed the installed binary's `--version` probe by the time any question is
+# asked, so the sentence names that probe — hermetic, read-only, in a scratch HOME
+# — instead of hiding it, and the statement stays literally true.
 wizard_die() {
-	die "$1 Nothing was downloaded, written or run."
+	die "$1 Nothing was downloaded and nothing was written; the only process this run started is the hermetic '--version' probe of an already-installed binary, when there was one."
 }
 
 # wizard_service_label names the service this platform installs, for the summary.
@@ -2172,7 +2403,7 @@ run_wizard() {
 			wizard_die "the wizard could not read the skill answer from /dev/tty."
 		case "$answer" in
 		y | Y | yes | YES) SKILL_STEP=1 ;;
-		n | N | no | NO | '') SKILL_STEP=2 ;;
+		n | N | no | NO) SKILL_STEP=2 ;;
 		*) wizard_die "unexpected answer '${answer}' to the skill question: expected y or n." ;;
 		esac
 	fi
