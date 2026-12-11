@@ -142,9 +142,18 @@
 > `Cerrados 255 = 244 Fixed + 11 Obsolete`.
 
 
-## Abiertos (49)
-| R3-enable-refusal-continues-restart (review-1b1660111d770607) | Cuando el `enable` previo al restart se rechaza, la corrida advierte y **igual** hace `daemon-reload` y `restart`, reportando el restart como exitoso aunque la unidad queda deshabilitada y no sobrevive un reboot. El mensaje nombra el riesgo del reboot, así que no es éxito silencioso; lo que falta es decidir y pinear **si el restart debe seguir corriendo** en ese estado | **F6** — decidir el contrato (seguir y servír ahora, o abortar el restart) y pinearlo con el stub que ya falla sólo el `enable` (`FAKE_SYSTEMCTL_ENABLE_EXIT`) |
-| R3-lingernotretried-on-all-paths-untested (review-1b1660111d770607) | El arreglo del reintento de linger está afirmado sólo por el camino «parado a propósito»: las otras ramas que ahora llaman `enable_linger` (rechazo de `daemon-reload`, rechazo del restart, restart exitoso, ya al día, rechazo del `enable --now`) no tienen aserción propia, así que una regresión futura podría borrar el `enable_linger` de una rama y el suite seguiría verde | **F6** — una aserción por rama (o un helper que las recorra) para que el reintento quede pineado en todas |
+> **Cierre de la deuda de `F6` de los barridos (2026-12-11, T7)**: las dos filas del delta de T4a y los
+> dos advisories del delta de T4b se pagan acá. De las 47 filas que quedan en `Abiertos`, **sólo dos
+> tienen dueño `F6`** y las dos las paga **T12** porque son de documentación: `R4-002
+> (review-5dcbced921c9f549)` (el peor caso del `--download-timeout` y el comando para bajarlo deben
+> estar en `docs/installation.md`) y `R3-timeout-overflow (review-5dcbced921c9f549)` (el guard de
+> `--download-timeout` se saltea con un valor mayor al rango del shell; fix en el unit que toque el
+> installer). Las otras 45 son del barrido post-F6, de la Migración 13 o de decisiones de producto,
+> todas formas admitidas. Conteos recontados por fila y confirmados por `verify-backlog.sh`:
+> `Abiertos 47`, `Aceptados 50`, `Cerrados 262 = 251 Fixed + 11 Obsolete`.
+
+
+## Abiertos (47)
 
 
 
@@ -267,9 +276,9 @@
 | R1-unit-template-copy (review-67df0536dbc77f70) | La plantilla versionada se **copió dentro** del script en vez de generarse desde ella | **Aceptado por diseño** — la copia es el contrato: lo que se instala sale del texto que el test diffea contra el archivo versionado, así que la duplicación está pineada y no puede derivar en silencio. Generar el heredoc desde el repo en tiempo de build exigiría un paso de build del installer que hoy no existe y rompería la propiedad de «un archivo que se descarga y se corre» |
 | R2-dup-service-gate (review-67df0536dbc77f70) | La compuerta del servicio aparece dos veces: el camino real (`install_service` y el instalador por plataforma) y el plan de `--dry-run` (`report_service_dry_run`) repiten las mismas condiciones y rótulos de estado | **Aceptado por diseño** — el dry-run no puede llamar al camino real ni con una bandera: cualquier rama de escritura que sobreviviera a la bandera sería un dry-run capaz de escribir, que es el defecto que el modo existe para no tener. La duplicación queda acotada a condiciones de una línea y rótulos, y los casos de dry-run de las dos plataformas pinean que no se escribe ni se invoca nada |
 
-## Cerrados (258)
+## Cerrados (262)
 
-### Fixed (247)
+### Fixed (251)
 
 | ID | Evidencia |
 |---|---|
@@ -523,6 +532,10 @@
 | R3-001 (review-1c148ef70e7b13fd) | **Fixed (T4b, mismo ciclo)** — **bug de portabilidad introducido por el barrido y cazado por el review**: `sort -z` es GNU-only, así que en un host cuyo `sort` no lo tiene la enumeración NUL salía **vacía**: `--purge-data` no borraba ni un backup y reportaba éxito. Se eliminó `sort -z` (el orden es cosmético y `-print0` ya transporta los nombres); el caso `backup_with_a_newline_in_its_name_is_purged_intact` lo pinea y **se probó contra el listado newline-delimited: falla** |
 | R3-002 (review-1c148ef70e7b13fd) | **Fixed (T4b, mismo ciclo)** — el centinela de «este host no tiene `script`» pasó a `NO_SCRIPT_STATUS=97` en vez de 2, que es el status de `usage_error` del propio script: una regresión de exit 2 en un caso de pty ya no se lee como skip de entorno |
 | R3-003 (review-1c148ef70e7b13fd) | **Fixed (T4b, mismo ciclo)** — `TESTS_SKIPPED=0` estaba inicializado dos veces; queda una |
+| R3-enable-refusal-continues-restart (review-1b1660111d770607) | **Fixed (T7, mismo ciclo)** — **contrato decidido y pineado**: un `enable` rechazado **no** cancela el `restart`. Servir el binario nuevo ahora vale más que una persistencia al reboot que la unidad no puede dar, y el warning ya nombra el costo. El caso `enable_refusal_does_not_advise_no_service` afirma que el `restart` corre igual |
+| R3-lingernotretried-on-all-paths-untested (review-1b1660111d770607) | **Fixed (T7, mismo ciclo)** — el reintento de linger queda afirmado también en la rama de **upgrade con restart** (`upgrade_restarts_the_service`) además de la de servicio parado, así que borrar el `enable_linger` de una rama ya no pasa el suite |
+| R3-001 (review-29499277ba9ea71f) | **Fixed (T7, mismo ciclo)** — los tres párrafos de comentario superpuestos del caso del salto de línea se colapsaron en uno, que además nombra el glob real (`<db>*.bak`, no `<db>.bak`) |
+| R3-002 (review-29499277ba9ea71f) | **Fixed (T7, mismo ciclo)** — el sitio de producción de `backups_under_data_dir` declara en un comentario que el contrato es **salida NUL-terminada** y que los consumidores leen con `read -r -d ''`, para que un refactor a una-línea-por-path se detecte en el call site y no sólo en el suite |
 ### Obsolete (11)
 
 | ID | Por qué ya no aplica |

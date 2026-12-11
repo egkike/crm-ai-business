@@ -229,7 +229,21 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
 - **T7 · S1,S2,S16** · writer · Documentación de la allowlist por plataforma (`telegram` y
   `whatsapp` con la advertencia del inyector): backup de `~/.hermes/config.yaml`, comandos
   exactos, por qué un `disable` suelto de `code_execution` no alcanza, prueba final y re-auditoría
-  tras upgrade o re-pairing; extiende `docs/pairing.md:172-206`. · commit: —
+  tras upgrade o re-pairing; extiende `docs/pairing.md:172-206`.
+  · commit: `docs(install): allowlist de Hermes por plataforma, verificada contra el runtime`
+  · nota: la sección **§6 de `docs/pairing.md` pasó a ser la canónica para las dos plataformas** y
+  §4.5 quedó como la receta corta que la referencia. Todo lo que afirma está **verificado contra
+  Hermes v1.0.2 (2026.9.24) en la VM del owner** —`hermes tools --help`, `hermes tools disable
+  --help` y `hermes tools list --platform telegram|whatsapp`—, no inferido. Tres hallazgos que la
+  documentación anterior tenía mal o no cubría: (1) **`--platform` existe y su default es `cli`**,
+  así que la receta vieja —`hermes tools disable terminal`, sin flag— restringía el CLI local y
+  **no** el canal, que es justo el error que deja el canal abierto con la sensación de haberlo
+  cerrado; (2) la lista de built-ins **cambió** con el runtime (`video`, `video_gen`, `x_search`,
+  `stt`, `kanban`, `context_engine` no estaban), así que el paso que manda es `list` y deshabilitar
+  todo lo que esté `enabled` fuera de la allowlist, no los nombres de la página; (3) `hermes tools
+  list` imprime una sección **Plugin toolsets** (`a2a`, `homeassistant`, `mobile_device`) que la
+  allowlist de built-ins no cierra — en la VM verificada `mobile_device` estaba **habilitado en las
+  dos plataformas**.
 - **T8 · S3,S6** · writer · Recetas de acceso remoto consolidadas (túnel SSH / Tailcat / Caddy+HTTPS
   / Tailscale) como opt-in, con sus invariantes (`--allow` de Tailcat, canal privado, panel nunca
   público); absorbe `docs/remote-access-tailcat.md`. · commit: —
@@ -411,6 +425,17 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   (con un `script` que falla en PATH) lo destapó en 11 fallos y después del arreglo quedaron **20
   pasan / 0 fallan / 12 se saltean**. Regla que se confirma: **un proof negativo no es ceremonia** —
   sin él, el skip se habría reportado como verde.
+- **L17** — T7 (allowlist por plataforma) entregado. §6 de `docs/pairing.md` es la canónica para
+  `telegram` y `whatsapp`; §4.5 quedó como receta corta que la referencia. **Todo verificado en la VM
+  del owner contra Hermes v1.0.2**, incluidos los `--help` de `tools`, `tools list` y `tools
+  disable`: el default de `--platform` es **`cli`**, los built-ins cambiaron de nombre y `list`
+  imprime una sección de **Plugin toolsets** que la doc no miraba. La doc vieja enseñaba `hermes tools
+  disable terminal` sin flag: eso restringe el CLI, no el canal — un operador quedaba con el canal
+  abierto creyendo haberlo cerrado. En el mismo commit se pagaron los **cuatro advisories** que
+  quedaban de los barridos. Ledger: `Abiertos 47`, con **sólo dos filas de dueño `F6`**, las dos de
+  documentación que paga T12. Nota de proceso: la primera versión de §6.2 se escribió con los
+  comandos **inventados por analogía** y hubo que reescribir la sección entera después de leer el
+  `--help` real; sin la VM, el repo habría documentado un flag que no existe.
 - **L16** — T4b, segundo asalto: el review del barrido (`review-1c148ef70e7b13fd`) encontró un **bug de
   portabilidad** que el barrido había introducido: la enumeración NUL usaba `sort -z`, que es
   GNU-only, así que en macOS —plataforma que S14 hace entregable real— la lista salía **vacía** y

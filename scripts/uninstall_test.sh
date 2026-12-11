@@ -702,12 +702,9 @@ case_relative_mcp_db_path_is_refused() {
 
 # A backup whose NAME carries a newline is one path, not several arguments: the
 # NUL-separated listing is what makes that true, so this case is the pin for it.
-# A backup whose NAME carries a newline is one path, not several arguments. The file
-# sits NEXT TO the database on purpose: the backups/ subtree is purged as a directory,
-# which would hide a broken per-file enumeration, while this glob has no such net.
-# A backup whose NAME carries a newline is one path, not several arguments. The file
-# sits NEXT TO the database and starts with the database file name, so it matches the
-# `<db>.bak` glob: the backups/ subtree is purged as a directory and would hide a
+# A backup whose NAME carries a newline is one path, not several arguments. It sits
+# NEXT TO the database and starts with the database file name, so it matches the
+# `<db>*.bak` glob: the backups/ subtree is purged as a directory and would hide a
 # broken per-file enumeration, while this glob has no such net.
 case_backup_with_a_newline_in_its_name_is_purged_intact() {
 	write_footprint

@@ -1782,6 +1782,11 @@ case_enable_refusal_does_not_advise_no_service() {
 	assert_status_zero || return 1
 	assert_output_contains "will not come back after a reboot" || return 1
 	assert_output_not_contains "re-run with --no-service to skip the service explicitly" || return 1
+	# Decided contract: a refused `enable` does NOT cancel the restart. Serving the new
+	# binary now is worth more than boot persistence that a missing/enabled unit cannot
+	# give, and the warning already names the reboot cost. Pinned here so the decision
+	# cannot change by accident.
+	assert_service_log_contains 'systemctl --user restart crm-ai-business.service' || return 1
 }
 
 
@@ -1799,6 +1804,9 @@ case_upgrade_restarts_the_service() {
 	assert_output_contains 'restarted the service so it takes the binary this run wrote' || return 1
 	assert_service_log_contains 'systemctl --user restart crm-ai-business.service' || return 1
 	assert_service_log_order 'systemctl --user daemon-reload' 'systemctl --user restart crm-ai-business.service' || return 1
+	# Linger is retried on EVERY re-run branch, not only on the stopped one: an operator
+	# whose linger never took effect has no other warning.
+	assert_service_log_contains 'loginctl enable-linger' || return 1
 	# `enable --now` on an active unit is exactly what does not restart it.
 	assert_service_log_not_contains 'systemctl --user enable --now' || return 1
 }

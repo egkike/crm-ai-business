@@ -290,6 +290,9 @@ backups_under_data_dir() {
 	# yields NOTHING — --purge-data would skip every backup and still report success.
 	# Order is cosmetic here (deletion order does not matter) and `-print0` already
 	# carries the names safely.
+	# Consumers read this with `read -r -d ''`: the contract is NUL-terminated output,
+	# and a refactor back to one path per line would silently pass the whole list as a
+	# single argument (the newline case in the suite is what catches it).
 	if [ -d "$BACKUPS_DIR" ]; then
 		find "$BACKUPS_DIR" -mindepth 1 -print0 2>/dev/null
 	fi
