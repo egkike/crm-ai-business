@@ -140,6 +140,10 @@ SERVICE=1
 # --force replaces an existing unit or agent that differs from the one this
 # installer writes.
 FORCE=0
+# --wizard asks every question on /dev/tty and prints a summary before doing
+# anything. It never runs without a terminal, and it never runs the two manual
+# bootstrap steps of S11.
+WIZARD=0
 # The optional Hermes skill step: 0 asks (the default), 1 writes because
 # --install-skill was given, 2 stays silent because --skip-skill was given. No
 # answer and no /dev/tty both mean "no consent": the default is to write nothing.
@@ -228,6 +232,13 @@ Options:
                       either flag the installer ASKS on /dev/tty; with no answer,
                       no controlling terminal or any answer other than y/yes, it
                       writes nothing and says so.
+  --wizard            ask every question on /dev/tty — version, destination,
+                      service and the optional skill — print a summary and wait
+                      for one final confirmation before doing anything. It never
+                      runs without a terminal, and it NEVER runs the two manual
+                      bootstrap steps (\`setup --create-owner\` and
+                      \`setup --timezone\`). Combine it with --dry-run to see the
+                      resolved plan without installing.
   --dry-run           print every action and its destination; downloads and
                       writes nothing and runs no systemctl/loginctl/launchctl
                       command
@@ -339,6 +350,10 @@ parse_args() {
 			;;
 		--skip-skill)
 			SKILL_STEP=2
+			shift
+			;;
+		--wizard)
+			WIZARD=1
 			shift
 			;;
 		--no-path-hint)
@@ -2046,8 +2061,154 @@ report_launchd_dry_run() {
 	info "  would: leave the agent alone and not reload it when both the rendered plist and the binary are unchanged; an identical plist over a binary this run rewrote is reloaded, so the agent takes the new binary"
 }
 
+# tty_available reports whether this process has a controlling terminal. The probe
+# runs in a subshell whose stderr is already discarded, because a failing
+# redirection is reported by bash itself: with the redirect written as
+# `>/dev/tty 2>/dev/null` the order is too late and the diagnostic leaks to the
+# operator's stderr, which reads like a crash instead of a refusal.
+tty_available() {
+	(: >/dev/tty) 2>/dev/null
+}
+
+# ask_tty prompts on /dev/tty and reads the answer from /dev/tty — never from
+# stdin, so a pipe cannot answer the wizard — and applies the default when the
+# answer is empty. It returns non-zero when no answer could be read at all, which
+# the caller turns into a refusal instead of an empty value.
+ask_tty() {
+	local prompt="$1" default="$2" answer=""
+
+	if [ -n "$default" ]; then
+		printf 'install: %s [%s]: ' "$prompt" "$default" 2>/dev/null >/dev/tty || return 1
+	else
+		printf 'install: %s: ' "$prompt" 2>/dev/null >/dev/tty || return 1
+	fi
+	if ! IFS= read -r answer 2>/dev/null </dev/tty; then
+		printf '\n' 2>/dev/null >/dev/tty || true
+		return 1
+	fi
+	if [ -z "$answer" ]; then
+		answer="$default"
+	fi
+	printf '%s\n' "$answer"
+}
+
+# wizard_die is the refusal every unanswered question ends in: the wizard never
+# substitutes a guess for an answer, and it says plainly that nothing happened.
+wizard_die() {
+	die "$1 Nothing was downloaded, written or run."
+}
+
+# wizard_service_label names the service this platform installs, for the summary.
+wizard_service_label() {
+	case "$PLATFORM_OS" in
+	linux) printf 'yes: user-level systemd unit (no root)' ;;
+	darwin) printf 'yes: user-level launchd agent (no root)' ;;
+	*) printf 'yes' ;;
+	esac
+}
+
+# run_wizard is the interactive front end of S5. It fills the same variables the
+# flags fill, prints a summary of exactly what would happen and requires one final
+# `y` before anything is downloaded or written. It NEVER runs the two manual
+# bootstrap steps of S11: the Owner and the timezone stay operator commands,
+# because a wizard that silently created an Owner would turn one terminal step
+# into an invisible permission grant.
+run_wizard() {
+	local scratch="" previous="" answer="" service_default="" skill_line=""
+
+	if ! tty_available; then
+		die "the wizard needs a terminal and /dev/tty is not available. Run it from a terminal, or pass the non-interactive flags instead: --version <v>, --install-dir <dir>, --no-service, and --install-skill or --skip-skill."
+	fi
+
+	detect_platform
+	resolve_install_dir
+	info "wizard: ${PROG_NAME} installer (${PLATFORM_OS}/${PLATFORM_ARCH})"
+
+	# Prior-install detection runs the installed binary's own `--version` probe, in
+	# the same hermetic scratch environment report_existing uses, so a binary that
+	# ignores the flag and starts its server cannot touch real state.
+	previous=""
+	if [ -x "$TARGET" ]; then
+		scratch="$(mktemp -d "${TMPDIR:-/tmp}/${PROG_NAME}-wizard.XXXXXX")" || die "could not create a temporary directory"
+		previous="$(read_installed_version "$TARGET" "$scratch" 2>/dev/null)" || previous=""
+		rm -rf "$scratch" 2>/dev/null || true
+	fi
+	if [ -n "$previous" ]; then
+		info "wizard: found an installed binary at ${TARGET} reporting version ${previous} (it is the default below)"
+	else
+		info "wizard: no installed binary found at ${TARGET}"
+	fi
+
+	if [ -z "$VERSION" ]; then
+		VERSION="$previous"
+	fi
+	answer="$(ask_tty "release version to install (bare, e.g. 1.2.3)" "$VERSION")" ||
+		wizard_die "the wizard could not read the version from /dev/tty."
+	VERSION="$answer"
+	if [ -z "$VERSION" ]; then
+		wizard_die "the wizard needs a release version and this installer never guesses 'latest'."
+	fi
+
+	answer="$(ask_tty "destination directory" "$INSTALL_DIR")" ||
+		wizard_die "the wizard could not read the destination from /dev/tty."
+	INSTALL_DIR="$(normalise_dir "$answer")"
+	resolve_install_dir
+
+	if [ "$SERVICE" -eq 1 ]; then
+		service_default="y"
+	else
+		service_default="n"
+	fi
+	answer="$(ask_tty "install the user-level service (no root)? [y/n]" "$service_default")" ||
+		wizard_die "the wizard could not read the service answer from /dev/tty."
+	case "$answer" in
+	y | Y | yes | YES) SERVICE=1 ;;
+	n | N | no | NO) SERVICE=0 ;;
+	*) wizard_die "unexpected answer '${answer}' to the service question: expected y or n." ;;
+	esac
+
+	if [ "$SKILL_STEP" -eq 0 ]; then
+		answer="$(ask_tty "copy the optional Hermes skill '${SKILL_NAME}' (static template, no business data)? [y/n]" "n")" ||
+			wizard_die "the wizard could not read the skill answer from /dev/tty."
+		case "$answer" in
+		y | Y | yes | YES) SKILL_STEP=1 ;;
+		n | N | no | NO | '') SKILL_STEP=2 ;;
+		*) wizard_die "unexpected answer '${answer}' to the skill question: expected y or n." ;;
+		esac
+	fi
+
+	if [ "$SERVICE" -eq 1 ]; then
+		service_default="$(wizard_service_label)"
+	else
+		service_default="no: binary only (the same as --no-service)"
+	fi
+	if [ "$SKILL_STEP" -eq 1 ]; then
+		skill_line="yes: ${HOME}/.hermes/skills/${SKILL_NAME}/SKILL.md"
+	else
+		skill_line="no"
+	fi
+
+	info "wizard: this is the plan, before anything happens:"
+	info "  version:        ${VERSION}"
+	info "  platform:       ${PLATFORM_OS}/${PLATFORM_ARCH}"
+	info "  destination:    ${TARGET}"
+	info "  service:        ${service_default}"
+	info "  skill:          ${skill_line}"
+	info "  bootstrap:      NOT run here. Create the Owner afterwards with '${PROG_NAME} setup --create-owner', then set the business timezone with '${PROG_NAME} setup --timezone'."
+
+	answer="$(ask_tty "proceed with this plan? [y/N]" "n")" ||
+		wizard_die "the wizard could not read the final confirmation from /dev/tty."
+	case "$answer" in
+	y | Y | yes | YES) info "wizard: confirmed: continuing with the installation" ;;
+	*) info "wizard: cancelled: nothing was downloaded, written or run"; exit 0 ;;
+	esac
+}
+
 main() {
 	parse_args "$@"
+	if [ "$WIZARD" -eq 1 ]; then
+		run_wizard
+	fi
 	resolve_version
 	detect_platform
 	build_urls

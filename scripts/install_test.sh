@@ -591,6 +591,11 @@ run_install_inheriting_version() {
 }
 
 # skill_path is where T5 puts the optional Hermes skill inside the sandbox.
+# installed_binary_path is the default destination inside the sandbox.
+installed_binary_path() {
+	printf '%s\n' "${SANDBOX}/home/.local/bin/crm-ai-business"
+}
+
 skill_path() {
 	printf '%s\n' "${SANDBOX}/home/.hermes/skills/recepcionista-negocio/SKILL.md"
 }
@@ -658,6 +663,129 @@ run_install_with_tty() {
 	fi
 	OUT="$(printf '%s\n' "${raw}" | sed '/^__STATUS:[0-9][0-9]*\r\{0,1\}$/d')"
 	return 0
+}
+
+# S5/T4: the wizard needs a terminal. Without one it refuses and names the
+# non-interactive flags instead of guessing an answer.
+# wizard_answers builds the five answers the wizard reads, one per question:
+# version, destination, service, skill and the final confirmation. An empty value
+# means "take the default", which is what an operator does by pressing Enter.
+wizard_answers() {
+	printf '%s\n%s\n%s\n%s\n%s' "$1" "$2" "$3" "$4" "$5"
+}
+
+case_wizard_without_a_terminal_fails_closed() {
+	run_install --wizard
+	assert_status_nonzero || return 1
+	assert_output_contains "the wizard needs a terminal" || return 1
+	assert_output_contains "--version" || return 1
+	assert_path_absent "$(installed_binary_path)" || return 1
+}
+
+# S5/T4: the answers drive the install. Five questions: version, destination,
+# service, skill and the final confirmation.
+case_wizard_installs_with_the_answers() {
+	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "" "y" "n" "y")" --wizard
+	if [ "${STATUS}" -eq 2 ]; then
+		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
+		return 1
+	fi
+	assert_status_zero || return 1
+	assert_output_contains "wizard: confirmed" || return 1
+	assert_path_present "$(installed_binary_path)" || return 1
+	assert_path_absent "$(skill_path)" || return 1
+}
+
+# S5/T4: prior-install detection. An empty answer to the version question takes
+# the version the installed binary reports, so a re-run is a no-op download.
+case_wizard_detects_the_previous_version_as_the_default() {
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	# The first run downloaded; clear its log so the assertion is about the wizard.
+	rm -f "$CURL_LOG"
+	run_install_with_tty "$(wizard_answers "" "" "y" "n" "y")" --wizard
+	if [ "${STATUS}" -eq 2 ]; then
+		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
+		return 1
+	fi
+	assert_status_zero || return 1
+	assert_output_contains "found an installed binary" || return 1
+	assert_output_contains "already version ${VERSION_UNDER_TEST}" || return 1
+	assert_no_download || return 1
+}
+
+# S5/T4: the last answer is a real gate. Saying no installs nothing and exits 0.
+case_wizard_declining_the_summary_installs_nothing() {
+	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "" "y" "n" "n")" --wizard
+	if [ "${STATUS}" -eq 2 ]; then
+		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
+		return 1
+	fi
+	assert_status_zero || return 1
+	assert_output_contains "wizard: cancelled" || return 1
+	assert_path_absent "$(installed_binary_path)" || return 1
+}
+
+# S11/T4: the wizard never runs the two manual bootstrap steps, it only names them.
+case_wizard_never_creates_the_owner() {
+	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "" "y" "n" "y")" --wizard
+	if [ "${STATUS}" -eq 2 ]; then
+		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
+		return 1
+	fi
+	assert_status_zero || return 1
+	assert_output_contains "NOT run here" || return 1
+	assert_output_contains "setup --create-owner" || return 1
+	assert_output_contains "setup --timezone" || return 1
+	assert_output_not_contains "owner created" || return 1
+}
+
+# S7/T4: answering yes to the skill question installs it, and the step does not
+# ask a second time.
+case_wizard_skill_answer_yes_installs_the_skill() {
+	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "" "y" "y" "y")" --wizard
+	if [ "${STATUS}" -eq 2 ]; then
+		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
+		return 1
+	fi
+	assert_status_zero || return 1
+	assert_path_present "$(skill_path)" || return 1
+	assert_output_contains "skill: installed the versioned template" || return 1
+}
+
+# S5/T4: the destination answer is honored, not just echoed.
+case_wizard_custom_directory_is_honored() {
+	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "${SANDBOX}/opt/bin" "y" "n" "y")" --wizard
+	if [ "${STATUS}" -eq 2 ]; then
+		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
+		return 1
+	fi
+	assert_status_zero || return 1
+	assert_path_present "${SANDBOX}/opt/bin/crm-ai-business" || return 1
+}
+
+# S5/T4: combined with --dry-run the wizard resolves the plan and installs nothing.
+case_wizard_dry_run_prints_the_plan_and_installs_nothing() {
+	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "" "y" "n" "y")" --wizard --dry-run
+	if [ "${STATUS}" -eq 2 ]; then
+		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
+		return 1
+	fi
+	assert_status_zero || return 1
+	assert_output_contains "dry-run: nothing is downloaded" || return 1
+	assert_path_absent "$(installed_binary_path)" || return 1
+}
+
+# S5/T4: an answer the wizard does not understand is a refusal, never a guess.
+case_wizard_rejects_an_unexpected_service_answer() {
+	run_install_with_tty "$(wizard_answers "$VERSION_UNDER_TEST" "" "maybe" "n" "y")" --wizard
+	if [ "${STATUS}" -eq 2 ]; then
+		fail_msg "no usable 'script' on this host: the wizard cannot be proven"
+		return 1
+	fi
+	assert_status_nonzero || return 1
+	assert_output_contains "expected y or n" || return 1
+	assert_path_absent "$(installed_binary_path)" || return 1
 }
 
 run_case() {
@@ -2065,6 +2193,15 @@ main() {
 	run_case skill_prompt_answered_yes_writes_it case_skill_prompt_answered_yes_writes_it
 	run_case skill_prompt_answered_no_writes_nothing case_skill_prompt_answered_no_writes_nothing
 	run_case skill_step_writes_only_skill_md case_skill_step_writes_only_skill_md
+	run_case wizard_without_a_terminal_fails_closed case_wizard_without_a_terminal_fails_closed
+	run_case wizard_installs_with_the_answers case_wizard_installs_with_the_answers
+	run_case wizard_detects_the_previous_version_as_the_default case_wizard_detects_the_previous_version_as_the_default
+	run_case wizard_declining_the_summary_installs_nothing case_wizard_declining_the_summary_installs_nothing
+	run_case wizard_never_creates_the_owner case_wizard_never_creates_the_owner
+	run_case wizard_skill_answer_yes_installs_the_skill case_wizard_skill_answer_yes_installs_the_skill
+	run_case wizard_custom_directory_is_honored case_wizard_custom_directory_is_honored
+	run_case wizard_dry_run_prints_the_plan_and_installs_nothing case_wizard_dry_run_prints_the_plan_and_installs_nothing
+	run_case wizard_rejects_an_unexpected_service_answer case_wizard_rejects_an_unexpected_service_answer
 
 	printf '\n%d passed, %d failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
 	if [ "$TESTS_FAILED" -ne 0 ]; then
