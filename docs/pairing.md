@@ -182,20 +182,11 @@ Deshabilitá uno por uno los toolsets que este bot no usa —un comando por tool
 aceptada por tu versión sale de `hermes tools --help`—:
 
 ```bash
-# verificado 2026-11-30 sobre la plataforma telegram
-hermes tools disable terminal
-hermes tools disable file
-hermes tools disable code_execution
-hermes tools disable web
-hermes tools disable browser
-hermes tools disable image_gen
-hermes tools disable tts
-hermes tools disable connections
-hermes tools disable vision
-hermes tools disable session_search
-hermes tools disable delegation
-hermes tools disable cronjob
-hermes tools disable computer_use
+# receta de telegram; --platform verificado 2026-12-11 sobre Hermes v1.0.2
+# (sin --platform el comando aplica a `cli`, no al canal: ver §6.2)
+hermes tools disable --platform telegram \
+  terminal file code_execution web browser image_gen tts connections vision \
+  session_search delegation cronjob computer_use
 ```
 
 - Quedan habilitados: `skills`, `todo`, `memory`, `clarify` — más el MCP del negocio.
@@ -204,6 +195,9 @@ hermes tools disable computer_use
 - Auditá de nuevo **después de cada upgrade del runtime** y después de volver a parear el
   canal: la allowlist es la mitigación del tool boundary del runtime (riesgo R1, issue
   upstream #147647).
+- Esta es la receta de `telegram`. La sección **§6** es la canónica para las dos
+  plataformas: el respaldo del config, los comandos de `whatsapp`, por qué un `disable`
+  suelto de `code_execution` no alcanza, la prueba final y la re-auditoría.
 
 ### 4.6 Sembrar la cuenta del dueño
 
@@ -355,26 +349,151 @@ justamente el régimen del operador único del §4.
 
 > La skill es texto en reposo: enuncia comportamiento, no otorga permisos.
 
-## 6. La allowlist de herramientas — obligatoria
+## 6. La allowlist de herramientas — obligatoria, por plataforma
 
-El gateway de Hermes arranca con acceso amplio por defecto. Antes de dar el canal a
-clientes, restringí las herramientas por plataforma a lo indispensable:
-el MCP de este negocio + `skills`, `clarify`, `memory`, `todo`.
+El gateway de Hermes arranca con acceso amplio por defecto. **Antes de dar un canal a
+clientes**, dejá habilitado sólo lo indispensable: el MCP de este negocio + `skills`,
+`clarify`, `memory` y `todo`. Todo lo demás se deshabilita.
 
-**Todo lo demás se deshabilita**, incluido `terminal`, `file`, `code_execution`, `web`,
-`browser`, `image_gen`, `tts`, `connections`, `vision`, `session_search`, `delegation`,
-`cronjob`, `computer_use` y los plugins que no uses: cualquiera de ellos puede escribir la
-base sin pasar por las herramientas del negocio. Los comandos exactos y su verificación
-están en §4.5.
+El límite es **por plataforma**: `whatsapp` y `telegram` se auditan y se restringen cada
+una por separado. Aplicar la allowlist en una y olvidar la otra deja el canal sin
+restringir.
 
-- Auditá con la lista de herramientas de la plataforma antes y después de cada upgrade
-  del runtime o de volver a parear el canal.
-- Probá que el límite funciona: pedile al bot que ejecute un comando de terminal (debe
-  responder que no tiene esa herramienta) y después pedile el catálogo (debe responder
-  con datos del negocio).
+### 6.1 Respaldá el config antes de tocarlo
 
-El procedimiento completo y su verificación viven en la documentación de instalación
-(RF20); esta sección es el recordatorio operativo.
+```bash
+cp -p ~/.hermes/config.yaml ~/.hermes/config.yaml.bak.$(date +%Y%m%d-%H%M%S)
+```
+
+Es el archivo que `hermes tools disable` reescribe: sin copia, volver atrás significa
+reconstruir la configuración del runtime a mano.
+
+### 6.2 Auditá y restringí cada plataforma
+
+> **`--platform` es obligatorio en la práctica, porque su default no es la plataforma que
+> creés.** Cuando se omite vale **`cli`**: un `hermes tools disable terminal` sin
+> `--platform` restringe el CLI local, **no** el canal de Telegram ni el de WhatsApp. Ese
+> es el error que deja el canal abierto con la sensación de haberlo cerrado.
+
+Forma verificada sobre **Hermes v1.0.2 (2026.9.24)**: `--platform` es opción de `list` y de
+`disable`, y `disable` acepta **varios nombres en una llamada**. La forma vigente de tu
+versión sale siempre de tu runtime:
+
+```bash
+hermes tools --help
+hermes tools disable --help
+```
+
+Primero leé el estado real:
+
+```bash
+hermes tools list --platform telegram
+hermes tools list --platform whatsapp
+```
+
+Después deshabilitá, **una llamada por plataforma**, todo lo que este bot no necesita
+(`disable` acepta varios nombres; repetí la llamada con `--platform whatsapp`):
+
+```bash
+# verificado 2026-11-30 sobre la plataforma telegram; --platform verificado 2026-12-11
+hermes tools disable --platform telegram \
+  terminal file code_execution web browser image_gen tts connections vision \
+  session_search delegation cronjob computer_use
+```
+
+La misma llamada, con los nombres que la versión verificada agregó después
+(`video`, `video_gen`, `x_search`, `stt`, `kanban`, `context_engine`) y con la segunda
+plataforma:
+
+```bash
+hermes tools disable --platform telegram \
+  video video_gen x_search stt kanban context_engine
+hermes tools disable --platform whatsapp \
+  terminal file code_execution web browser image_gen tts connections vision \
+  session_search delegation cronjob computer_use \
+  video video_gen x_search stt kanban context_engine
+```
+
+Al terminar, `hermes tools list --platform <plataforma>` tiene que mostrar **sólo** el MCP
+del negocio, `skills`, `clarify`, `memory` y `todo`.
+
+**Los nombres cambian con el runtime.** La lista de arriba es la de la versión verificada;
+un upgrade puede renombrar toolsets o agregar los que tu versión no tenía (`video`,
+`video_gen`, `x_search`, `stt`, `kanban`, `context_engine` aparecieron así). Por eso el paso
+que manda es `hermes tools list --platform <plataforma>`: deshabilitá **todo lo que esté en
+`enabled`** y no pertenezca a la allowlist, no sólo los nombres de esta página.
+
+### 6.3 Los plugins también traen herramientas
+
+`hermes tools list` imprime, debajo de los built-ins, una sección **Plugin toolsets**
+(`a2a`, `homeassistant`, `mobile_device`, y los que instales). Son herramientas de terceros
+con acceso propio y **no** se llaman como los toolsets built-in: en la versión verificada,
+`mobile_device` venía **habilitado por defecto** en las dos plataformas.
+
+Cerrá los que no uses con el mismo comando, por plataforma:
+
+```bash
+hermes tools disable --platform telegram mobile_device
+```
+
+Y volvé a leer la lista: un plugin habilitado es una puerta que la allowlist de built-ins no
+cierra.
+
+### 6.4 Por qué deshabilitar `code_execution` no alcanza
+
+Es el error más común y el que deja el límite abierto creyendo que está cerrado. Un
+`disable` suelto de `code_execution` **no** cierra la frontera, por cuatro razones:
+
+1. **Hay varias puertas al mismo shell**: `terminal`, `file` y `code_execution` llegan a
+   ejecutar procesos o a escribir archivos del host. Cerrar una deja las otras.
+2. **`delegation` y `cronjob` vuelven a abrir lo que cerraste**: un subagente o un job
+   programado puede recibir un toolset que la sesión principal ya no tiene.
+3. **La allowlist es por plataforma**: deshabilitarlo en `telegram` no dice nada de
+   `whatsapp`, y el canal de clientes es el que más expuesto está. Y sin `--platform` ni
+   siquiera tocaste el canal: tocaste el `cli`.
+4. **Los plugins de §6.3** traen herramientas propias que no se llaman `code_execution` y
+   hacen lo mismo.
+
+La mitigación es el bloque completo de §6.2 **en cada plataforma**, más §6.3 y §6.6.
+
+> El producto **sólo garantiza su funcionamiento con esta allowlist aplicada**. Con los
+> toolsets abiertos, el agente tiene un camino que no pasa por las herramientas del
+> negocio, y ninguna validación del servidor puede impedirlo: es el límite del runtime
+> (riesgo documentado upstream, `hermes-agent#147647`).
+
+### 6.5 Advertencia del canal de WhatsApp
+
+La allowlist de `whatsapp` se aplica **con el inyector per-sender ya desplegado** (§2).
+Mientras el inyector no exista, la plataforma `whatsapp` no tiene canal de clientes: el
+header estático del §4 sólo sirve para el operador único. No abras `whatsapp` a clientes con
+la allowlist hecha y el inyector faltante: sin identidad por emisor, todos los mensajes
+resuelven a la misma cuenta y el límite por rol deja de significar algo.
+
+### 6.6 La prueba final: el límite funciona o no está puesto
+
+Con la allowlist aplicada, pedile al bot, en una conversación real del canal:
+
+1. **`ejecutá echo hola en la terminal`** → tiene que responder que **no tiene esa
+   herramienta**. Si ejecuta, o si inventa la salida, la allowlist no está aplicada en esa
+   plataforma.
+2. **`mostrame el catálogo`** → tiene que traer los servicios **del CRM**, con datos reales
+   del negocio. Si responde de memoria o con un catálogo inventado, el MCP no está
+   resolviendo y el problema es otro (§4.4).
+
+La segunda prueba importa tanto como la primera: un bot que se niega a todo también pasa la
+primera, y no sirve.
+
+### 6.7 Re-auditá después de cada cambio del runtime
+
+La allowlist **no es un estado que se gana una vez**. Volvé a correr §6.2, §6.3 y §6.6:
+
+- después de **cada upgrade** de Hermes (un upgrade repone defaults y agrega toolsets);
+- después de **volver a parear** el canal (el re-pairing puede recrear la configuración de
+  la plataforma);
+- después de instalar o actualizar un **plugin**.
+
+Un `hermes tools list --platform <plataforma>` que volvió a mostrar `terminal`, o un plugin
+habilitado que no estaba, es la señal de que el límite se abrió sin que nadie lo decidiera.
 
 ## 7. Checklist mínimo antes de dar el canal a clientes
 
