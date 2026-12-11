@@ -121,6 +121,19 @@
 > cazó (`heading-count`) antes del commit, que es exactamente para lo que existe.
 
 
+> **Registro 2026-12-10 (advisories del review de T4a, `review-f083e389fd4dca3c`)**: los siete hallazgos
+> no bloqueantes del barrido A entran y **se pagan en este mismo delta**, porque el commit siguiente los
+> arregla: dos regresiones de comportamiento que el propio barrido introdujo (`R3-lingerrun-skipped-on-rerun`:
+> los re-run dejaban de reintentar linger; `R3-restart-starts-disabled-unit`: un `restart` sobre una unidad
+> deshabilitada la arrancaba sin habilitarla), dos vocabularios que seguían diciendo «service skipped» sobre
+> un servicio instalado (`R2-001`, `R3-enable-refusal-wrong-vocabulary`, con la variante del `daemon-reload`
+> de upgrade en `R3-upgrade-daemon-reload-refusal-message`), y dos de legibilidad (`R2-002` el doble nombre
+> de los knobs del stub, documentado; `R2-003` el comentario que no decía a qué caller se refería). Este
+> delta es la lección del runbook 22 otra vez: un contrato que el padre escribe como canon se ejecuta al
+> pie de la letra y hay que revisarlo contra el requisito antes de darlo por bueno. Conteos recontados por
+> fila y confirmados por `verify-backlog.sh`: `Abiertos 53`, `Aceptados 50`,
+> `Cerrados 249 = 238 Fixed + 11 Obsolete`.
+
 ## Abiertos (53)
 
 
@@ -250,9 +263,9 @@
 | R1-unit-template-copy (review-67df0536dbc77f70) | La plantilla versionada se **copió dentro** del script en vez de generarse desde ella | **Aceptado por diseño** — la copia es el contrato: lo que se instala sale del texto que el test diffea contra el archivo versionado, así que la duplicación está pineada y no puede derivar en silencio. Generar el heredoc desde el repo en tiempo de build exigiría un paso de build del installer que hoy no existe y rompería la propiedad de «un archivo que se descarga y se corre» |
 | R2-dup-service-gate (review-67df0536dbc77f70) | La compuerta del servicio aparece dos veces: el camino real (`install_service` y el instalador por plataforma) y el plan de `--dry-run` (`report_service_dry_run`) repiten las mismas condiciones y rótulos de estado | **Aceptado por diseño** — el dry-run no puede llamar al camino real ni con una bandera: cualquier rama de escritura que sobreviviera a la bandera sería un dry-run capaz de escribir, que es el defecto que el modo existe para no tener. La duplicación queda acotada a condiciones de una línea y rótulos, y los casos de dry-run de las dos plataformas pinean que no se escribe ni se invoca nada |
 
-## Cerrados (242)
+## Cerrados (249)
 
-### Fixed (231)
+### Fixed (238)
 
 | ID | Evidencia |
 |---|---|
@@ -490,6 +503,13 @@
 | R3-002 (review-4705695a97b97f7e) | **Fixed (T4a, en el mismo ciclo que lo reportó)** — caso `wizard_eof_on_an_open_pty_refuses`: pty con la entrada cerrada, el wizard se niega, nada se instala y el mensaje nombra la sonda hermética |
 | R3-003 (review-4705695a97b97f7e) | **Fixed (T4a, en el mismo ciclo que lo reportó)** — la rama `''` muerta del `case` de la skill se eliminó (`:2349`); `ask_tty` ya sustituye el default |
 | R3-004 (review-4705695a97b97f7e) | **Fixed (T4a, en el mismo ciclo que lo reportó)** — `wizard_die` (`:2271-2274`) ya no afirma «nothing was run»: nombra la sonda `--version` hermética como única ejecución previa, y `wizard_eof_on_an_open_pty_refuses` lo pinea afirmando `hermetic` |
+| R2-001 (review-f083e389fd4dca3c) | **Fixed (T4a, mismo ciclo)** — el `daemon-reload` rechazado en la rama de upgrade ya no dice «service skipped»: usa `warn_service_not_running` y dice que el servicio sigue sirviendo el binario VIEJO que esta corrida acaba de reemplazar (`scripts/install.sh:1251-1257`); caso `enable_refusal_does_not_advise_no_service` |
+| R2-002 (review-f083e389fd4dca3c) | **Fixed (T4a, mismo ciclo)** — el doble nombre de los knobs (caso: `SERVICE_*_STATE`; stub: `FAKE_SYSTEMCTL_*`) queda documentado en `write_stubs` como el contrato deliberado del suite: un caso no conoce los nombres del stub y el stub no lee estado del suite |
+| R2-003 (review-f083e389fd4dca3c) | **Fixed (T4a, mismo ciclo)** — el comentario de `SERVICE_ACTIVE_STATE` nombra su único consumidor (`install_systemd_user_service`, bloque «unit is current») en vez de decir «the caller» |
+| R3-enable-refusal-wrong-vocabulary (review-f083e389fd4dca3c) | **Fixed (T4a, mismo ciclo)** — el rechazo de `enable --now` usa `warn_service_not_running` y ya no aconseja `--no-service` sobre una unidad instalada; además reintenta linger (`scripts/install.sh:1272-1280`), con el caso `enable_refusal_does_not_advise_no_service` y un knob nuevo del stub (`FAKE_SYSTEMCTL_ENABLE_EXIT`) que falla **sólo** el enable |
+| R3-lingerrun-skipped-on-rerun (review-f083e389fd4dca3c) | **Fixed (T4a, mismo ciclo)** — **regresión introducida por el barrido y cazada por el review**: todas las ramas «la unidad ya existe» hacían `return` antes de `enable_linger`, así que un re-run no reintentaba linger y el servicio se moría al logout sin aviso. Ahora cada una de esas ramas lo reintenta, con el caso `linger_is_retried_on_a_rerun` |
+| R3-restart-starts-disabled-unit (review-f083e389fd4dca3c) | **Fixed (T4a, mismo ciclo)** — **segunda regresión del barrido**: con la unidad deshabilitada y el binario reemplazado, `restart` la arrancaba sin habilitarla (servía hasta el reboot y después nada). Ahora se habilita antes de reiniciar y se dice (`scripts/install.sh:1262-1270`), con el caso `disabled_unit_is_enabled_when_the_binary_changed` |
+| R3-upgrade-daemon-reload-refusal-message (review-f083e389fd4dca3c) | **Fixed (T4a, mismo ciclo)** — el `daemon-reload` rechazado en upgrade nombra el estado real (binario viejo sirviendo) y usa el vocabulario de servicio instalado, no el de servicio salteado |
 ### Obsolete (11)
 
 | ID | Por qué ya no aplica |

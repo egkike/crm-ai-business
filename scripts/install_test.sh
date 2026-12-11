@@ -397,6 +397,9 @@ STUB
 	# systemd stubs: they record what the installer ASKED for and answer success,
 	# so the suite asserts the invocation (daemon-reload, enable --now, linger,
 	# verify) without a user session. The exit knobs simulate a refusing systemd.
+	# Two names per knob, on purpose: a CASE sets the case-facing SERVICE_*_STATE and
+	# build_env_args forwards it as the stub-facing FAKE_SYSTEMCTL_* value, so a case
+	# never has to know the stub's argument names and the stub never reads suite state.
 	# `is-enabled` and `is-active` are PROBES, not actions: the installer reads them
 	# to tell a serving service from one the operator stopped on purpose, so the stub
 	# answers with the real tool's shape — the word plus systemd's exit status — and
@@ -430,6 +433,12 @@ case "${1:-} ${2:-}" in
 	if [ -n "${FAKE_SYSTEMCTL_RESTART_EXIT:-}" ]; then
 		printf 'systemctl: simulated restart failure\n' >&2
 		exit "$FAKE_SYSTEMCTL_RESTART_EXIT"
+	fi
+	;;
+'--user enable'*)
+	if [ -n "${FAKE_SYSTEMCTL_ENABLE_EXIT:-}" ]; then
+		printf 'systemctl: simulated enable failure\n' >&2
+		exit "$FAKE_SYSTEMCTL_ENABLE_EXIT"
 	fi
 	;;
 esac
@@ -664,6 +673,7 @@ build_env_args() {
 		FAKE_SERVICE_LOG="${SERVICE_LOG}"
 		FAKE_SYSTEMCTL_EXIT="${FAKE_SYSTEMCTL_EXIT}"
 		FAKE_SYSTEMCTL_RESTART_EXIT="${FAKE_SYSTEMCTL_RESTART_EXIT}"
+		FAKE_SYSTEMCTL_ENABLE_EXIT="${FAKE_SYSTEMCTL_ENABLE_EXIT}"
 		FAKE_SYSTEMCTL_ENABLED="${SERVICE_ENABLED_STATE}"
 		FAKE_SYSTEMCTL_ACTIVE="${SERVICE_ACTIVE_STATE}"
 		FAKE_LOGINCTL_EXIT="${FAKE_LOGINCTL_EXIT}"
@@ -955,6 +965,7 @@ run_case() {
 	XDG_CONFIG_FOR_TEST=""
 	FAKE_SYSTEMCTL_EXIT=""
 	FAKE_SYSTEMCTL_RESTART_EXIT=""
+	FAKE_SYSTEMCTL_ENABLE_EXIT=""
 	SERVICE_ENABLED_STATE="enabled"
 	SERVICE_ACTIVE_STATE="active"
 	FAKE_LOGINCTL_EXIT=""
@@ -1725,6 +1736,54 @@ case_failed_service_is_started_again() {
 	assert_output_not_contains "stopped on purpose" || return 1
 	assert_service_log_contains 'systemctl --user start crm-ai-business.service' || return 1
 }
+
+# Every re-run path must still retry linger: it is about the USER session, not the
+# unit, and an operator whose linger never took effect has no other warning.
+case_linger_is_retried_on_a_rerun() {
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	rm -f "$SERVICE_LOG"
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_service_log_contains 'loginctl enable-linger' || return 1
+}
+
+# A unit the operator DISABLED that gets restarted by an upgrade must be enabled
+# too: `restart` starts it, it does not survive a reboot.
+case_disabled_unit_is_enabled_when_the_binary_changed() {
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	# An older release at the destination, exactly like the upgrade case above: the
+	# next run rewrites the binary, which is what makes it touch a live service.
+	printf '#!/usr/bin/env bash\nprintf "crm-ai-business 0.9.0\\n"\n' >"$(installed_binary_path)"
+	rm -f "$SERVICE_LOG"
+	SERVICE_ENABLED_STATE="disabled"
+	SERVICE_ACTIVE_STATE="inactive"
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_service_log_contains 'systemctl --user enable crm-ai-business.service' || return 1
+	assert_service_log_contains 'systemctl --user restart crm-ai-business.service' || return 1
+	assert_output_contains "the unit was disabled, so this run enabled it again" || return 1
+}
+
+# A refused enable on an INSTALLED unit must not advise --no-service: that is the
+# vocabulary for a service that was never written, and the unit is right there.
+case_enable_refusal_does_not_advise_no_service() {
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	printf '#!/usr/bin/env bash\nprintf "crm-ai-business 0.9.0\\n"\n' >"$(installed_binary_path)"
+	rm -f "$SERVICE_LOG"
+	SERVICE_ENABLED_STATE="disabled"
+	SERVICE_ACTIVE_STATE="inactive"
+	FAKE_SYSTEMCTL_ENABLE_EXIT=1
+
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_output_contains "will not come back after a reboot" || return 1
+	assert_output_not_contains "re-run with --no-service to skip the service explicitly" || return 1
+}
+
 
 case_upgrade_restarts_the_service() {
 	run_install --version "$VERSION_UNDER_TEST"
@@ -2571,6 +2630,9 @@ main() {
 	run_case systemctl_refusal_degrades_the_service case_systemctl_refusal_degrades_the_service
 	run_case stopped_service_is_left_stopped case_stopped_service_is_left_stopped
 	run_case failed_service_is_started_again case_failed_service_is_started_again
+	run_case linger_is_retried_on_a_rerun case_linger_is_retried_on_a_rerun
+	run_case disabled_unit_is_enabled_when_the_binary_changed case_disabled_unit_is_enabled_when_the_binary_changed
+	run_case enable_refusal_does_not_advise_no_service case_enable_refusal_does_not_advise_no_service
 	run_case upgrade_restarts_the_service case_upgrade_restarts_the_service
 	run_case upgrade_restart_failure_names_the_recovery_command case_upgrade_restart_failure_names_the_recovery_command
 	run_case missing_loginctl_warns_and_keeps_the_unit case_missing_loginctl_warns_and_keeps_the_unit

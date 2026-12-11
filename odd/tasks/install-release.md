@@ -372,6 +372,24 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   revirtiendo cada arreglo y restaurándolo byte a byte; el padre repitió el del skip y el de la
   inversión de contrato. Nota de proceso: el primer conteo del ledger dio 70 filas en `Abiertos`
   porque contaba la fila de encabezado de la tabla; `verify-backlog.sh` lo cazó con `heading-count`
+- **L14** — T4a, segundo asalto: el review del barrido (`review-f083e389fd4dca3c`, tier high, cuatro
+  lenses + refuter) encontró un **CRITICAL** que era mío. El guard de R3-003 trataba *todo* servicio
+  habilitado-no-activo como «parado a propósito», así que un servicio que **crasheó** o tocó su start
+  limit (`is-active` informa `failed`, `is-enabled` sigue `enabled`) quedaba muerto y el mensaje
+  culpaba al operador; el baseline lo recuperaba con `enable --now`. Corrección acotada (60 líneas de
+  diff, plan declarado antes del edit): `systemd_unit_state` lee la **palabra** de `is-active` y el
+  guard distingue `failed`/`deactivating` (recupera con `systemctl --user start` y lo dice) de
+  `inactive` (respeta la decisión), con el caso `failed_service_is_started_again` y su proof negativo.
+  La validación dirigida aprobó y el recibo quedó **quemado**. Ese mismo review dejó **siete
+  advisories**, y **dos eran regresiones de comportamiento del barrido**: los re-run dejaban de
+  reintentar `linger` (el servicio se moría al logout sin aviso) y un `restart` sobre una unidad
+  deshabilitada la arrancaba **sin habilitarla** (servía hasta el reboot y después nada). Se pagaron
+  en este delta con tres casos nuevos (`linger_is_retried_on_a_rerun`,
+  `disabled_unit_is_enabled_when_the_binary_changed`, `enable_refusal_does_not_advise_no_service`), más
+  el vocabulario de dos rechazos que seguían diciendo «service skipped» sobre un servicio instalado y
+  los dos hallazgos de legibilidad. Suite: **73 → 88** casos. Lección: **un barrido de deuda es tan
+  capaz de introducir una regresión como la unidad que lo motivó** — invertir un contrato exige
+  recorrer «qué pasa si esto falla» en la rama nueva, el atajo que se tomó acá.
   antes del commit.
   **Slice**: una sola unidad de 1.418 líneas autoradas en un commit (código, suite, filas del ledger
   y este log juntos), el mismo orden de magnitud que T3 (~1.350) y bien por debajo del presupuesto

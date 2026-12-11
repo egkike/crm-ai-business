@@ -200,7 +200,9 @@ ENV_ASSIGNMENT_COUNT=0
 SERVICE_SKIP_REASON=""
 # What `systemctl --user is-active` PRINTED (active, inactive, failed, ...) and
 # whether the unit is enabled. The word decides whether a stopped unit is the
-# operator's decision or a crash this run must recover.
+# operator's decision or a crash this run must recover. Read by
+# systemd_unit_state and consumed only in install_systemd_user_service's
+# "unit is current" block, which is the single caller that branches on it.
 SERVICE_ACTIVE_STATE=""
 # What `systemctl --user is-enabled` and `is-active` reported for an already
 # installed unit, read by install_systemd_user_service to tell a serving service
@@ -1265,6 +1267,7 @@ install_systemd_user_service() {
 				info "the service is enabled but NOT running: systemd reports '${SERVICE_ACTIVE_STATE}', so this run brings it back instead of treating it as a deliberate stop"
 				if ! systemctl_user start "$UNIT_NAME"; then
 					warn_service_not_running "systemctl --user start ${UNIT_NAME} was refused: the unit is enabled but systemd reports '${SERVICE_ACTIVE_STATE}'"
+					enable_linger
 					return 0
 				fi
 				info "started the failed service again at ${TARGET}"
@@ -1273,6 +1276,10 @@ install_systemd_user_service() {
 				;;
 			*)
 				info "the service is installed and enabled but NOT running: it was stopped on purpose, so this run leaves it stopped and touches nothing (the unit at ${UNIT_PATH} is unchanged). Start it when you want it back with: systemctl --user start ${UNIT_NAME}"
+				# Linger is about the USER session, not about the unit: a re-run still
+				# retries it, because an operator whose linger never took effect would
+				# otherwise keep losing the service at logout with no warning at all.
+				enable_linger
 				return 0
 				;;
 			esac
@@ -1284,18 +1291,36 @@ install_systemd_user_service() {
 		# reinstall is not an upgrade.
 		if [ "$BINARY_CURRENT" -eq 0 ]; then
 			if ! systemctl_user daemon-reload; then
-				warn_service_skipped "systemctl --user daemon-reload was refused, so this host has no usable systemd user manager and the service was not reloaded"
+				# The service is INSTALLED and still serving the binary this run just
+				# replaced, so this is not a skipped service: the vocabulary and the
+				# recovery command are the ones for a service that is not running the
+				# new binary.
+				warn_service_not_running "systemctl --user daemon-reload was refused after this run rewrote ${TARGET}, so the service is still serving the OLD binary"
+				enable_linger
 				return 0
+			fi
+			# A unit the operator disabled must also be enabled, or this run would leave
+			# it answering until the next reboot and then gone: `restart` starts a unit,
+			# it does not make it persist.
+			if [ "$SERVICE_ENABLED" -eq 0 ]; then
+				if ! systemctl_user enable "$UNIT_NAME"; then
+					warn_service_not_running "systemctl --user enable ${UNIT_NAME} was refused, so the unit answers now but will not come back after a reboot"
+				else
+					info "the unit was disabled, so this run enabled it again before restarting it"
+				fi
 			fi
 			if ! systemctl_user restart "$UNIT_NAME"; then
 				warn_service_not_running "systemctl --user restart ${UNIT_NAME} was refused after this run rewrote ${TARGET}, so the unit is installed but the process serving it is still the old one"
+				enable_linger
 				return 0
 			fi
 			info "restarted the service so it takes the binary this run wrote at ${TARGET} (Restart=on-failure leaves a healthy process alone, so an upgrade needs the restart)"
+			enable_linger
 			return 0
 		fi
 		if [ "$SERVICE_ENABLED" -eq 1 ]; then
 			info "the unit, the service and the binary are already up to date: nothing is enabled, restarted or reloaded again"
+			enable_linger
 			return 0
 		fi
 		info "the unit is installed but the service is not enabled, so this run enables it (the unit and the binary did not change)"
@@ -1306,7 +1331,8 @@ install_systemd_user_service() {
 		return 0
 	fi
 	if ! systemctl_user enable --now "$UNIT_NAME"; then
-		warn_service_skipped "systemctl --user enable --now ${UNIT_NAME} was refused, so the unit at ${UNIT_PATH} is installed but the service is not enabled"
+		warn_service_not_running "systemctl --user enable --now ${UNIT_NAME} was refused, so the unit at ${UNIT_PATH} is installed but the service is not enabled"
+		enable_linger
 		return 0
 	fi
 	enable_linger
