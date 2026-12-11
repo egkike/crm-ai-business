@@ -161,6 +161,22 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   `setup --create-owner` ni `setup --timezone`, sólo los nombra — un wizard que creara un Owner en
   silencio convertiría un paso de terminal en un otorgamiento de permiso invisible. Nueve casos
   nuevos, **73 en total** verdes, con proof negativo: sin el wizard en `main`, los nueve fallan.
+- **T4a · F6 · regla 11** · worker (el padre queda de revisor y hace el commit) · **Barrido A: las filas del installer.** Paga
+  las filas de `## Abiertos` con dueño `F6` cuyo `file:line` vive en `scripts/install.sh` o
+  `scripts/install_test.sh`: requisitos declarados (`cmp`/`id`) con un caso que corre el paso del
+  servicio con un PATH que sólo tiene lo declarado, bus de usuario ausente tratado como servicio
+  salteado, un re-run que no arranca un servicio parado a propósito, el upgrade que **sí** reinicia
+  cuando el binario cambió (contrato que T3 implementó para launchd), las dos ramas no felices de
+  `loginctl`, el mensaje de `linger` que dice la consecuencia real, las aserciones `cmp` que afirman
+  el snapshot antes de comparar, la advertencia propia para «instalado pero no corriendo», el
+  status real de `read_env_assignments`, el comando de recuperación por plataforma y los tres casos
+  de `skip` sin `script` junto con la rama de EOF en un pty. **Es prerrequisito de T11**: sin el
+  skip, el smoke de macOS puede ir rojo por una herramienta de test ausente. · commit: —
+- **T4b · F6 · regla 11** · inline · **Barrido B: las filas del uninstaller.** Paga las filas de
+  `F6` de `scripts/uninstall.sh` y su suite: `find -print0` en la enumeración de backups, el reporte
+  del DB path cuando **no** se purga (resolviendo `MCP_DB_PATH` igual que el producto), un caso por
+  cada rechazo de `MCP_DB_PATH` (relativo, `trailing slash`, `?`, `#` y el guard de `/`),
+  `--install-dir` vacío como error de uso, y el `--help` que enumera esos rechazos. · commit: —
 - **T5 · S7,S10** · inline · Paso opcional de la skill: copia del template versionado
   (`skills/recepcionista-negocio/SKILL.md`) al home de Hermes **sólo** con consent explícito; sin
   consent no escribe nada y lo dice.
@@ -233,6 +249,20 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   (`review-eca9a1d1b4843d02`) — `Abiertos` pasa de 65 a 69 con dueño `F6`. Tres son del launcher por
   pty y una del acoplamiento del template; dos de ellas se pagan juntas con el `R3-001` del review
   de T6 porque son el mismo hecho visto desde el otro suite.
+- **Secuencia fijada por el owner (2026-12-10)**: T10 GoReleaser **no espera** al barrido post-F6 —
+  no publica nada (no hay tags y el workflow se dispara con un tag, que es decisión del owner). Las
+  filas de `F6` se pagan en T4a/T4b **antes de T10**; de las 38 del `Segundo barrido post-F6` sólo
+  aterrizan antes de T12 las que cambian texto o comportamiento que la documentación cita; el resto,
+  la Migración 13 y las decisiones de producto quedan en su fase.
+- **El smoke de T11 necesita un artefacto publicado** (2026-12-10): `scripts/install.sh` arma la URL
+  desde `RELEASE_BASE_URL` (`:122`), así que el e2e no puede correr contra un release inexistente.
+  Decisión del owner: se corre contra un **tag RC pre-release** (`v1.0.0-rc.1`), que ensaya el
+  contrato real de GoReleaser —nombres de asset, `_checksums.txt`, binario en la raíz del tar— sin
+  consumir el `1.0.0`. Se descartó un seam `--release-base`: probaría un release simulado justo
+  donde T10 tiene el riesgo, y agregaría una perilla capaz de apuntar el installer a otro host.
+  Secuencia: **T10 → tag RC → T11 verde en Linux y macOS → T12 docs → `1.0.0` cuando el owner lo
+  decida.** La lógica del installer, mientras tanto, ya está cubierta sin ningún tag por los 73
+  casos del suite, que stubbean `curl` y usan fixtures locales.
 - No entra: `password-reset-flow-missing` — decisión de producto abierta; el wizard no inventa un
   flujo de reseteo.
 - Al cerrar la fase (T13) ninguna fila puede quedar escrita contra `F6` sin pagar: la regla 11
@@ -321,6 +351,28 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   `main`, los nueve casos nuevos fallan (64/9), el mismo patrón que se usó para el diagnóstico de
   `/dev/tty` en T6. Registradas las **cuatro filas** de los advisories del review de T5 con dueño
   `F6`; `verify-backlog.sh` exit 0 con `Abiertos 69`.
+- **L13** — T4a (barrido A del installer) entregado: **16 filas de `F6` pagadas** más los **cinco
+  advisories del review de T4** pagados en el mismo ciclo, porque el barrido los cubría. `Abiertos`
+  69 → **53**; `Cerrados` 242 = 231 Fixed + 11 Obsolete; `verify-backlog.sh` exit 0 y self-test 16/16.
+  Suite de instalación **73 → 84 casos**, uninstaller 25/25 intacto, shellcheck limpio, scan limpio.
+  Decisiones que quedaron fijadas en código: (a) el paso del servicio **sólo usa herramientas
+  declaradas** en el header y en `Requires:`, y un caso lo corre con un PATH que únicamente tiene lo
+  declarado; (b) una negativa de `systemctl --user` (host sin bus de usuario) **degrada** como una
+  herramienta ausente; eso **invirtió el contrato** de un caso viejo (`case_systemctl_failure_is_reported`
+  afirmaba el defecto), así que se reemplazó en vez de debilitarlo; (c) un servicio habilitado pero
+  **parado a propósito** se reporta con el comando para levantarlo y **no** se arranca — el caso niega
+  `enable --now`, `daemon-reload` y `restart`; (d) cuando la corrida reescribió el binario el servicio
+  **sí** se recarga: era el contrato que T3 ya tenía para launchd; (e) el mensaje de `linger`
+  rechazado dice la consecuencia real (muere al logout) y el comando que lo arregla; (f) la copia del
+  agente anterior se **preserva** en `${PLIST_NAME}.previous` fuera del trap, porque el trap la
+  borraba justo cuando el operador la necesitaba; (g) `read_env_assignments` devuelve status y sus
+  tres callers lo leen; (h) los casos de pty **se saltean** sin `script` utilizable — **medido por el
+  padre con un `script` que falla en PATH: 71 pasan, 0 fallan, 13 se saltean**, que es el prerrequisito
+  del smoke de macOS de T11. Pruebas de que cada caso muerde: el worker hizo **13 proofs negativos**
+  revirtiendo cada arreglo y restaurándolo byte a byte; el padre repitió el del skip y el de la
+  inversión de contrato. Nota de proceso: el primer conteo del ledger dio 70 filas en `Abiertos`
+  porque contaba la fila de encabezado de la tabla; `verify-backlog.sh` lo cazó con `heading-count`
+  antes del commit.
   **Slice**: una sola unidad de 1.418 líneas autoradas en un commit (código, suite, filas del ledger
   y este log juntos), el mismo orden de magnitud que T3 (~1.350) y bien por debajo del presupuesto
   de lens del nativo (~3.2k). Se entrega como un PR único: partir el suite del script que prueba
