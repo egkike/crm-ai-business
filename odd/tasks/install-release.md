@@ -436,6 +436,17 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   documentación que paga T12. Nota de proceso: la primera versión de §6.2 se escribió con los
   comandos **inventados por analogía** y hubo que reescribir la sección entera después de leer el
   `--help` real; sin la VM, el repo habría documentado un flag que no existe.
+- **L18** — Protocolo de prueba del canal de WhatsApp con dos números (§2.1 de `docs/pairing.md`), a
+  decisión del owner antes de la pausa: el negocio se parea con `<NUMERO_NEGOCIO>` y el cliente
+  escribe desde `<NUMERO_CLIENTE>`. Siete pasos con el orden explícito y **un criterio de
+  aceptación único**: el `X-Caller-Id` que llega al servidor tiene que ser el del cliente. Los
+  otros tres indicios —catálogo del CRM, negativa a ejecutar la terminal, registro que funciona—
+  son consistentes **también** con el header estático del §4, así que no demuestran el seam. Si el
+  `X-Caller-Id` es el del dueño, se corta: no es un canal de clientes, es una escalada de
+  privilegios. El protocolo declara además qué **no** prueba (roles en el canal y aislamiento entre
+  muchos clientes concurrentes), la regla de PII (los dos números enmascarados a los últimos 4 y
+  nunca commiteados: el scan de identidades los rechaza) y el teardown con re-auditoría de la
+  allowlist al reconectar (§6.7), porque el re-pairing repone los defaults.
 - **L16** — T4b, segundo asalto: el review del barrido (`review-1c148ef70e7b13fd`) encontró un **bug de
   portabilidad** que el barrido había introducido: la enumeración NUL usaba `sort -z`, que es
   GNU-only, así que en macOS —plataforma que S14 hace entregable real— la lista salía **vacía** y
