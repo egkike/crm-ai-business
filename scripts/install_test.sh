@@ -155,6 +155,14 @@ assert_path_absent() {
 	return 0
 }
 
+# assert_path_present is the counterpart: T5's step must prove the file appeared.
+assert_path_present() {
+	if [ ! -e "$1" ]; then
+		fail_msg "expected $1 to exist"
+		return 1
+	fi
+}
+
 assert_no_download() {
 	if [ -s "$CURL_LOG" ]; then
 		fail_msg "expected no download; curl was asked for:"
@@ -518,21 +526,22 @@ build_fixtures() {
 # in OUT and the status in STATUS. `clear_version` decides whether the caller's
 # VERSION reaches the installer — run_install clears it on purpose, so every other
 # case states its version only through a flag.
-invoke_installer() {
+# build_env_args fills ENVARGS with the sandbox environment every launcher shares.
+# It exists so the pty launcher (T5's consent prompt) cannot drift from the plain
+# one: both must pin the same PATH, HOME, stubs and XDG behaviour.
+build_env_args() {
 	local clear_version="$1"
-	shift
-	local -a envargs
 
 	# The `-u` options must come BEFORE the assignments: GNU env stops parsing
 	# options at the first operand, and `PATH=...` is one.
-	envargs=(-u XDG_DATA_HOME)
+	ENVARGS=(-u XDG_DATA_HOME)
 	if [ "$clear_version" -eq 1 ]; then
-		envargs+=(-u VERSION)
+		ENVARGS+=(-u VERSION)
 	fi
 	if [ -z "$XDG_CONFIG_FOR_TEST" ]; then
-		envargs+=(-u XDG_CONFIG_HOME)
+		ENVARGS+=(-u XDG_CONFIG_HOME)
 	fi
-	envargs+=(
+	ENVARGS+=(
 		# A private PATH when the case asks for one, so a tool the suite did not
 		# stub (systemctl, above all) is genuinely absent instead of being found
 		# later in the host PATH.
@@ -558,9 +567,14 @@ invoke_installer() {
 		FAKE_LAUNCHCTL_LOAD_EXIT="${FAKE_LAUNCHCTL_LOAD_EXIT}"
 	)
 	if [ -n "$XDG_CONFIG_FOR_TEST" ]; then
-		envargs+=(XDG_CONFIG_HOME="$XDG_CONFIG_FOR_TEST")
+		ENVARGS+=(XDG_CONFIG_HOME="$XDG_CONFIG_FOR_TEST")
 	fi
-	OUT="$(env "${envargs[@]}" bash "$INSTALLER" "$@" 2>&1)"
+}
+
+invoke_installer() {
+	build_env_args "$1"
+	shift
+	OUT="$(env "${ENVARGS[@]}" bash "$INSTALLER" "$@" 2>&1)"
 	STATUS=$?
 	return 0
 }
@@ -574,6 +588,76 @@ run_install() {
 # needs to be exercised at all.
 run_install_inheriting_version() {
 	invoke_installer 0 "$@"
+}
+
+# skill_path is where T5 puts the optional Hermes skill inside the sandbox.
+skill_path() {
+	printf '%s\n' "${SANDBOX}/home/.hermes/skills/recepcionista-negocio/SKILL.md"
+}
+
+# skill_template is the versioned template of record in this repository.
+skill_template() {
+	printf '%s\n' "${ROOT}/skills/recepcionista-negocio/SKILL.md"
+}
+
+# script_style reports which `script` dialect this host has, or nothing when the
+# tool is missing. GNU takes -q -e -c CMD FILE; BSD takes -q FILE CMD...
+script_style() {
+	if script -q -e -c true /dev/null >/dev/null 2>&1; then
+		printf 'gnu\n'
+		return 0
+	fi
+	if script -q /dev/null true >/dev/null 2>&1; then
+		printf 'bsd\n'
+		return 0
+	fi
+	return 1
+}
+
+# run_install_with_tty runs the installer under a real pty and feeds $1 as the
+# answer to the optional skill prompt. The step's consent must be provable with a
+# terminal, never by injecting a file: an override of a consent path in production
+# is a backdoor. The child's status travels inside the pty as a sentinel because
+# BSD script does not report it.
+run_install_with_tty() {
+	local answer="$1" style="" inner=""
+	shift
+	style="$(script_style)" || return 2
+	build_env_args 1
+	inner="bash '${INSTALLER}'"
+	local arg
+	for arg in "$@"; do
+		inner="${inner} '${arg}'"
+	done
+	inner="${inner}; printf '__STATUS:%s\\n' \$?"
+
+	local raw=""
+	if [ "${style}" = "gnu" ]; then
+		if [ -n "${answer}" ]; then
+			raw="$(printf '%s\n' "${answer}" | env "${ENVARGS[@]}" \
+				script -q -e -c "${inner}" /dev/null 2>&1)"
+		else
+			raw="$(env "${ENVARGS[@]}" \
+				script -q -e -c "${inner}" /dev/null </dev/null 2>&1)"
+		fi
+	else
+		if [ -n "${answer}" ]; then
+			raw="$(printf '%s\n' "${answer}" | env "${ENVARGS[@]}" \
+				script -q /dev/null sh -c "${inner}" 2>&1)"
+		else
+			raw="$(env "${ENVARGS[@]}" \
+				script -q /dev/null sh -c "${inner}" </dev/null 2>&1)"
+		fi
+	fi
+
+	STATUS="$(printf '%s\n' "${raw}" | sed -n 's/^__STATUS:\([0-9][0-9]*\)\r\{0,1\}$/\1/p' | tail -1)"
+	if [ -z "${STATUS}" ]; then
+		STATUS=1
+		OUT="${raw}"
+		return 0
+	fi
+	OUT="$(printf '%s\n' "${raw}" | sed '/^__STATUS:[0-9][0-9]*\r\{0,1\}$/d')"
+	return 0
 }
 
 run_case() {
@@ -1790,6 +1874,121 @@ case_unwritable_install_dir_aborts() {
 	assert_no_download || return 1
 }
 
+# S7/T5: the optional skill step never runs without consent. A run with no
+# terminal and no flag writes nothing and says how to do it.
+case_skill_without_consent_writes_nothing() {
+	run_install --version "$VERSION_UNDER_TEST"
+	assert_status_zero || return 1
+	assert_path_absent "$(skill_path)" || return 1
+	assert_output_contains "no consent was given" || return 1
+	assert_output_contains "--install-skill" || return 1
+}
+
+# S7/T5: --install-skill IS the consent and copies the versioned template
+# byte-for-byte. The template of record lives in the repository; the embedded
+# copy cannot drift unnoticed.
+case_install_skill_flag_writes_the_versioned_template() {
+	run_install --version "$VERSION_UNDER_TEST" --install-skill
+	assert_status_zero || return 1
+	assert_path_present "$(skill_path)" || return 1
+	if ! cmp -s "$(skill_template)" "$(skill_path)"; then
+		fail_msg "the installed skill is not byte-identical to $(skill_template)"
+		diff "$(skill_template)" "$(skill_path)" | sed 's/^/      | /' >&2
+		return 1
+	fi
+	assert_output_contains "skill: installed the versioned template at $(skill_path)" || return 1
+}
+
+# Idempotent like the unit and the plist: an identical file is left untouched.
+case_install_skill_twice_leaves_it_untouched() {
+	run_install --version "$VERSION_UNDER_TEST" --install-skill
+	assert_status_zero || return 1
+	run_install --version "$VERSION_UNDER_TEST" --install-skill
+	assert_status_zero || return 1
+	assert_output_contains "already installed and identical" || return 1
+}
+
+# Operator content is never clobbered silently: an edited skill is a refusal that
+# names --force, and the file on disk is unchanged.
+case_skill_edited_is_refused_without_force() {
+	mkdir -p "$(dirname "$(skill_path)")"
+	printf 'operator edited this\n' >"$(skill_path)"
+	run_install --version "$VERSION_UNDER_TEST" --install-skill
+	assert_status_nonzero || return 1
+	assert_output_contains "--force" || return 1
+	assert_file_contains "$(skill_path)" "operator edited this" || return 1
+}
+
+# With --force the edited file is replaced by the versioned template.
+case_skill_edited_is_replaced_with_force() {
+	mkdir -p "$(dirname "$(skill_path)")"
+	printf 'operator edited this\n' >"$(skill_path)"
+	run_install --version "$VERSION_UNDER_TEST" --install-skill --force
+	assert_status_zero || return 1
+	if ! cmp -s "$(skill_template)" "$(skill_path)"; then
+		fail_msg "--force did not restore the versioned template"
+		return 1
+	fi
+}
+
+# --skip-skill writes nothing and does not ask.
+case_skip_skill_writes_nothing_and_says_so() {
+	run_install --version "$VERSION_UNDER_TEST" --skip-skill
+	assert_status_zero || return 1
+	assert_path_absent "$(skill_path)" || return 1
+	assert_output_contains "skipped (--skip-skill)" || return 1
+}
+
+# The dry run plans the skill step and creates nothing: no directory, no prompt.
+case_skill_dry_run_plans_without_writing() {
+	run_install --version "$VERSION_UNDER_TEST" --dry-run
+	assert_status_zero || return 1
+	assert_output_contains "would ask:" || return 1
+	assert_path_absent "$(skill_path)" || return 1
+	run_install --version "$VERSION_UNDER_TEST" --dry-run --install-skill
+	assert_status_zero || return 1
+	assert_output_contains "would write $(skill_path)" || return 1
+	assert_path_absent "$(skill_path)" || return 1
+}
+
+# The prompt answered at a terminal installs it.
+case_skill_prompt_answered_yes_writes_it() {
+	run_install_with_tty "y" --version "$VERSION_UNDER_TEST"
+	if [ "${STATUS}" -eq 2 ]; then
+		fail_msg "no usable 'script' on this host: the consent prompt cannot be proven"
+		return 1
+	fi
+	assert_status_zero || return 1
+	assert_path_present "$(skill_path)" || return 1
+	assert_output_contains "skill: installed the versioned template at $(skill_path)" || return 1
+}
+
+# The prompt answered with anything else (or nothing) writes nothing.
+case_skill_prompt_answered_no_writes_nothing() {
+	run_install_with_tty "n" --version "$VERSION_UNDER_TEST"
+	if [ "${STATUS}" -eq 2 ]; then
+		fail_msg "no usable 'script' on this host: the consent prompt cannot be proven"
+		return 1
+	fi
+	assert_status_zero || return 1
+	assert_path_absent "$(skill_path)" || return 1
+	assert_output_contains "no consent was given" || return 1
+}
+
+# The step owns exactly one file: it must not drop scratch files or touch the
+# operator's Hermes home beyond SKILL.md.
+case_skill_step_writes_only_skill_md() {
+	run_install --version "$VERSION_UNDER_TEST" --install-skill
+	assert_status_zero || return 1
+	local count=""
+	count="$(find "$(dirname "$(skill_path)")" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+	if [ "${count}" != "1" ]; then
+		fail_msg "expected exactly one file in the skill directory, found ${count}"
+		find "$(dirname "$(skill_path)")" -mindepth 1 -maxdepth 1 | sed 's/^/      | /'
+		return 1
+	fi
+}
+
 main() {
 	WORK="$(mktemp -d "${TMPDIR:-/tmp}/install-test.XXXXXX")" || {
 		printf 'FAIL - setup: could not create a temporary directory\n' >&2
@@ -1856,6 +2055,16 @@ main() {
 	run_case launchd_falls_back_to_legacy_load case_launchd_falls_back_to_legacy_load
 	run_case launchd_load_failure_degrades_without_leaving_a_plist_installed case_launchd_load_failure_degrades_without_leaving_a_plist_installed
 	run_case launchd_plist_matches_the_versioned_template case_launchd_plist_matches_the_versioned_template
+	run_case skill_without_consent_writes_nothing case_skill_without_consent_writes_nothing
+	run_case install_skill_flag_writes_the_versioned_template case_install_skill_flag_writes_the_versioned_template
+	run_case install_skill_twice_leaves_it_untouched case_install_skill_twice_leaves_it_untouched
+	run_case skill_edited_is_refused_without_force case_skill_edited_is_refused_without_force
+	run_case skill_edited_is_replaced_with_force case_skill_edited_is_replaced_with_force
+	run_case skip_skill_writes_nothing_and_says_so case_skip_skill_writes_nothing_and_says_so
+	run_case skill_dry_run_plans_without_writing case_skill_dry_run_plans_without_writing
+	run_case skill_prompt_answered_yes_writes_it case_skill_prompt_answered_yes_writes_it
+	run_case skill_prompt_answered_no_writes_nothing case_skill_prompt_answered_no_writes_nothing
+	run_case skill_step_writes_only_skill_md case_skill_step_writes_only_skill_md
 
 	printf '\n%d passed, %d failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
 	if [ "$TESTS_FAILED" -ne 0 ]; then
