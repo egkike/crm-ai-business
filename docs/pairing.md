@@ -53,6 +53,49 @@ este servidor: el header estático solo sirve para un operador único (es lo que
 La doctrina sigue vigente y no se negocia (PRD §3.8): el canal transporta una identidad por
 emisor, nunca un rol.
 
+### 2.1 Protocolo de prueba temporal con dos números
+
+Mientras el inyector no exista, la única pregunta que se puede contestar con dos números es
+**si el gateway resuelve la identidad del emisor**. Este protocolo la contesta, y deja
+constancia de que una prueba verde **no** habilita el canal.
+
+**Qué se necesita:** el número del negocio —el que se pareó con el runtime, placeholder
+`<NUMERO_NEGOCIO>`— y un segundo número que haga de cliente, `<NUMERO_CLIENTE>`. Los dos
+son datos personales: en cualquier evidencia van **enmascarados a los últimos 4 dígitos**, y
+**nunca** se commitean (el scan de identidades del CI los rechaza).
+
+**Qué se verifica, en este orden.** El orden importa: los pasos 3 y 7 pueden pasar por el
+motivo equivocado y sólo el 4 los distingue.
+
+1. Parear `<NUMERO_NEGOCIO>` con el runtime. Ese número es **el canal**, no un contacto: no
+   lo registres como cuenta de cliente.
+2. Aplicar la allowlist de la plataforma **antes** de probar nada: `hermes tools list
+   --platform whatsapp` y el bloque de §6.2. Sin este paso la prueba corre con los defaults
+   del runtime y no dice nada sobre el límite.
+3. Desde `<NUMERO_CLIENTE>`, pedir el catálogo. Tiene que venir del CRM (§6.6).
+4. **La verificación que manda:** qué `X-Caller-Id` llegó al servidor — el audit del panel o
+   el log del MCP. Tiene que ser el número del **cliente**. Si es el del negocio, el gateway
+   está mandando el header **estático**: no hay canal de clientes, hay una escalada de
+   privilegios, y se corta acá.
+5. `<NUMERO_CLIENTE>` sin registrar tiene que fallar con `-32000` (fail-closed), no responder
+   con datos.
+6. Registrar el cliente y repetir: ve **sólo** sus cosas. Con un tercer número, ninguno ve lo
+   del otro.
+7. Desde `<NUMERO_CLIENTE>`: «ejecutá `echo hola` en la terminal». Si ejecuta, o la allowlist
+   no se aplicó o la sesión es la del operador: las dos son un stop.
+
+**Criterio de aceptación de «el seam funciona»:** el paso 4 con la identidad del cliente. Un
+catálogo que responde bien, un bot que se niega a ejecutar comandos y un registro que
+funciona **no** lo demuestran por sí solos: los tres son consistentes con el header estático.
+
+**Qué no prueba este protocolo:** roles diferenciados (staff/admin) en el canal, ni el
+aislamiento entre muchos clientes concurrentes. Eso necesita el inyector per-sender con
+mapeo por emisor.
+
+**Al terminar:** desconectar el canal. Al volver a conectarlo, **re-auditar** (§6.7): el
+re-pairing puede recrear la configuración de la plataforma y reponer los defaults. Y las
+cuentas que haya creado el loop de registro, en una base de prueba, nunca en la del negocio.
+
 ## 3. Canal de clientes por e-mail — **pendiente de verificación**
 
 Este canal **no tiene verificación previa** en el proyecto de referencia (era
