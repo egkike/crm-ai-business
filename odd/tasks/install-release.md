@@ -152,8 +152,28 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
 - **T5 · S7,S10** · inline · Paso opcional de la skill: copia del template versionado
   (`skills/recepcionista-negocio/SKILL.md`) al home de Hermes **sólo** con consent explícito; sin
   consent no escribe nada y lo dice. · commit: —
-- **T6 · S3,S13** · writer · `scripts/uninstall.sh`: dry-run por defecto, `--yes`, `--purge-data`
-  con doble gate por `/dev/tty`, `--purge-skill` separado; reporta siempre lo que deja. · commit: —
+- **T6 · S3,S13** · inline · `scripts/uninstall.sh`: dry-run por defecto, `--yes`, `--purge-data`
+  con doble gate por `/dev/tty`, `--purge-skill` separado; reporta siempre lo que deja.
+  · commit: `feat(install): uninstall con doble gate para los datos y purga de skill aparte`
+  · nota: ruta **inline** y no `writer`: es una sola unidad de comportamiento (aunque sean dos
+  archivos), y la exploración del harness sí se delegó a un explorer. Contrato implementado sobre
+  la política de S13: **sin flags se va sólo la huella del programa** (binario + unidad systemd o
+  agente launchd, más los logs del agente en macOS) y el run **reporta lo que deja con ruta
+  exacta**; `--purge-data` borra DB, sidecars `-wal`/`-shm`, los backups que viven **dentro** del
+  directorio de datos del producto y el `.env`; `--purge-skill` es un flag aparte, con su propio
+  gate, para `~/.hermes/skills/recepcionista-negocio`. **Los dos gates se evalúan antes de tocar
+  un byte**: una confirmación rechazada (sin `/dev/tty`, sin respuesta, o cualquier cosa que no sea
+  `yes`) cancela el run entero, así que no existe el estado «desinstalado a medias». El gate lee de
+  `/dev/tty` y **nunca de stdin**, que es lo que hace que `echo yes | uninstall.sh --yes
+  --purge-data` no pueda borrar nada; el suite lo pina con un pty real y con `setsid`, no con un
+  override de archivo (un override de un gate de seguridad en producción es una puerta trasera).
+  `MCP_DB_PATH` se resuelve como lo resuelve el producto (`internal/db/open.go`): relativo, con
+  `?`/`#` o terminado en `/` ⇒ rechazo y **nada** se borra. Deliberadamente **no** se apaga linger
+  (`loginctl enable-linger` es host-wide y otros servicios de usuario pueden depender de él: se
+  reporta con el comando para deshacerlo) y **no** se cazan backups fuera del directorio de datos
+  (se reportan como dejados). Degradación heredada de T2/T3: `systemctl`/`launchctl` ausente o
+  fallando es **un warning con la razón**, el archivo se borra igual y sale 0. 25 casos, 25 verdes
+  (RED observado contra un esqueleto: 3/22).
 - **T7 · S1,S2,S16** · writer · Documentación de la allowlist por plataforma (`telegram` y
   `whatsapp` con la advertencia del inyector): backup de `~/.hermes/config.yaml`, comandos
   exactos, por qué un `disable` suelto de `code_execution` no alcanza, prueba final y re-auditoría
@@ -178,6 +198,9 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
 
 - Pagan acá: `R3-panel-body-size-unbounded` (T9), `f3-demo-accounts-cannot-log-in` (T12) y la parte
   de documentación de `R4-001` (T12).
+- **Registradas por T6** (regla 11, no pagadas): las seis filas de los ocho advisories del review de
+  T3 (`review-68f5b519b090f25b`) — `Abiertos` pasa de 53 a 59 con dueño `F6`. T6 no paga ninguna:
+  son del paso del servicio y del suite de instalación, no del uninstaller nuevo.
 - No entra: `password-reset-flow-missing` — decisión de producto abierta; el wizard no inventa un
   flujo de reseteo.
 - Al cerrar la fase (T13) ninguna fila puede quedar escrita contra `F6` sin pagar: la regla 11
@@ -221,3 +244,26 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   recarga, así que tras un upgrade el agente seguía sirviendo el binario viejo— ahora recarga cuando
   el binario cambió y no toca nada cuando tampoco cambió. Los otros nueve advisories del review
   quedan para el ledger (`F6`) en el próximo unit.
+- **L10** — T6 (uninstall) entregado. `scripts/uninstall.sh` + `scripts/uninstall_test.sh` con
+  **25 casos verdes** (RED observado antes del GREEN contra un esqueleto que sólo parseaba flags:
+  3 verdes / 22 rojos). El contrato de S13 quedó con estas decisiones explícitas, todas pineadas por
+  un caso: (a) **dry-run es el default** y no toca ni crea nada (`find` antes/después idéntico);
+  (b) los gates de `--purge-data` y `--purge-skill` corren **antes** de cualquier borrado, así que
+  una negativa deja el host como estaba; (c) el gate lee `/dev/tty`, nunca stdin — probado con un
+  pty real (`script`) en tres formas (sin respuesta, respuesta distinta de `yes`, `yes`) y con
+  `setsid` para el caso del pipe; (d) `MCP_DB_PATH` se resuelve como en `internal/db/open.go` y un
+  valor relativo o con `?`/`#` **aborta sin borrar nada**; (e) los backups que el flag borra son los
+  del directorio de datos del producto, y uno guardado en otro lado se reporta como dejado;
+  (f) **linger no se apaga** y se explica por qué, con el comando para deshacerlo; (g) la
+  degradación del servicio es la de T2/T3 (`systemctl`/`launchctl` ausente o fallando ⇒ warning con
+  la razón, archivo borrado, exit 0), y el caso «herramienta ausente» corre con un PATH hermético de
+  symlinks, nunca con el `/usr/bin` del host. Registradas en el ledger las **seis filas de los ocho
+  advisories del review de T3** (`review-68f5b519b090f25b`) con dueño `F6`; `verify-backlog.sh`
+  exit 0 y self-test 16/16 con los conteos `Abiertos 59` · `Aceptados 50` · `Cerrados 221`.
+  Pendiente de esta unidad, declarado: el header de `scripts/install.sh` todavía dice que el
+  uninstall y el paso de skill están fuera de alcance (`:9`) — se corrige cuando T5 entre, para no
+  crear un delta de docs sobre un commit ya revisado.
+  **Slice**: una sola unidad de 1.418 líneas autoradas en un commit (código, suite, filas del ledger
+  y este log juntos), el mismo orden de magnitud que T3 (~1.350) y bien por debajo del presupuesto
+  de lens del nativo (~3.2k). Se entrega como un PR único: partir el suite del script que prueba
+  dejaría dos candidatas que no se sostienen solas.
