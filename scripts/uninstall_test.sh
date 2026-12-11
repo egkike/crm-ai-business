@@ -34,6 +34,7 @@ STUBS=""
 TESTS_PASSED=0
 TESTS_FAILED=0
 TESTS_SKIPPED=0
+TESTS_SKIPPED=0
 CASE_INDEX=0
 CASE_NAME=""
 
@@ -56,6 +57,13 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 # assertions
 # ---------------------------------------------------------------------------
+
+# skip_case reports a case the host cannot prove and keeps it out of the pass count:
+# a missing test tool is not a product defect and must never redden the suite.
+skip_case() {
+	TESTS_SKIPPED=$((TESTS_SKIPPED + 1))
+	printf 'skip - %s (%s)\n' "${CASE_NAME}" "$1"
+}
 
 fail_msg() {
 	printf '      %s\n' "$*"
@@ -326,7 +334,13 @@ script_style() {
 run_uninstall_with_tty() {
 	local answer="$1" style="" inner=""
 	shift
-	style="$(script_style)" || return 2
+	# STATUS is set before bailing out: a launcher that returns 2 without touching it
+	# leaves the caller reading the PREVIOUS run's status and walking past the check.
+	if ! style="$(script_style)"; then
+		STATUS=2
+		OUT=""
+		return 2
+	fi
 	inner="bash '${UNINSTALLER}'"
 	local arg
 	for arg in "$@"; do
@@ -543,8 +557,8 @@ case_purge_data_without_a_tty_answer_is_refused() {
 	write_footprint
 	run_uninstall_with_tty "" --yes --purge-data
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the tty gate cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_nonzero || return 1
 	assert_output_contains "confirmation refused" || return 1
@@ -559,8 +573,8 @@ case_purge_data_with_a_negative_answer_is_refused() {
 	write_footprint
 	run_uninstall_with_tty "no" --yes --purge-data
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the tty gate cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_nonzero || return 1
 	assert_output_contains "confirmation refused" || return 1
@@ -600,8 +614,8 @@ case_purge_data_with_a_tty_yes_deletes_data_and_env() {
 	write_footprint
 	run_uninstall_with_tty "yes" --yes --purge-data
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the tty gate cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_path_absent "$(db_path)" || return 1
@@ -618,8 +632,8 @@ case_purge_data_leaves_the_skill_alone() {
 	write_footprint
 	run_uninstall_with_tty "yes" --yes --purge-data
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the tty gate cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_path_present "$(skill_dir)/SKILL.md" || return 1
@@ -631,8 +645,8 @@ case_purge_skill_with_its_own_gate_removes_only_the_skill() {
 	write_footprint
 	run_uninstall_with_tty "yes" --yes --purge-skill
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the tty gate cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_path_absent "$(skill_dir)/SKILL.md" || return 1
@@ -660,8 +674,8 @@ case_purge_data_honors_mcp_db_path_from_the_env_file() {
 	chmod 600 "$(env_path)"
 	run_uninstall_with_tty "yes" --yes --purge-data
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the tty gate cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_path_absent "${SANDBOX}/elsewhere/other.db" || return 1
@@ -676,8 +690,8 @@ case_relative_mcp_db_path_is_refused() {
 	chmod 600 "$(env_path)"
 	run_uninstall_with_tty "yes" --yes --purge-data
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the tty gate cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_nonzero || return 1
 	assert_output_contains "error:" || return 1
@@ -691,8 +705,8 @@ case_backup_outside_the_data_dir_is_reported_as_left() {
 	printf 'copy' >"${SANDBOX}/home/crm.db.manual.bak"
 	run_uninstall_with_tty "yes" --yes --purge-data
 	if [ "${STATUS}" -eq 2 ]; then
-		fail_msg "no usable 'script' on this host: the tty gate cannot be proven"
-		return 1
+		skip_case "no usable 'script' on this host"
+		return 0
 	fi
 	assert_status_zero || return 1
 	assert_path_present "${SANDBOX}/home/crm.db.manual.bak" || return 1
@@ -719,6 +733,94 @@ case_unknown_flag_is_a_usage_error() {
 	assert_status_is 2 || return 1
 	assert_output_contains "for usage" || return 1
 	assert_nothing_removed || return 1
+}
+
+# Without --purge-data nothing is deleted, but the report must still name the LIVE
+# database: naming the default while the environment file points elsewhere tells the
+# operator about a file that is not the one in use.
+case_report_names_the_real_db_path_without_purge() {
+	write_footprint
+	mkdir -p "${SANDBOX}/elsewhere"
+	printf 'SQLite format 3\000' >"${SANDBOX}/elsewhere/other.db"
+	printf 'MCP_DB_PATH=%s\n' "${SANDBOX}/elsewhere/other.db" >"$(env_path)"
+	chmod 600 "$(env_path)"
+	run_uninstall
+	assert_status_zero || return 1
+	assert_output_contains "left: database: ${SANDBOX}/elsewhere/other.db" || return 1
+	assert_output_not_contains "left: database: $(db_path)" || return 1
+	assert_path_present "${SANDBOX}/elsewhere/other.db" || return 1
+}
+
+# Each of the four MCP_DB_PATH shapes the product refuses is refused here too, and
+# none of them deletes anything.
+case_trailing_slash_db_path_is_refused() {
+	write_footprint
+	printf 'MCP_DB_PATH=%s/\n' "$(data_dir)/crm.db" >"$(env_path)"
+	chmod 600 "$(env_path)"
+	run_uninstall_with_tty "yes" --yes --purge-data
+	if [ "${STATUS}" -eq 2 ]; then skip_case "no usable 'script' on this host"; return 0; fi
+	assert_status_nonzero || return 1
+	assert_output_contains "ends with a slash" || return 1
+	assert_path_present "$(db_path)" || return 1
+	assert_path_present "$(env_path)" || return 1
+}
+
+case_query_db_path_is_refused() {
+	write_footprint
+	printf 'MCP_DB_PATH=%s?mode=ro\n' "$(data_dir)/crm.db" >"$(env_path)"
+	chmod 600 "$(env_path)"
+	run_uninstall_with_tty "yes" --yes --purge-data
+	if [ "${STATUS}" -eq 2 ]; then skip_case "no usable 'script' on this host"; return 0; fi
+	assert_status_nonzero || return 1
+	assert_output_contains "query syntax" || return 1
+	assert_path_present "$(db_path)" || return 1
+}
+
+case_fragment_db_path_is_refused() {
+	write_footprint
+	printf 'MCP_DB_PATH=%s#frag\n' "$(data_dir)/crm.db" >"$(env_path)"
+	chmod 600 "$(env_path)"
+	run_uninstall_with_tty "yes" --yes --purge-data
+	if [ "${STATUS}" -eq 2 ]; then skip_case "no usable 'script' on this host"; return 0; fi
+	assert_status_nonzero || return 1
+	assert_output_contains "query syntax" || return 1
+	assert_path_present "$(db_path)" || return 1
+}
+
+case_root_db_path_is_refused() {
+	write_footprint
+	printf 'MCP_DB_PATH=/\n' >"$(env_path)"
+	chmod 600 "$(env_path)"
+	run_uninstall_with_tty "yes" --yes --purge-data
+	if [ "${STATUS}" -eq 2 ]; then skip_case "no usable 'script' on this host"; return 0; fi
+	assert_status_nonzero || return 1
+	assert_output_contains "refusing to purge the filesystem root" || return 1
+	assert_path_present "$(db_path)" || return 1
+}
+
+# An empty --install-dir is a form error in both of its spellings: silently falling
+# back to the default would remove a binary the operator never named.
+case_empty_install_dir_is_a_usage_error() {
+	write_footprint
+	run_uninstall --yes --install-dir ""
+	assert_status_is 2 || return 1
+	assert_output_contains "non-empty directory" || return 1
+	assert_path_present "$(binary_path)" || return 1
+	run_uninstall --yes --install-dir=
+	assert_status_is 2 || return 1
+	assert_path_present "$(binary_path)" || return 1
+}
+
+# The help enumerates the four refusals, so an operator reading only --help can
+# predict the reasons resolve_db_path enforces.
+case_help_enumerates_the_db_refusals() {
+	mkdir -p "${SANDBOX}/home"
+	run_uninstall --help
+	assert_status_zero || return 1
+	assert_output_contains "a RELATIVE path" || return 1
+	assert_output_contains "ending in a SLASH" || return 1
+	assert_output_contains "'?' or '#'" || return 1
+	assert_output_contains "the filesystem root" || return 1
 }
 
 case_help_exits_zero_and_documents_both_gates() {
@@ -799,6 +901,13 @@ main() {
 	run_case backup_outside_the_data_dir_is_reported_as_left case_backup_outside_the_data_dir_is_reported_as_left
 	run_case dry_run_writes_nothing_new case_dry_run_writes_nothing_new
 	run_case unknown_flag_is_a_usage_error case_unknown_flag_is_a_usage_error
+	run_case report_names_the_real_db_path_without_purge case_report_names_the_real_db_path_without_purge
+	run_case trailing_slash_db_path_is_refused case_trailing_slash_db_path_is_refused
+	run_case query_db_path_is_refused case_query_db_path_is_refused
+	run_case fragment_db_path_is_refused case_fragment_db_path_is_refused
+	run_case root_db_path_is_refused case_root_db_path_is_refused
+	run_case empty_install_dir_is_a_usage_error case_empty_install_dir_is_a_usage_error
+	run_case help_enumerates_the_db_refusals case_help_enumerates_the_db_refusals
 	run_case help_exits_zero_and_documents_both_gates case_help_exits_zero_and_documents_both_gates
 
 	printf '\n%d passed, %d failed, %d skipped\n' "${TESTS_PASSED}" "${TESTS_FAILED}" "${TESTS_SKIPPED}"

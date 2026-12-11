@@ -62,6 +62,7 @@ ENV_DIR=""
 DATA_DIR=""
 BACKUPS_DIR=""
 DB_PATH=""
+DB_PROBLEM=""
 
 usage() {
 	cat <<EOF
@@ -94,8 +95,15 @@ Options:
 
 A refused confirmation (no /dev/tty, no answer, or an answer other than "yes")
 cancels the whole run: nothing is removed. The same happens when --purge-data is
-asked for and MCP_DB_PATH in the environment file is not an absolute path the
-product itself accepts.
+asked for and MCP_DB_PATH in the environment file is not a path the product
+itself accepts. Exactly four shapes are refused, because the product refuses them
+(internal/db/open.go) and this script will not guess which file was meant:
+  - a RELATIVE path (it does not start with /);
+  - a path ending in a SLASH (it names a directory, not a database file);
+  - a path carrying '?' or '#' (the product reads those as query syntax);
+  - '/', the filesystem root.
+Without --purge-data nothing is deleted, so such a value only degrades to a
+warning and the report falls back to the default path.
 
 Left on purpose and reported, never deleted silently: the database and
 environment file without --purge-data, the skill without --purge-skill, backups
@@ -164,11 +172,13 @@ parse_args() {
 		--purge-skill) PURGE_SKILL=1 ;;
 		--install-dir)
 			[ "$#" -ge 2 ] || usage_error "--install-dir needs a directory"
+			[ -n "$2" ] || usage_error "--install-dir needs a non-empty directory (an empty value would silently mean the default)"
 			INSTALL_DIR="$2"
 			shift
 			;;
 		--install-dir=*)
 			INSTALL_DIR="${1#*=}"
+			[ -n "$INSTALL_DIR" ] || usage_error "--install-dir needs a non-empty directory (an empty value would silently mean the default)"
 			;;
 		--help | -h) HELP=1 ;;
 		*) usage_error "unknown option $1" ;;
@@ -240,36 +250,52 @@ resolve_db_path() {
 		DB_PATH="${DATA_DIR}/crm.db"
 	fi
 
+	# The refusals are RETURNED, not raised: only the caller knows whether this run
+	# would delete anything. With --purge-data an unresolvable path aborts the whole
+	# run; without it nothing is touched and the report degrades to a warning.
+	DB_PROBLEM=""
+	# Most specific refusal first: "/" is also "a path ending in a slash", and the
+	# root message is the one that explains why the shell is not the target.
 	case "$DB_PATH" in
+	/) DB_PROBLEM="MCP_DB_PATH resolves to /: refusing to purge the filesystem root." ;;
 	/*) : ;;
-	*) die "MCP_DB_PATH in ${ENV_PATH} is '${DB_PATH}', which is not absolute: the product refuses it and this uninstaller refuses to guess which file to delete. Nothing was removed." ;;
+	*) DB_PROBLEM="MCP_DB_PATH in ${ENV_PATH} is '${DB_PATH}', which is not absolute: the product refuses it and this uninstaller refuses to guess which file to delete." ;;
 	esac
-	case "$DB_PATH" in
-	*/) die "MCP_DB_PATH in ${ENV_PATH} ends with a slash ('${DB_PATH}'): it names a directory, not a database file. Nothing was removed." ;;
-	*'?'* | *'#'*)
-		die "MCP_DB_PATH in ${ENV_PATH} carries '?' or '#' ('${DB_PATH}'): the product treats those as query syntax and refuses the path. Nothing was removed."
-		;;
-	esac
-	if [ "$DB_PATH" = "/" ]; then
-		die "MCP_DB_PATH resolves to /: refusing to purge the filesystem root. Nothing was removed."
+	if [ -z "$DB_PROBLEM" ]; then
+		case "$DB_PATH" in
+		*/) DB_PROBLEM="MCP_DB_PATH in ${ENV_PATH} ends with a slash ('${DB_PATH}'): it names a directory, not a database file." ;;
+		*'?'* | *'#'*) DB_PROBLEM="MCP_DB_PATH in ${ENV_PATH} carries '?' or '#' ('${DB_PATH}'): the product treats those as query syntax and refuses the path." ;;
+		esac
 	fi
+	if [ -n "$DB_PROBLEM" ]; then
+		return 1
+	fi
+	return 0
 }
 
 # backups_under_data_dir lists the backups this script is willing to delete: the
 # product data directory's own backups/ subtree plus <db>.bak-style copies sitting
 # next to the database. Anything else is left and reported. The listing is a
 # newline-separated set of paths; it is empty when there is nothing to purge.
+# backups_under_data_dir prints the backups this script is willing to delete,
+# NUL-terminated, so a file name carrying a newline is one path and never several
+# arguments to purge_path. Consumers read it with `read -r -d ''`; nothing here is
+# newline-delimited.
 backups_under_data_dir() {
-	local db_dir="" db_base=""
+	local db_dir="" db_base="" entry=""
 	db_dir="$(dirname "$DB_PATH")"
 	db_base="$(basename "$DB_PATH")"
 
 	if [ -d "$BACKUPS_DIR" ]; then
-		find "$BACKUPS_DIR" -mindepth 1 2>/dev/null | sort
+		while IFS= read -r -d '' entry; do
+			printf '%s\0' "$entry"
+		done < <(find "$BACKUPS_DIR" -mindepth 1 -print0 2>/dev/null | sort -z)
 	fi
 	if [ -d "$db_dir" ]; then
-		find "$db_dir" -maxdepth 1 -type f \
-			\( -name "${db_base}*.bak" -o -name "${db_base}-backup-*" \) 2>/dev/null | sort
+		while IFS= read -r -d '' entry; do
+			printf '%s\0' "$entry"
+		done < <(find "$db_dir" -maxdepth 1 -type f \
+			\( -name "${db_base}*.bak" -o -name "${db_base}-backup-*" \) -print0 2>/dev/null | sort -z)
 	fi
 }
 
@@ -410,12 +436,9 @@ report_plan() {
 		info "would purge: ${DB_PATH}"
 		info "would purge: ${DB_PATH}-wal (when present)"
 		info "would purge: ${DB_PATH}-shm (when present)"
-		while IFS= read -r backup; do
-			[ -n "$backup" ] || continue
+		while IFS= read -r -d '' backup; do
 			info "would purge: ${backup}"
-		done <<EOF
-$(backups_under_data_dir)
-EOF
+		done < <(backups_under_data_dir)
 		info "would purge: ${ENV_PATH}"
 		info "  gate:         --yes plus an interactive 'yes' read from /dev/tty"
 	else
@@ -460,12 +483,9 @@ purge_data_paths() {
 	purge_path "${DB_PATH}-wal"
 	purge_path "${DB_PATH}-shm"
 	local backup=""
-	while IFS= read -r backup; do
-		[ -n "$backup" ] || continue
+	while IFS= read -r -d '' backup; do
 		purge_path "$backup"
-	done <<EOF
-$(backups_under_data_dir)
-EOF
+	done < <(backups_under_data_dir)
 	if [ -d "$BACKUPS_DIR" ]; then
 		purge_path "$BACKUPS_DIR"
 	fi
@@ -494,10 +514,18 @@ main() {
 	fi
 	detect_platform
 	resolve_paths
+	# The DB path is resolved for the REPORT too: naming the default while the
+	# environment file points somewhere else tells the operator about a database that
+	# is not the live one. A bad value only refuses the run when this run would
+	# delete something; without --purge-data nothing is touched, so it degrades to a
+	# warning and the report falls back to the default.
 	if [ "$PURGE_DATA" -eq 1 ]; then
-		resolve_db_path
-	else
+		if ! resolve_db_path; then
+			die "${DB_PROBLEM} Nothing was removed."
+		fi
+	elif ! resolve_db_path; then
 		DB_PATH="${DATA_DIR}/crm.db"
+		warn "${DB_PROBLEM} This report names the default path ${DB_PATH} instead; nothing is deleted either way."
 	fi
 
 	if [ "$YES" -eq 0 ]; then

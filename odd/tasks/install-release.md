@@ -176,7 +176,18 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   `F6` de `scripts/uninstall.sh` y su suite: `find -print0` en la enumeración de backups, el reporte
   del DB path cuando **no** se purga (resolviendo `MCP_DB_PATH` igual que el producto), un caso por
   cada rechazo de `MCP_DB_PATH` (relativo, `trailing slash`, `?`, `#` y el guard de `/`),
-  `--install-dir` vacío como error de uso, y el `--help` que enumera esos rechazos. · commit: —
+  `--install-dir` vacío como error de uso, y el `--help` que enumera esos rechazos.
+  · commit: `fix(install): barrido B del uninstaller y su suite sin script`
+  · nota: (a) la enumeración de backups es **NUL-separada** (`find -print0` + `read -r -d ''`), así que
+  un nombre con salto de línea es un path y no varios argumentos para `rm -rf`; (b) `resolve_db_path`
+  corre **también sin `--purge-data`**, así que el reporte nombra la base viva y no el default, y un
+  valor inválido degrada a warning porque en ese camino no se borra nada — el **fail-closed se mantiene
+  donde sí se borra**; (c) los casos de pty se saltean con contabilidad de skip, y el launcher ahora
+  fija `STATUS=2` antes de salir (antes devolvía 2 dejando el status anterior y los casos seguían de
+  largo: defecto latente que el proof negativo destapó, medido en **20 pasan / 0 fallan / 12 se
+  saltean** sin `script`); (d) un caso por cada rechazo de `MCP_DB_PATH` y el orden correcto de los
+  mensajes (`/` primero, porque también «termina en slash»); (e) `--install-dir` vacío es error de uso
+  en sus dos formas; (f) el `--help` enumera los cuatro rechazos. Suite del uninstaller: **25 → 32**.
 - **T5 · S7,S10** · inline · Paso opcional de la skill: copia del template versionado
   (`skills/recepcionista-negocio/SKILL.md`) al home de Hermes **sólo** con consent explícito; sin
   consent no escribe nada y lo dice.
@@ -390,6 +401,16 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   los dos hallazgos de legibilidad. Suite: **73 → 88** casos. Lección: **un barrido de deuda es tan
   capaz de introducir una regresión como la unidad que lo motivó** — invertir un contrato exige
   recorrer «qué pasa si esto falla» en la rama nueva, el atajo que se tomó acá.
+- **L15** — T4b (barrido B del uninstaller) entregado: las **seis filas** de `F6` del desinstalador
+  pagadas y los **dos advisories del delta de T4a** registrados (quedan para el instalador, dueño
+  `F6`). `Abiertos` 53 → **49**; `Cerrados 255 = 244 Fixed + 11 Obsolete`; `verify-backlog.sh` exit 0.
+  Suite del uninstaller **25 → 32** casos, instalador 88/88 intacto, shellcheck limpio. Dos hallazgos
+  propios del barrido: el **orden de los rechazos** de `MCP_DB_PATH` importaba (`/` también «termina en
+  slash», así que el guard del root va primero) y el launcher por pty **devolvía 2 sin fijar `STATUS`**,
+  de modo que los casos leían el status de la corrida anterior y seguían de largo: el proof negativo
+  (con un `script` que falla en PATH) lo destapó en 11 fallos y después del arreglo quedaron **20
+  pasan / 0 fallan / 12 se saltean**. Regla que se confirma: **un proof negativo no es ceremonia** —
+  sin él, el skip se habría reportado como verde.
   antes del commit.
   **Slice**: una sola unidad de 1.418 líneas autoradas en un commit (código, suite, filas del ledger
   y este log juntos), el mismo orden de magnitud que T3 (~1.350) y bien por debajo del presupuesto
