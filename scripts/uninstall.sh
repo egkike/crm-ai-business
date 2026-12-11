@@ -282,20 +282,20 @@ resolve_db_path() {
 # arguments to purge_path. Consumers read it with `read -r -d ''`; nothing here is
 # newline-delimited.
 backups_under_data_dir() {
-	local db_dir="" db_base="" entry=""
+	local db_dir="" db_base=""
 	db_dir="$(dirname "$DB_PATH")"
 	db_base="$(basename "$DB_PATH")"
 
+	# No `sort -z`: it is GNU-only, and on a host whose sort lacks it the pipeline
+	# yields NOTHING — --purge-data would skip every backup and still report success.
+	# Order is cosmetic here (deletion order does not matter) and `-print0` already
+	# carries the names safely.
 	if [ -d "$BACKUPS_DIR" ]; then
-		while IFS= read -r -d '' entry; do
-			printf '%s\0' "$entry"
-		done < <(find "$BACKUPS_DIR" -mindepth 1 -print0 2>/dev/null | sort -z)
+		find "$BACKUPS_DIR" -mindepth 1 -print0 2>/dev/null
 	fi
 	if [ -d "$db_dir" ]; then
-		while IFS= read -r -d '' entry; do
-			printf '%s\0' "$entry"
-		done < <(find "$db_dir" -maxdepth 1 -type f \
-			\( -name "${db_base}*.bak" -o -name "${db_base}-backup-*" \) -print0 2>/dev/null | sort -z)
+		find "$db_dir" -maxdepth 1 -type f \
+			\( -name "${db_base}*.bak" -o -name "${db_base}-backup-*" \) -print0 2>/dev/null
 	fi
 }
 

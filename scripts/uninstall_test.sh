@@ -34,7 +34,9 @@ STUBS=""
 TESTS_PASSED=0
 TESTS_FAILED=0
 TESTS_SKIPPED=0
-TESTS_SKIPPED=0
+# Sentinel for "this host has no usable `script`": deliberately NOT 2, because 2 is
+# the script's own usage-error status and a real usage regression must fail loudly.
+NO_SCRIPT_STATUS=97
 CASE_INDEX=0
 CASE_NAME=""
 
@@ -337,9 +339,9 @@ run_uninstall_with_tty() {
 	# STATUS is set before bailing out: a launcher that returns 2 without touching it
 	# leaves the caller reading the PREVIOUS run's status and walking past the check.
 	if ! style="$(script_style)"; then
-		STATUS=2
+		STATUS="${NO_SCRIPT_STATUS}"
 		OUT=""
-		return 2
+		return "${NO_SCRIPT_STATUS}"
 	fi
 	inner="bash '${UNINSTALLER}'"
 	local arg
@@ -556,7 +558,7 @@ case_purge_data_without_yes_is_a_dry_run() {
 case_purge_data_without_a_tty_answer_is_refused() {
 	write_footprint
 	run_uninstall_with_tty "" --yes --purge-data
-	if [ "${STATUS}" -eq 2 ]; then
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then
 		skip_case "no usable 'script' on this host"
 		return 0
 	fi
@@ -572,7 +574,7 @@ case_purge_data_without_a_tty_answer_is_refused() {
 case_purge_data_with_a_negative_answer_is_refused() {
 	write_footprint
 	run_uninstall_with_tty "no" --yes --purge-data
-	if [ "${STATUS}" -eq 2 ]; then
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then
 		skip_case "no usable 'script' on this host"
 		return 0
 	fi
@@ -613,7 +615,7 @@ case_piped_yes_is_not_a_confirmation() {
 case_purge_data_with_a_tty_yes_deletes_data_and_env() {
 	write_footprint
 	run_uninstall_with_tty "yes" --yes --purge-data
-	if [ "${STATUS}" -eq 2 ]; then
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then
 		skip_case "no usable 'script' on this host"
 		return 0
 	fi
@@ -631,7 +633,7 @@ case_purge_data_with_a_tty_yes_deletes_data_and_env() {
 case_purge_data_leaves_the_skill_alone() {
 	write_footprint
 	run_uninstall_with_tty "yes" --yes --purge-data
-	if [ "${STATUS}" -eq 2 ]; then
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then
 		skip_case "no usable 'script' on this host"
 		return 0
 	fi
@@ -644,7 +646,7 @@ case_purge_data_leaves_the_skill_alone() {
 case_purge_skill_with_its_own_gate_removes_only_the_skill() {
 	write_footprint
 	run_uninstall_with_tty "yes" --yes --purge-skill
-	if [ "${STATUS}" -eq 2 ]; then
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then
 		skip_case "no usable 'script' on this host"
 		return 0
 	fi
@@ -673,7 +675,7 @@ case_purge_data_honors_mcp_db_path_from_the_env_file() {
 	printf 'MCP_DB_PATH=%s\n' "${SANDBOX}/elsewhere/other.db" >"$(env_path)"
 	chmod 600 "$(env_path)"
 	run_uninstall_with_tty "yes" --yes --purge-data
-	if [ "${STATUS}" -eq 2 ]; then
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then
 		skip_case "no usable 'script' on this host"
 		return 0
 	fi
@@ -689,7 +691,7 @@ case_relative_mcp_db_path_is_refused() {
 	printf 'MCP_DB_PATH=relative/crm.db\n' >"$(env_path)"
 	chmod 600 "$(env_path)"
 	run_uninstall_with_tty "yes" --yes --purge-data
-	if [ "${STATUS}" -eq 2 ]; then
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then
 		skip_case "no usable 'script' on this host"
 		return 0
 	fi
@@ -698,13 +700,37 @@ case_relative_mcp_db_path_is_refused() {
 	assert_path_present "$(db_path)" || return 1
 }
 
+# A backup whose NAME carries a newline is one path, not several arguments: the
+# NUL-separated listing is what makes that true, so this case is the pin for it.
+# A backup whose NAME carries a newline is one path, not several arguments. The file
+# sits NEXT TO the database on purpose: the backups/ subtree is purged as a directory,
+# which would hide a broken per-file enumeration, while this glob has no such net.
+# A backup whose NAME carries a newline is one path, not several arguments. The file
+# sits NEXT TO the database and starts with the database file name, so it matches the
+# `<db>.bak` glob: the backups/ subtree is purged as a directory and would hide a
+# broken per-file enumeration, while this glob has no such net.
+case_backup_with_a_newline_in_its_name_is_purged_intact() {
+	write_footprint
+	local weird=""
+	weird="$(data_dir)/crm.db$(printf '\nweird').bak"
+	printf 'backup' >"${weird}"
+	run_uninstall_with_tty "yes" --yes --purge-data
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then
+		skip_case "no usable 'script' on this host"
+		return 0
+	fi
+	assert_status_zero || return 1
+	assert_path_absent "${weird}" || return 1
+	assert_path_absent "$(db_path)" || return 1
+}
+
 # A backup outside the product data directory is NOT guessed at: it is reported
 # as left, so the operator knows it is still there.
 case_backup_outside_the_data_dir_is_reported_as_left() {
 	write_footprint
 	printf 'copy' >"${SANDBOX}/home/crm.db.manual.bak"
 	run_uninstall_with_tty "yes" --yes --purge-data
-	if [ "${STATUS}" -eq 2 ]; then
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then
 		skip_case "no usable 'script' on this host"
 		return 0
 	fi
@@ -758,7 +784,7 @@ case_trailing_slash_db_path_is_refused() {
 	printf 'MCP_DB_PATH=%s/\n' "$(data_dir)/crm.db" >"$(env_path)"
 	chmod 600 "$(env_path)"
 	run_uninstall_with_tty "yes" --yes --purge-data
-	if [ "${STATUS}" -eq 2 ]; then skip_case "no usable 'script' on this host"; return 0; fi
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then skip_case "no usable 'script' on this host"; return 0; fi
 	assert_status_nonzero || return 1
 	assert_output_contains "ends with a slash" || return 1
 	assert_path_present "$(db_path)" || return 1
@@ -770,7 +796,7 @@ case_query_db_path_is_refused() {
 	printf 'MCP_DB_PATH=%s?mode=ro\n' "$(data_dir)/crm.db" >"$(env_path)"
 	chmod 600 "$(env_path)"
 	run_uninstall_with_tty "yes" --yes --purge-data
-	if [ "${STATUS}" -eq 2 ]; then skip_case "no usable 'script' on this host"; return 0; fi
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then skip_case "no usable 'script' on this host"; return 0; fi
 	assert_status_nonzero || return 1
 	assert_output_contains "query syntax" || return 1
 	assert_path_present "$(db_path)" || return 1
@@ -781,7 +807,7 @@ case_fragment_db_path_is_refused() {
 	printf 'MCP_DB_PATH=%s#frag\n' "$(data_dir)/crm.db" >"$(env_path)"
 	chmod 600 "$(env_path)"
 	run_uninstall_with_tty "yes" --yes --purge-data
-	if [ "${STATUS}" -eq 2 ]; then skip_case "no usable 'script' on this host"; return 0; fi
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then skip_case "no usable 'script' on this host"; return 0; fi
 	assert_status_nonzero || return 1
 	assert_output_contains "query syntax" || return 1
 	assert_path_present "$(db_path)" || return 1
@@ -792,7 +818,7 @@ case_root_db_path_is_refused() {
 	printf 'MCP_DB_PATH=/\n' >"$(env_path)"
 	chmod 600 "$(env_path)"
 	run_uninstall_with_tty "yes" --yes --purge-data
-	if [ "${STATUS}" -eq 2 ]; then skip_case "no usable 'script' on this host"; return 0; fi
+	if [ "${STATUS}" -eq "${NO_SCRIPT_STATUS}" ]; then skip_case "no usable 'script' on this host"; return 0; fi
 	assert_status_nonzero || return 1
 	assert_output_contains "refusing to purge the filesystem root" || return 1
 	assert_path_present "$(db_path)" || return 1
@@ -898,6 +924,7 @@ main() {
 	run_case purge_skill_without_yes_is_a_dry_run case_purge_skill_without_yes_is_a_dry_run
 	run_case purge_data_honors_mcp_db_path_from_the_env_file case_purge_data_honors_mcp_db_path_from_the_env_file
 	run_case relative_mcp_db_path_is_refused case_relative_mcp_db_path_is_refused
+	run_case backup_with_a_newline_in_its_name_is_purged_intact case_backup_with_a_newline_in_its_name_is_purged_intact
 	run_case backup_outside_the_data_dir_is_reported_as_left case_backup_outside_the_data_dir_is_reported_as_left
 	run_case dry_run_writes_nothing_new case_dry_run_writes_nothing_new
 	run_case unknown_flag_is_a_usage_error case_unknown_flag_is_a_usage_error

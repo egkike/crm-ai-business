@@ -267,9 +267,9 @@
 | R1-unit-template-copy (review-67df0536dbc77f70) | La plantilla versionada se **copió dentro** del script en vez de generarse desde ella | **Aceptado por diseño** — la copia es el contrato: lo que se instala sale del texto que el test diffea contra el archivo versionado, así que la duplicación está pineada y no puede derivar en silencio. Generar el heredoc desde el repo en tiempo de build exigiría un paso de build del installer que hoy no existe y rompería la propiedad de «un archivo que se descarga y se corre» |
 | R2-dup-service-gate (review-67df0536dbc77f70) | La compuerta del servicio aparece dos veces: el camino real (`install_service` y el instalador por plataforma) y el plan de `--dry-run` (`report_service_dry_run`) repiten las mismas condiciones y rótulos de estado | **Aceptado por diseño** — el dry-run no puede llamar al camino real ni con una bandera: cualquier rama de escritura que sobreviviera a la bandera sería un dry-run capaz de escribir, que es el defecto que el modo existe para no tener. La duplicación queda acotada a condiciones de una línea y rótulos, y los casos de dry-run de las dos plataformas pinean que no se escribe ni se invoca nada |
 
-## Cerrados (255)
+## Cerrados (258)
 
-### Fixed (244)
+### Fixed (247)
 
 | ID | Evidencia |
 |---|---|
@@ -520,6 +520,9 @@
 | R3-002 (review-fb00dc92fade564e) | **Fixed (T4b)** — un caso por cada uno de los cuatro rechazos de `MCP_DB_PATH` (`trailing slash`, `?`, `#`, `/`), más el orden correcto de los mensajes: el guard de `/` va primero porque `/` también «termina en slash». Cada caso afirma que **nada** se borró |
 | R3-003 (review-fb00dc92fade564e) | **Fixed (T4b)** — `--install-dir` vacío, en sus dos formas, es `usage_error` (exit 2) en vez de caer al default en silencio; caso `empty_install_dir_is_a_usage_error`, probado contra el código viejo (falla) |
 | R3-004 (review-fb00dc92fade564e) | **Fixed (T4b)** — `--help` enumera los cuatro rechazos de `MCP_DB_PATH` con su razón, y el caso `help_enumerates_the_db_refusals` afirma cada uno |
+| R3-001 (review-1c148ef70e7b13fd) | **Fixed (T4b, mismo ciclo)** — **bug de portabilidad introducido por el barrido y cazado por el review**: `sort -z` es GNU-only, así que en un host cuyo `sort` no lo tiene la enumeración NUL salía **vacía**: `--purge-data` no borraba ni un backup y reportaba éxito. Se eliminó `sort -z` (el orden es cosmético y `-print0` ya transporta los nombres); el caso `backup_with_a_newline_in_its_name_is_purged_intact` lo pinea y **se probó contra el listado newline-delimited: falla** |
+| R3-002 (review-1c148ef70e7b13fd) | **Fixed (T4b, mismo ciclo)** — el centinela de «este host no tiene `script`» pasó a `NO_SCRIPT_STATUS=97` en vez de 2, que es el status de `usage_error` del propio script: una regresión de exit 2 en un caso de pty ya no se lee como skip de entorno |
+| R3-003 (review-1c148ef70e7b13fd) | **Fixed (T4b, mismo ciclo)** — `TESTS_SKIPPED=0` estaba inicializado dos veces; queda una |
 ### Obsolete (11)
 
 | ID | Por qué ya no aplica |

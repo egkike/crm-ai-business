@@ -411,6 +411,16 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   (con un `script` que falla en PATH) lo destapó en 11 fallos y después del arreglo quedaron **20
   pasan / 0 fallan / 12 se saltean**. Regla que se confirma: **un proof negativo no es ceremonia** —
   sin él, el skip se habría reportado como verde.
+- **L16** — T4b, segundo asalto: el review del barrido (`review-1c148ef70e7b13fd`) encontró un **bug de
+  portabilidad** que el barrido había introducido: la enumeración NUL usaba `sort -z`, que es
+  GNU-only, así que en macOS —plataforma que S14 hace entregable real— la lista salía **vacía** y
+  `--purge-data` no borraba ni un backup **reportando éxito**. Se eliminó `sort -z` (orden cosmético) y
+  el caso nuevo `backup_with_a_newline_in_its_name_is_purged_intact` lo pinea: **se probó contra el
+  listado newline-delimited y falla**. El caso además hubo que reescribirlo dos veces: primero vivía
+  dentro de `backups/`, donde la purga del **directorio** tapaba el fallo de la enumeración por
+  archivo (pasaba con el código roto — el test que no puede fallar), y después con un nombre que no
+  matcheaba el glob `<db>*.bak`. Los otros dos advisories: el centinela de skip pasó a 97 para no
+  confundirse con el exit 2 de `usage_error`, y quedó una sola inicialización de `TESTS_SKIPPED`.
   antes del commit.
   **Slice**: una sola unidad de 1.418 líneas autoradas en un commit (código, suite, filas del ledger
   y este log juntos), el mismo orden de magnitud que T3 (~1.350) y bien por debajo del presupuesto
