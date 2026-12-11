@@ -146,9 +146,21 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   ni invocar nada. Un `env` que el plist no pueda llevar entero (línea que no es asignación, clave
   repetida, carácter de control) también degrada en vez de hornear medio entorno. Probado con stubs
   de `launchctl` y `uname`: 14 casos nuevos, 53 en total, con los 39 de T1/T2 intactos.
-- **T4 · S5** · writer · Wizard interactivo sobre T1–T3: detección de instalación previa, rutas,
+- **T4 · S5** · inline · Wizard interactivo sobre T1–T3: detección de instalación previa, rutas,
   resumen y confirmación final; el wizard **no** crea el Owner (S11: los dos pasos de bootstrap son
-  por terminal y los documenta T12). · commit: —
+  por terminal y los documenta T12).
+  · commit: `feat(install): wizard interactivo con resumen y confirmación final`
+  · nota: `--wizard` pregunta las **cuatro decisiones que los flags fijan** —versión, destino,
+  servicio y skill opcional— por `/dev/tty` y después imprime el **plan** con versión, plataforma,
+  destino, servicio, skill y la advertencia de que el bootstrap **no** corre acá, y exige un `y` final
+  antes de descargar o escribir nada. **Sin terminal se niega** y nombra los flags no interactivos: el
+  wizard nunca adivina una respuesta. La detección de instalación previa corre el `--version` del
+  binario instalado en un entorno hermético (`read_installed_version`, el mismo probe de
+  `report_existing`) y esa versión queda como default. La respuesta de la skill **fija** `SKILL_STEP`,
+  así que el paso de T5 no pregunta dos veces. **S11 al pie**: el wizard no ejecuta
+  `setup --create-owner` ni `setup --timezone`, sólo los nombra — un wizard que creara un Owner en
+  silencio convertiría un paso de terminal en un otorgamiento de permiso invisible. Nueve casos
+  nuevos, **73 en total** verdes, con proof negativo: sin el wizard en `main`, los nueve fallan.
 - **T5 · S7,S10** · inline · Paso opcional de la skill: copia del template versionado
   (`skills/recepcionista-negocio/SKILL.md`) al home de Hermes **sólo** con consent explícito; sin
   consent no escribe nada y lo dice.
@@ -217,6 +229,10 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
 - **Registradas por T5** (regla 11, no pagadas): las seis filas de los advisories del review de T6
   (`review-fb00dc92fade564e`) — `Abiertos` pasa de 59 a 65 con dueño `F6`. Las seis son del
   desinstalador, no del paso de skill: T5 no paga ninguna.
+- **Registradas por T4** (regla 11, no pagadas): las cuatro filas de los advisories del review de T5
+  (`review-eca9a1d1b4843d02`) — `Abiertos` pasa de 65 a 69 con dueño `F6`. Tres son del launcher por
+  pty y una del acoplamiento del template; dos de ellas se pagan juntas con el `R3-001` del review
+  de T6 porque son el mismo hecho visto desde el otro suite.
 - No entra: `password-reset-flow-missing` — decisión de producto abierta; el wizard no inventa un
   flujo de reseteo.
 - Al cerrar la fase (T13) ninguna fila puede quedar escrita contra `F6` sin pagar: la regla 11
@@ -295,6 +311,16 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   `verify-backlog.sh` exit 0 y self-test 16/16 con `Abiertos 65` · `Aceptados 50` · `Cerrados 221`.
   Nota de proceso: al insertar el heredoc de 124 líneas se rompió una asignación (`SKILL_PATH="`) y
   `bash -n` lo cazó antes que nada — el chequeo de sintaxis no es ceremonia.
+- **L12** — T4 (wizard interactivo) entregado: `install.sh --wizard` + 9 casos, **73** en total.
+  Decisiones: (a) pregunta por `/dev/tty` las cuatro decisiones que los flags fijan y **sin terminal
+  se niega** nombrando los flags no interactivos; (b) la detección de instalación previa usa el probe
+  hermético de `read_installed_version` y deja esa versión como default; (c) la respuesta de la skill
+  **fija** `SKILL_STEP`, así que T5 no pregunta dos veces; (d) el plan se imprime completo antes del
+  último `y`, y una negativa sale 0 sin tocar nada; (e) **S11 al pie**: el wizard no crea el Owner ni
+  fija la zona horaria, sólo nombra los dos comandos. Proof negativo registrado: sin el wizard en
+  `main`, los nueve casos nuevos fallan (64/9), el mismo patrón que se usó para el diagnóstico de
+  `/dev/tty` en T6. Registradas las **cuatro filas** de los advisories del review de T5 con dueño
+  `F6`; `verify-backlog.sh` exit 0 con `Abiertos 69`.
   **Slice**: una sola unidad de 1.418 líneas autoradas en un commit (código, suite, filas del ledger
   y este log juntos), el mismo orden de magnitud que T3 (~1.350) y bien por debajo del presupuesto
   de lens del nativo (~3.2k). Se entrega como un PR único: partir el suite del script que prueba
