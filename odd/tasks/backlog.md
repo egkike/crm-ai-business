@@ -134,16 +134,20 @@
 > fila y confirmados por `verify-backlog.sh`: `Abiertos 53`, `Aceptados 50`,
 > `Cerrados 249 = 238 Fixed + 11 Obsolete`.
 
-## Abiertos (53)
+> **Registro 2026-12-10 (advisories del review del delta de T4a, `review-1b1660111d770607`)**: los dos
+> hallazgos entran al ledger (regla 11) y **no se pagan en este commit**, porque los dos viven en el
+> camino del servicio systemd del **instalador**, no en el uninstaller: quedan con dueño `F6`. Y
+> **T4b paga las seis filas del uninstaller** del review de T6. Conteos recontados por fila y
+> confirmados por `verify-backlog.sh`: `Abiertos 49`, `Aceptados 50`,
+> `Cerrados 255 = 244 Fixed + 11 Obsolete`.
+
+
+## Abiertos (49)
+| R3-enable-refusal-continues-restart (review-1b1660111d770607) | Cuando el `enable` previo al restart se rechaza, la corrida advierte y **igual** hace `daemon-reload` y `restart`, reportando el restart como exitoso aunque la unidad queda deshabilitada y no sobrevive un reboot. El mensaje nombra el riesgo del reboot, así que no es éxito silencioso; lo que falta es decidir y pinear **si el restart debe seguir corriendo** en ese estado | **F6** — decidir el contrato (seguir y servír ahora, o abortar el restart) y pinearlo con el stub que ya falla sólo el `enable` (`FAKE_SYSTEMCTL_ENABLE_EXIT`) |
+| R3-lingernotretried-on-all-paths-untested (review-1b1660111d770607) | El arreglo del reintento de linger está afirmado sólo por el camino «parado a propósito»: las otras ramas que ahora llaman `enable_linger` (rechazo de `daemon-reload`, rechazo del restart, restart exitoso, ya al día, rechazo del `enable --now`) no tienen aserción propia, así que una regresión futura podría borrar el `enable_linger` de una rama y el suite seguiría verde | **F6** — una aserción por rama (o un helper que las recorra) para que el reintento quede pineado en todas |
 
 
 
-| R1-backup-list-newline-split (review-fb00dc92fade564e) | `backups_under_data_dir` (`scripts/uninstall.sh:232-246`) enumera con `find` + `while read` línea por línea, así que un nombre de backup con un **salto de línea** se partiría en varios argumentos bogus para `purge_path` → `rm -rf`. Alcance bajo: los paths están dentro del directorio de datos del operador y el borrado está detrás del doble gate, pero el transporte no es `-print0`/IFS-safe | **F6** — `find -print0` con `read -r -d ''` (o un arreglo indexado) en las dos consumidoras, con un caso que cree un backup con salto de línea en el nombre y afirme que se borra **uno** solo |
-| R1-report-left-default-db-path (review-fb00dc92fade564e) | Sin `--purge-data`, `main` fija `DB_PATH` al default (`scripts/uninstall.sh:389-394`) aunque el archivo de entorno declare otro `MCP_DB_PATH`, así que `report_left` nombra —o calla— una base que no es la viva. Es un **reporte incorrecto, no un riesgo de borrado**: sin el flag no se borra nada, y con el flag la ruta real sí se resuelve y se valida (`:186-204`) | **F6** — resolver la ruta siempre (misma función, mismo fail-closed) y usarla también para reportar; caso: archivo de entorno apuntando a `$HOME/elsewhere`, sin `--purge-data`, y el reporte nombra **esa** base |
-| R3-001 (review-fb00dc92fade564e) | El suite del uninstaller **falla duro en vez de saltar** cuando el host no tiene un `script` utilizable: `script_style` devuelve no-cero, `run_uninstall_with_tty` propaga 2 y los seis casos de gate lo convierten en `fail_msg`, así que el suite sale 1 en una máquina que sólo carece de util-linux/BSD `script`. El caso de `setsid` justo debajo ya muestra el patrón de skip correcto (`scripts/uninstall_test.sh:307-318`, `:745-760`) | **F6** — el mismo patrón de skip en los seis casos de pty, y el gate sigue probado en cualquier host que sí tenga `script`. **Le pega a T11** (smoke e2e con matriz Linux + macOS) |
-| R3-002 (review-fb00dc92fade564e) | De los cuatro rechazos de `MCP_DB_PATH`, sólo el de **path relativo** está pineado por un test; el `trailing slash`, el `?`, el `#` y el guard de `/` no tienen caso, aunque `install-release.md` presenta ese fail-closed como decisión de contrato pineada (`scripts/uninstall.sh:128-140`, `scripts/uninstall_test.sh:745-760`) | **F6** — un caso por rechazo, con el archivo de entorno armado para cada uno y la aserción de que **nada** se borró |
-| R3-003 (review-fb00dc92fade564e) | Un `--install-dir` **vacío** (en sus dos formas, `--install-dir ""` y `--install-dir=`) se acepta en silencio y cae al default `$HOME/.local/bin` en vez de ser error de uso, así que un operador que pasa un directorio vacío corre el uninstaller contra la ubicación por defecto sin aviso (`scripts/uninstall.sh:100-125`) | **F6** — valor vacío ⇒ `usage_error` (exit 2) con el mensaje que nombra el flag; caso en las dos formas |
-| R3-004 (review-fb00dc92fade564e) | El `--help` dice que `MCP_DB_PATH` debe ser «an absolute path the product itself accepts» pero **no enumera** qué valores se rechazan (relativo, trailing slash, `?`/`#`, `/`), así que quien lee sólo el `--help` no puede predecir las razones de rechazo que `resolve_db_path` aplica | **F6** — enumerar los cuatro en el texto de `--help`, con el caso de `--help` afirmando cada uno |
 
 
 
@@ -263,9 +267,9 @@
 | R1-unit-template-copy (review-67df0536dbc77f70) | La plantilla versionada se **copió dentro** del script en vez de generarse desde ella | **Aceptado por diseño** — la copia es el contrato: lo que se instala sale del texto que el test diffea contra el archivo versionado, así que la duplicación está pineada y no puede derivar en silencio. Generar el heredoc desde el repo en tiempo de build exigiría un paso de build del installer que hoy no existe y rompería la propiedad de «un archivo que se descarga y se corre» |
 | R2-dup-service-gate (review-67df0536dbc77f70) | La compuerta del servicio aparece dos veces: el camino real (`install_service` y el instalador por plataforma) y el plan de `--dry-run` (`report_service_dry_run`) repiten las mismas condiciones y rótulos de estado | **Aceptado por diseño** — el dry-run no puede llamar al camino real ni con una bandera: cualquier rama de escritura que sobreviviera a la bandera sería un dry-run capaz de escribir, que es el defecto que el modo existe para no tener. La duplicación queda acotada a condiciones de una línea y rótulos, y los casos de dry-run de las dos plataformas pinean que no se escribe ni se invoca nada |
 
-## Cerrados (249)
+## Cerrados (258)
 
-### Fixed (238)
+### Fixed (247)
 
 | ID | Evidencia |
 |---|---|
@@ -510,6 +514,15 @@
 | R3-lingerrun-skipped-on-rerun (review-f083e389fd4dca3c) | **Fixed (T4a, mismo ciclo)** — **regresión introducida por el barrido y cazada por el review**: todas las ramas «la unidad ya existe» hacían `return` antes de `enable_linger`, así que un re-run no reintentaba linger y el servicio se moría al logout sin aviso. Ahora cada una de esas ramas lo reintenta, con el caso `linger_is_retried_on_a_rerun` |
 | R3-restart-starts-disabled-unit (review-f083e389fd4dca3c) | **Fixed (T4a, mismo ciclo)** — **segunda regresión del barrido**: con la unidad deshabilitada y el binario reemplazado, `restart` la arrancaba sin habilitarla (servía hasta el reboot y después nada). Ahora se habilita antes de reiniciar y se dice (`scripts/install.sh:1262-1270`), con el caso `disabled_unit_is_enabled_when_the_binary_changed` |
 | R3-upgrade-daemon-reload-refusal-message (review-f083e389fd4dca3c) | **Fixed (T4a, mismo ciclo)** — el `daemon-reload` rechazado en upgrade nombra el estado real (binario viejo sirviendo) y usa el vocabulario de servicio instalado, no el de servicio salteado |
+| R1-backup-list-newline-split (review-fb00dc92fade564e) | **Fixed (T4b)** — `backups_under_data_dir` enumera con `find -print0` y las dos consumidoras leen con `read -r -d ''`, así que un nombre de backup con salto de línea es **un** path y nunca varios argumentos para `purge_path` (`scripts/uninstall.sh:236-262`) |
+| R1-report-left-default-db-path (review-fb00dc92fade564e) | **Fixed (T4b)** — `resolve_db_path` corre también sin `--purge-data`: el reporte nombra la base **viva** cuando el archivo de entorno apunta a otro lado, y un valor inválido degrada a warning con el default en vez de abortar (nada se borra en ese camino). Caso `report_names_the_real_db_path_without_purge` |
+| R3-001 (review-fb00dc92fade564e) | **Fixed (T4b)** — los casos de pty se **saltean** en vez de voltear el suite, con la contabilidad del runner que no cuenta un skip como pase, y el launcher ahora fija `STATUS=2` antes de salir (antes devolvía 2 dejando el status anterior, así que los casos seguían de largo: defecto latente que el proof negativo destapó). **Medido: 20 pasan / 0 fallan / 12 se saltean** sin `script` utilizable |
+| R3-002 (review-fb00dc92fade564e) | **Fixed (T4b)** — un caso por cada uno de los cuatro rechazos de `MCP_DB_PATH` (`trailing slash`, `?`, `#`, `/`), más el orden correcto de los mensajes: el guard de `/` va primero porque `/` también «termina en slash». Cada caso afirma que **nada** se borró |
+| R3-003 (review-fb00dc92fade564e) | **Fixed (T4b)** — `--install-dir` vacío, en sus dos formas, es `usage_error` (exit 2) en vez de caer al default en silencio; caso `empty_install_dir_is_a_usage_error`, probado contra el código viejo (falla) |
+| R3-004 (review-fb00dc92fade564e) | **Fixed (T4b)** — `--help` enumera los cuatro rechazos de `MCP_DB_PATH` con su razón, y el caso `help_enumerates_the_db_refusals` afirma cada uno |
+| R3-001 (review-1c148ef70e7b13fd) | **Fixed (T4b, mismo ciclo)** — **bug de portabilidad introducido por el barrido y cazado por el review**: `sort -z` es GNU-only, así que en un host cuyo `sort` no lo tiene la enumeración NUL salía **vacía**: `--purge-data` no borraba ni un backup y reportaba éxito. Se eliminó `sort -z` (el orden es cosmético y `-print0` ya transporta los nombres); el caso `backup_with_a_newline_in_its_name_is_purged_intact` lo pinea y **se probó contra el listado newline-delimited: falla** |
+| R3-002 (review-1c148ef70e7b13fd) | **Fixed (T4b, mismo ciclo)** — el centinela de «este host no tiene `script`» pasó a `NO_SCRIPT_STATUS=97` en vez de 2, que es el status de `usage_error` del propio script: una regresión de exit 2 en un caso de pty ya no se lee como skip de entorno |
+| R3-003 (review-1c148ef70e7b13fd) | **Fixed (T4b, mismo ciclo)** — `TESTS_SKIPPED=0` estaba inicializado dos veces; queda una |
 ### Obsolete (11)
 
 | ID | Por qué ya no aplica |
