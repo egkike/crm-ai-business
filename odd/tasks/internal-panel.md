@@ -481,7 +481,7 @@ Query de `/`, en inglés como las rutas existentes (`/login`, `/logout`), valore
   `127.0.0.1`/`localhost`. Resuelve la contradicción real entre `PRD:567` (exige `Secure`) y
   `PRD:311-312,844` (el panel vive en `http://127.0.0.1:3002`): el origen loopback no puede
   filtrar la cookie fuera de la máquina, y el acceso remoto llega por túnel WireGuard, que ya
-  cifra el tránsito (`docs/remote-access-tailcat.md:15-19`). Un despliegue remoto servido en
+  cifra el tránsito (`docs/remote-access.md` §5). Un despliegue remoto servido en
   HTTP plano sin cifrar deja de persistir la sesión de forma visible: es un despliegue mal
   configurado, nunca una degradación silenciosa.
 - **L4** — **Matriz de roles del panel** (decisión del owner): Owner todo, incluida gestión de
