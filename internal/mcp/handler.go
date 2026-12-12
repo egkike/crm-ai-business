@@ -22,6 +22,19 @@ const (
 	// is read verbatim and never normalized: the header transports an identity,
 	// it never transports a role.
 	CallerIDHeader = "X-Caller-Id"
+
+	// MaxRequestBodyBytes is the largest request body the MCP transport accepts.
+	//
+	// It is stated explicitly, not inherited. StreamableHTTPOptions normalises a
+	// zero MaxRequestBodyBytes to the SDK's own DefaultMaxRequestBodyBytes (4 MiB,
+	// go-sdk/mcp/streamable.go:277,299-301), so leaving it unset would make the
+	// size of the surface this server exposes a dependency's default that no
+	// commit of ours pins: an SDK bump could raise it in a patch release and
+	// nothing here would notice. The value is deliberately the same the SDK ships
+	// today — a tool call carries a ticket, a catalogue row or a sale link, never
+	// a file — because the point of T14 is to own the number, not to change it
+	// while the installer and release work (T8, T10) is still landing.
+	MaxRequestBodyBytes = 4 << 20
 )
 
 // CallerResolver is the driven port of identity resolution (satisfied by
@@ -275,6 +288,11 @@ func newSDKHandler(reg *registry) http.Handler {
 		&gomcp.StreamableHTTPOptions{
 			Stateless:    true,
 			JSONResponse: true,
+			// Ours, not inherited: a zero here would be normalised to the SDK's
+			// DefaultMaxRequestBodyBytes (4 MiB, go-sdk/mcp/streamable.go:277,299-301),
+			// and the exposed size would then be a dependency's default that no
+			// commit of ours pins. See MaxRequestBodyBytes.
+			MaxRequestBodyBytes: MaxRequestBodyBytes,
 		},
 	)
 }

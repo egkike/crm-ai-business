@@ -144,6 +144,33 @@ func TestLoopbackInvariant(t *testing.T) {
 	}
 }
 
+// TestMcpServerTimeBounds pins the time bounds of the MCP listener (T14): a
+// loopback connection that opens a request and then holds it must not pin a slot
+// for as long as it likes.
+//
+// WriteTimeout is asserted ZERO, and that zero is a decision, not an omission: a
+// tools/call answers only when the use case behind it does — a volume report over
+// 10k clients and 100k tickets does not fit in the panel's 30 s write window, and
+// cutting it mid-response would turn a slow answer into a broken one. The call is
+// instead bounded by the request context and by the store's own patience
+// (busy_timeout=5000). Do not "fix" this zero into a deadline.
+func TestMcpServerTimeBounds(t *testing.T) {
+	srv := newServer(4545, stubMCP())
+
+	if got := srv.ReadHeaderTimeout; got != 5*time.Second {
+		t.Fatalf("ReadHeaderTimeout = %s, se espera 5s", got)
+	}
+	if got := srv.ReadTimeout; got != 30*time.Second {
+		t.Fatalf("ReadTimeout = %s, se espera 30s", got)
+	}
+	if got := srv.IdleTimeout; got != 120*time.Second {
+		t.Fatalf("IdleTimeout = %s, se espera 120s", got)
+	}
+	if got := srv.WriteTimeout; got != 0 {
+		t.Fatalf("WriteTimeout = %s, se espera 0: una tools/call lenta (un reporte de volumen) no se corta como una página del panel", got)
+	}
+}
+
 // TestResolveTickInterval pins the fail-closed wiring rule of the scheduler knob
 // (RF11: "scheduler in-process (tick configurable)"): empty means the default, a Go
 // duration passes through, and anything the clock cannot read — including a bare

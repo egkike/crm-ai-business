@@ -150,10 +150,10 @@
 > `--download-timeout` se saltea con un valor mayor al rango del shell; fix en el unit que toque el
 > installer). Las otras 45 son del barrido post-F6, de la Migración 13 o de decisiones de producto,
 > todas formas admitidas. Conteos recontados por fila y confirmados por `verify-backlog.sh`:
-> `Abiertos 48`, `Aceptados 52`, `Cerrados 265 = 254 Fixed + 11 Obsolete`.
+> `Abiertos 46`, `Aceptados 52`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
 
 
-## Abiertos (48)
+## Abiertos (46)
 
 
 
@@ -216,8 +216,6 @@
 
 | R3-timeout-overflow (review-5dcbced921c9f549) | **F6** — `--download-timeout` acepta un valor numérico mayor que el rango entero del shell: la comparación `[ "$2" -le 0 ]` falla y el guard se saltea, así que el valor gigante pasa a `curl --max-time`. Es cosmético (ningún operador escribe 20 dígitos) pero el guard está para rechazar, no para fallar de costado. Fix: validar por forma (sólo dígitos) y con un techo explícito antes de comparar, en el mismo unit que toque T1 |
 | R4-002 (review-5dcbced921c9f549) | **F6** — el techo por intento subió a 900 s y hay hasta 4 intentos por archivo, así que un host colgado puede stallar una descarga hasta 3600 s (dos archivos ⇒ ~2 h de peor caso). Sigue siendo mejor que la línea base —que no tenía techo alguno y colgaba para siempre—, pero el peor caso y el comando para bajarlo (`--download-timeout`) deben estar declarados en la documentación de instalación (T12), no descubiertos por el operador |
-| R3-mcp-body-cap-inherited (revisión del transporte MCP, 2026-12-12) | El tope de body de `/mcp` existe pero es **heredado**: `StreamableHTTPOptions.MaxRequestBodyBytes` queda en 0 y el constructor lo normaliza a `DefaultMaxRequestBodyBytes` (4 MiB — `go-sdk/mcp/streamable.go:277,299-301`). Nuestras options (`internal/mcp/handler.go:273-279`) sólo pasan `Stateless` y `JSONResponse`, y ningún test afirma el 413, así que un minor del SDK puede mover la superficie expuesta sin un commit nuestro | **F6** — paga T14 |
-| R3-mcp-no-time-bounds (revisión del transporte MCP, 2026-12-12) | El server MCP no fija cotas de tiempo: `newServer` (`cmd/server/main.go:857-863`) sólo pone `ReadHeaderTimeout` de 5 s, mientras el panel fija `ReadTimeout` 10 s, `WriteTimeout` 30 s e `IdleTimeout` 120 s (`:896-901`). Detrás de un proxy (T8) un cliente que envía el cuerpo de a poco sobre `/mcp` no tiene más techo que el del proxy | **F6** — paga T14 |
 
 
 ## Aceptados (52)
@@ -279,9 +277,9 @@
 | R3-body-cap-non-form-routes (review-6bf79fb09931aa1c) | El caso 2 del contrato —el cuerpo truncado que emerge como el 403 de parseo existente— sólo está probado en la ruta de formulario de workflows, que pasa por `ParseForm` | **Refutado hoy, registrado como guarda**: el único `r.Body` del panel no-test es la propia línea que instala `MaxBytesReader` (`internal/web/middleware.go:113`); todas las rutas leen por `ParseForm`. Una ruta futura que lea el cuerpo directo tiene que extender `bodylimit_test.go` con su caso |
 | R3-sdk-meta-protocol-32022 (issue #253) | Con v1.9.1 el handler responde `-32022 CodeUnsupportedProtocolVersion` en vez del 400 en texto plano cuando el request trae `_meta.protocolVersion` de una versión desconocida, y ninguna prueba cubre esa forma | **Aceptado por escrito**: el 400 en texto plano sigue intacto para lo que el producto recibe (`internal/mcp/handler_test.go:155-190` verde sin cambios), porque la rama `-32022` está gateada por `_meta.protocolVersion`, que ninguna request nuestra lleva; si un cliente futuro la manda, `-32022` es la respuesta correcta de la spec (el cliente renegocia hacia abajo). Se revisa si aparece un cliente que mande `_meta` |
 
-## Cerrados (265)
+## Cerrados (268)
 
-### Fixed (254)
+### Fixed (257)
 
 | ID | Evidencia |
 |---|---|
@@ -542,6 +540,9 @@
 | R3-003 (review-15ebf00d81654095) | **Fixed (unidad de toolchain, 2026-12-12)** — `go.mod:3` declara `go 1.27.5`, el mismo toolchain con el que CI compila el release (`go-version-file: go.mod`, `.github/workflows/ci.yml:39`); el pin dejó de ser una dependencia a vigilar. Issue #249 |
 | R3-panel-body-size-unbounded (verificador S3b) | **Fixed (T9, 2026-12-12)** — `internal/web` acota el cuerpo en el único pasadizo que todo request del panel atraviesa (`(*Handler).ServeHTTP`): un `Content-Length` declarado por encima de `MaxPanelBodyBytes` (1 MiB) se rechaza con **413** y la sentencia española del panel **antes de leer un byte**, y cualquier otro cuerpo —chunked o con longitud mentida— queda truncado por `http.MaxBytesReader` (a lo sumo un byte más allá del tope). Los tres casos del contrato y el borde exacto (`>`, no `>=`) están pineados en `internal/web/bodylimit_test.go`. Issue #251 |
 | R3-001 (review-abf22b229ccdb7bb) | **Fixed (T9, 2026-12-12)** — la línea en blanco de más entre la última fila de `Fixed` y el encabezado de `Obsolete`, introducida por la unidad de toolchain, se eliminó en este mismo commit y el ledger volvió a la forma del base. Issue #251 |
+| R3-mcp-body-cap-inherited (revisión del transporte MCP, 2026-12-12) | **Fixed (T14, 2026-12-12)** — `internal/mcp.MaxRequestBodyBytes` (4 MiB) se pasa **explícito** a `StreamableHTTPOptions.MaxRequestBodyBytes`, con el porqué en el código: el valor es igual al default del SDK **a propósito**, porque lo que faltaba era la autoría del número, no otro número. Lo pinea `internal/mcp/transport_limits_test.go` y discrimina en las dos direcciones: cuerpo sobre el tope → **413** sin ejecutar ninguna tool; cuerpo de 2 MiB por debajo → servido con una invocación; bajar el tope a 1 MiB rompe el segundo caso y subirlo a 8 MiB rompe el primero. Issue #255 |
+| R3-mcp-no-time-bounds (revisión del transporte MCP, 2026-12-12) | **Fixed (T14, 2026-12-12)** — `newServer` (`cmd/server/main.go`) fija `ReadTimeout` 30 s e `IdleTimeout` 120 s, y declara **`WriteTimeout` sin fijar a propósito** con la razón escrita en el código: un `tools/call` lento (un reporte de volumen) no debe cortarse como una página del panel. `TestMcpServerTimeBounds` afirma las tres cotas y que `WriteTimeout` sea exactamente cero, con el comentario de que ese cero es una decisión y no un olvido. Issue #255 |
+| R3-001 (review-60e2457224c9ca27) | **Fixed (T14, 2026-12-12)** — el review del bump de go-sdk señaló, con razón, que la inercia de los tres cambios de contrato del SDK se afirmaba en prosa y no con aserciones nuevas. `TestUnsupportedProtocolVersionInMetaIsRefused` agrega la que faltaba: un `POST /mcp` con `_meta.protocolVersion` desconocida responde `-32022 CodeUnsupportedProtocolVersion` (HTTP 400 con cuerpo JSON-RPC), no el 400 en texto plano ni un éxito silencioso. El comentario del test deja escritos los dos bordes que costó medir: `2026-07-28` **sí** está soportada en v1.9.1, y la forma `-32022` sólo es alcanzable para una versión desconocida que ordene ≥ 2026-07-28 (una menor la rechaza `validateProtocolVersion` antes de despachar, en texto plano). Issue #255 |
 ### Obsolete (11)
 
 | ID | Por qué ya no aplica |

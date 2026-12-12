@@ -855,11 +855,27 @@ func resolveRegistrationLimit(raw string) (int, error) {
 
 // newServer builds the loopback HTTP server. The address is a constant
 // invariant (AGENTS.md: loopback-only); only the port varies.
+//
+// The time bounds are set on purpose, and the one that is NOT set matters as much:
+//
+//   - ReadHeaderTimeout (5 s) bounds the slow-header trick, the cheapest one to exploit.
+//   - ReadTimeout (30 s) bounds the whole request, body included. Tool arguments are business
+//     payloads (a ticket, a workflow config), so a 10 s panel window would be tight here — but
+//     leaving it unset, as this listener did before T14, is the one option with no bound at all.
+//   - IdleTimeout (120 s) bounds a kept-alive connection between requests, so a client that went
+//     away does not pin a slot until the process restarts.
+//   - WriteTimeout is deliberately UNSET (zero). A tools/call answers when its use case does: a
+//     volume report over 10k clients and 100k tickets is legitimately slow, and a deadline there
+//     would cut the response mid-flight — the caller would see a broken transport instead of the
+//     report, with the work already done. The panel can carry a write deadline because its largest
+//     page is a few kilobytes of HTML; this surface cannot. Do not copy the panel's 30 s here.
 func newServer(port int, mcpHandler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              fmt.Sprintf("127.0.0.1:%d", port),
 		Handler:           newMux(mcpHandler),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 }
 

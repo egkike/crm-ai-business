@@ -263,7 +263,7 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   explícito y pineado por test (hoy el tope de 4 MiB es un default heredado del SDK, no una
   decisión nuestra), y cotas de tiempo en `newServer` (`ReadTimeout` + `IdleTimeout`, con
   `WriteTimeout` decidido y documentado en vez de copiado a ciegas). Paga `R3-mcp-body-cap-inherited`
-  y `R3-mcp-no-time-bounds`. · commit: —
+  y `R3-mcp-no-time-bounds`. · commit: `fix(mcp): límites explícitos del transporte MCP`
 
 ## Deuda del backlog en esta fase
 
@@ -508,3 +508,17 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   previo quedó registrada en la fila correspondiente: el SDK **sí** acota `/mcp` desde v1.7.0
   (4 MiB por defecto); lo que falta no es el tope sino su autoría y sus cotas de tiempo. Ledger:
   `Abiertos 48`, `Aceptados 52`, `Cerrados 265 = 254 Fixed + 11 Obsolete`.
+- **L22** — T14 (límites del transporte MCP) entregado, antes de T8 como se decidió. Los dos bordes
+  quedan **nuestros**: `internal/mcp.MaxRequestBodyBytes` (4 MiB) se pasa explícito a las options
+  —el valor es el default del SDK a propósito, porque lo que faltaba era la autoría del número, no
+  otro número— y `newServer` fija `ReadTimeout` 30 s e `IdleTimeout` 120 s y declara `WriteTimeout`
+  sin fijar **con la razón escrita**: un `tools/call` lento no se corta como una página del panel.
+  Paga las dos filas del barrido y el advisory `R3-001` del review de #253.
+  **Corrección de un dato mío**: el handoff de la unidad le dijo al writer que `2026-07-28` era una
+  versión no soportada, y en go-sdk v1.9.1 **sí** lo está (`shared.go:59-65`). El writer frenó en
+  vez de acomodar el test al dato falso, y la aserción quedó pineada con `2027-01-01`. El comentario
+  del test deja escritos los dos bordes que costó medir: la forma `-32022` sólo aparece para una
+  versión desconocida que ordene **≥** 2026-07-28 (una menor la rechaza `validateProtocolVersion`
+  antes de despachar, en texto plano), y una `_meta` sin los headers que la acompañan responde
+  `-32020 CodeHeaderMismatch`. Ledger: `Abiertos 46`, `Aceptados 52`,
+  `Cerrados 268 = 257 Fixed + 11 Obsolete`.
