@@ -1,0 +1,57 @@
+# Release contract for the published artifacts (F6, S8/S15).
+#
+# The asset names below are NOT a free choice: `scripts/install.sh` builds its download URLs
+# from constants that pin them (`RELEASE_BASE_URL`, `ASSET_NAME`, `CHECKSUMS_NAME`). A release
+# whose asset is named anything else installs nothing, and the installer fails closed on a
+# missing checksum entry. Concretely, the published shape is:
+#
+#   https://github.com/egkike/crm-ai-business/releases/download/v<VERSION>/
+#     crm-ai-business_<VERSION>_<os>_<arch>.tar.gz   (VERSION without the leading `v`)
+#     crm-ai-business_<VERSION>_checksums.txt        (sha256sum format)
+#
+# `{{ .Version }}` is the tag with its `v` stripped, which is exactly what the installer
+# expects. Supported platforms are the ones the installer accepts as well: linux/darwin on
+# amd64/arm64 (S14 makes macOS a real deliverable, not a courtesy build).
+#
+# CGO is off because SQLite is `modernc.org/sqlite` (pure Go): the binaries are static, which
+# is what makes a `cp` into `~/.local/bin` on a clean VPS work. `-s -w` strips symbols; there is
+# no version variable to inject — the binary does not answer `--version` from a linker flag.
+version: 2
+
+project_name: crm-ai-business
+
+builds:
+  - id: crm-ai-business
+    main: ./cmd/server
+    # Explicit, because the archive content and the extracted path are part of the contract:
+    # the installer runs `${INSTALL_DIR}/crm-ai-business` after extracting the tarball.
+    binary: crm-ai-business
+    env:
+      - CGO_ENABLED=0
+    ldflags:
+      - -s -w
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    # <PROJECT>_<VERSION>_<OS>_<ARCH> — the installer's ASSET_NAME, verbatim.
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  # <PROJECT>_<VERSION>_checksums.txt — the installer's CHECKSUMS_NAME, verbatim. The default
+  # `sha256sum` output shape (`<hex>  <file name>`) is what `sha256sum -c` / `shasum -a 256 -c`
+  # read, and it is what install.sh parses, so the algorithm and the template are both contract.
+  name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"
+  algorithm: sha256
+
+release:
+  # A tag carrying a pre-release suffix (v1.0.0-rc.1, the tag T11's smoke runs against) must
+  # publish as a GitHub pre-release instead of as a stable release.
+  prerelease: auto

@@ -1,0 +1,99 @@
+# release — publishes the GoReleaser artifacts the installer downloads (F6, S8/S15).
+#
+# Triggered ONLY by a pushed `v*` tag. Publishing is an owner decision (the tag is the
+# decision), so nothing here runs on `main`, on a branch, or on a pull request.
+#
+# The asset/layout contract is not defined here: `.goreleaser.yml` names the artifacts and
+# `scripts/install.sh` builds its download URLs from the same names
+# (`crm-ai-business_<VERSION>_<os>_<arch>.tar.gz` + `crm-ai-business_<VERSION>_checksums.txt`
+# under .../releases/download/v<VERSION>). A rename in either file breaks the other, and the
+# installer fails closed on a checksum it cannot find.
+#
+# The build order is the point of this workflow:
+#
+#   1. the panel bundle is built and copied INTO the Go tree (internal/webassets) before any
+#      Go command runs, because `//go:embed all:webdist` would otherwise embed only the
+#      versioned `.gitkeep` — the release would ship a binary WITHOUT the panel and every
+#      check here would still be green. This is the silent failure the order prevents;
+#   2. `go vet` + `go test -race` gate the SUITE, before anything is published;
+#   3. `goreleaser check` validates the config, and only then does the release publish.
+#
+# Action pins: `actions/checkout` and `actions/setup-go` are the SHAs already in use in
+# `ci.yml`. `goreleaser/goreleaser-action` v7.3.0 is pinned by the commit SHA of that tag
+# (resolved read-only with `git ls-remote --tags`), and the goreleaser version is pinned
+# explicitly to the one the config was validated with — a floating goreleaser would make the
+# published asset names depend on what the runner happened to download.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+# A tag build must never be cancelled by a later one: two releases publishing into the same
+# tag is a broken release, and a half-published release is worse than a slow one.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      # fetch-depth: 0 — goreleaser derives the version from the tag and the changelog from
+      # the git history; a shallow clone gives it neither.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The SAME asset wiring as ci.yml: pnpm at the exact version the committed lockfile was
+      # generated with, `--frozen-lockfile` so package.json and web/pnpm-lock.yaml must agree,
+      # and the build allowlist (esbuild, sharp) coming from the COMMITTED
+      # web/pnpm-workspace.yaml — never from a --allow-build flag that would hide the drift.
+      #
+      # `cp` does not remove what an earlier build left, and TWO CSS bundles make the panel
+      # refuse to start (internal/webassets/embed.go). The tree is emptied first, keeping the
+      # versioned placeholder that lets a fresh clone compile before any build.
+      - name: web build (pnpm, frozen lockfile)
+        run: |
+          npm i -g pnpm@12.26.0
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+          find internal/webassets/webdist -mindepth 1 ! -name .gitkeep -delete
+          cp -r web/dist/. internal/webassets/webdist/
+
+      # The suite gate the owner asked for, BEFORE publishing: a tag that lands on a broken
+      # commit must fail here instead of producing a release nobody can install.
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race ./...
+
+      - name: goreleaser check
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.20.6
+          args: check
+
+      # `--clean` wipes a previous `dist/` so a re-run cannot publish a stale asset next to a
+      # fresh one. `GITHUB_TOKEN` is the workflow token (`contents: write` above) — no PAT.
+      - name: goreleaser release
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.20.6
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

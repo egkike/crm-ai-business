@@ -2,6 +2,9 @@
 /crm-ai-business
 cmd/server/crm-ai-business
 
+# GoReleaser output (`.goreleaser.yml` writes the release tree here on --snapshot runs)
+/dist/
+
 # Test coverage
 coverage.out
 coverage.html
