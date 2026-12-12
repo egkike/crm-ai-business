@@ -150,10 +150,10 @@
 > `--download-timeout` se saltea con un valor mayor al rango del shell; fix en el unit que toque el
 > installer). Las otras 45 son del barrido post-F6, de la Migración 13 o de decisiones de producto,
 > todas formas admitidas. Conteos recontados por fila y confirmados por `verify-backlog.sh`:
-> `Abiertos 47`, `Aceptados 49`, `Cerrados 263 = 252 Fixed + 11 Obsolete`.
+> `Abiertos 46`, `Aceptados 49`, `Cerrados 265 = 254 Fixed + 11 Obsolete`.
 
 
-## Abiertos (47)
+## Abiertos (46)
 
 
 
@@ -197,7 +197,6 @@
 | R4-001 (review-af9acf0e24312ecb) | El documento de áreas lee y renderiza TODAS las áreas con sus miembros y, para el Owner, dos formularios por fila: nada acota el tamaño de la lista ni la pagina, así que el costo de lectura y el tamaño de la respuesta crecen con la cantidad de áreas en cada carga y otra vez en cada acción rechazada que re-renderiza | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **La unidad que pagine una lista de settings** (hoy áreas y staff; un negocio chico tiene un puñado). Fix anotado: un tope con paginación como la del board, o un techo declarado y medido |
 | R1-detail-visibility-window-500 (verificador S4) | En una ventana de falla del almacén, `renderTicket` lee el detalle primero y las áreas después: un ticket VISIBLE responde 500 mientras uno invisible o inexistente responde 200 con la sentencia (la lectura de áreas se saltea en el retorno temprano). Durante esa ventana, probar ids revela existencia y visibilidad (no datos). La alternativa mostraría «sin área» en un ticket visible, que es un dato falso, y el 500 sigue la regla S-C2 | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **Unidad que audite la indistinguibilidad del detalle**. Fix anotado: leer las áreas antes del detalle, o renderizar el 500 después de resolver la visibilidad |
 | R3-003 (review-dba424551b9930f6) | `workflowFormAction` sólo consume la forma de dos campos (`accion` + `fila`) para las dos acciones de quitar; un `agregar_estado` o un `guardar` que traigan `fila` la ignoran en silencio. Hoy es inocuo, pero la asimetría del contrato se lee mal cuando las dos formas se documentan como una sola | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **Unidad que toque `internal/web/workflows.go`**. Fix anotado: una sola función que rechace (o documente explícitamente) `fila` en las acciones que no la usan |
-| R3-panel-body-size-unbounded (verificador S3b) | El tope del editor limita el NÚMERO de filas, no el tamaño de cada celda; el eco está acotado por el cuerpo que el cliente envía y por el `ReadTimeout` del panel (`cmd/server/main.go:735-744`), no por un límite explícito. Con el panel en loopback es suficiente | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **La unidad que exponga el panel detrás de un gateway o proxy** (hoy no aplica). Fix anotado: `http.MaxBytesReader` en el mux del panel |
 | R3-board-assignee-shows-uuid (review T4) | Las celdas de asignado del board muestran el UUID crudo de la cuenta (`sin asignar` / `vos` / `<uuid>`) porque no existe ninguna lectura de cuentas interna antes de T6: se reusó `AccountEligibility`, que responde existencia+rol+activo por id, para resolver la identidad del request | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216) — T6 cerró sin pagarlo: al abrir settings de staff, una lectura de cuentas para nombres a mostrar, y mover ahí la resolución de identidad del panel (hoy `BoardDependencies.Accounts` es un préstamo de la lectura de asignación) |
 | R3-001 (review-8e517be1e68f32ee) | `TestTakeTicketHasExactlyOneWinner` corre dos transacciones concurrentes sobre SQLite y hace `t.Fatalf` ante cualquier `result.err`; dos `BEGIN` diferidos contendiendo por la misma fila pueden devolver `SQLITE_BUSY` en un runner cargado, así que el pin de concurrencia puede fallar como **error** en vez de resolverse en ganador/perdedor, y un flake en un invariante de concurrencia enseña a ignorar el rojo | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216) — T4 cerró la fase sin endurecerlo. Fix anotado: tratar `SQLITE_BUSY` como un resultado posible del contendiente (reintento explícito o aserción de «uno gana, el otro reintenta»), no como `Fatal` |
 | dashboard-zone-read-semantic-passthrough (review-5df566633447a73a, R3-dash-zone-read) | `businessZone` envuelve un fallo de lectura del perfil con `dashboardStoreError`, que deja pasar desnudo un `*domain.SemanticError`: si el adaptador de huso alguna vez devolviera uno, se leería como rechazo de negocio. Es la regla de la capa, así que es un matiz y no un defecto | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **La unidad que haga devolver un semántico al adaptador de huso**, si eso pasa: hoy el test sólo pina el camino de error genérico |
@@ -275,9 +274,9 @@
 | R1-unit-template-copy (review-67df0536dbc77f70) | La plantilla versionada se **copió dentro** del script en vez de generarse desde ella | **Aceptado por diseño** — la copia es el contrato: lo que se instala sale del texto que el test diffea contra el archivo versionado, así que la duplicación está pineada y no puede derivar en silencio. Generar el heredoc desde el repo en tiempo de build exigiría un paso de build del installer que hoy no existe y rompería la propiedad de «un archivo que se descarga y se corre» |
 | R2-dup-service-gate (review-67df0536dbc77f70) | La compuerta del servicio aparece dos veces: el camino real (`install_service` y el instalador por plataforma) y el plan de `--dry-run` (`report_service_dry_run`) repiten las mismas condiciones y rótulos de estado | **Aceptado por diseño** — el dry-run no puede llamar al camino real ni con una bandera: cualquier rama de escritura que sobreviviera a la bandera sería un dry-run capaz de escribir, que es el defecto que el modo existe para no tener. La duplicación queda acotada a condiciones de una línea y rótulos, y los casos de dry-run de las dos plataformas pinean que no se escribe ni se invoca nada |
 
-## Cerrados (263)
+## Cerrados (265)
 
-### Fixed (252)
+### Fixed (254)
 
 | ID | Evidencia |
 |---|---|
@@ -536,7 +535,8 @@
 | R3-001 (review-29499277ba9ea71f) | **Fixed (T7, mismo ciclo)** — los tres párrafos de comentario superpuestos del caso del salto de línea se colapsaron en uno, que además nombra el glob real (`<db>*.bak`, no `<db>.bak`) |
 | R3-002 (review-29499277ba9ea71f) | **Fixed (T7, mismo ciclo)** — el sitio de producción de `backups_under_data_dir` declara en un comentario que el contrato es **salida NUL-terminada** y que los consumidores leen con `read -r -d ''`, para que un refactor a una-línea-por-path se detecte en el call site y no sólo en el suite |
 | R3-003 (review-15ebf00d81654095) | **Fixed (unidad de toolchain, 2026-12-12)** — `go.mod:3` declara `go 1.27.5`, el mismo toolchain con el que CI compila el release (`go-version-file: go.mod`, `.github/workflows/ci.yml:39`); el pin dejó de ser una dependencia a vigilar. Issue #249 |
-
+| R3-panel-body-size-unbounded (verificador S3b) | **Fixed (T9, 2026-12-12)** — `internal/web` acota el cuerpo en el único pasadizo que todo request del panel atraviesa (`(*Handler).ServeHTTP`): un `Content-Length` declarado por encima de `MaxPanelBodyBytes` (1 MiB) se rechaza con **413** y la sentencia española del panel **antes de leer un byte**, y cualquier otro cuerpo —chunked o con longitud mentida— queda truncado por `http.MaxBytesReader` (a lo sumo un byte más allá del tope). Los tres casos del contrato y el borde exacto (`>`, no `>=`) están pineados en `internal/web/bodylimit_test.go`. Issue #251 |
+| R3-001 (review-abf22b229ccdb7bb) | **Fixed (T9, 2026-12-12)** — la línea en blanco de más entre la última fila de `Fixed` y el encabezado de `Obsolete`, introducida por la unidad de toolchain, se eliminó en este mismo commit y el ledger volvió a la forma del base. Issue #251 |
 ### Obsolete (11)
 
 | ID | Por qué ya no aplica |

@@ -248,7 +248,7 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   / Tailscale) como opt-in, con sus invariantes (`--allow` de Tailcat, canal privado, panel nunca
   público); absorbe `docs/remote-access-tailcat.md`. · commit: —
 - **T9 · S3** · inline · Tope de body del panel cuando las recetas lo dejan detrás de un proxy:
-  paga `R3-panel-body-size-unbounded` con su test. · commit: —
+  paga `R3-panel-body-size-unbounded` con su test. · commit: `fix(panel): tope explícito de body en el panel`
 - **T10 · S8,S15** · writer · GoReleaser (`.goreleaser.yml`) con checksums SHA256 y workflow de
   release sobre tag. · commit: —
 - **T11 · S8,S14** · writer · Smoke e2e del installer en CI con matriz Linux + macOS: instala,
@@ -471,3 +471,19 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   dependencia a vigilar sino el toolchain verificado. No se toca el comentario de la máquina de
   referencia (`internal/db/volume_test.go:105`) ni el Log L2 de `core-mcp.md`: declaran el entorno
   donde se declaró el techo de performance, no el toolchain vigente.
+- **L20** — T9 (tope de body del panel) entregado: el panel acota el cuerpo en
+  `(*Handler).ServeHTTP` (`internal/web/middleware.go`), el único punto que todo request atraviesa y
+  el que hace cierta la frase «un handler que se acota solo no necesita ayuda del composition
+  root». Un `Content-Length` declarado por encima de `MaxPanelBodyBytes` (1 MiB) se rechaza con
+  **413** y la sentencia española del panel (`h.renderError`, el mismo helper de los otros 4xx)
+  **antes de leer un byte**; cualquier otro cuerpo —chunked, o con la longitud mentida— queda
+  truncado por `http.MaxBytesReader`, a lo sumo un byte más allá del tope. El 413 se decide
+  explícitamente en vez de dejarlo a los efectos de `http.MaxBytesHandler`: así la respuesta no
+  depende de lo que el mux habría hecho con el request. Un `HEAD` queda por encima del tope a
+  propósito — no lleva cuerpo y tiene que responder igual que su `GET`.
+  Paga `R3-panel-body-size-unbounded`, que estaba re-dueñada a `Segundo barrido post-F6` con una
+  condición que la regla 11 prohíbe («la unidad que exponga el panel detrás de un gateway o
+  proxy»); esa condición se cumplió cuando el owner declaró la VM dedicada y el panel detrás de
+  proxy, y el fix anotado era literalmente `http.MaxBytesReader` en el mux. En el mismo commit se
+  registra el advisory `R3-001` (`review-abf22b229ccdb7bb`) del review de #250. Ledger:
+  `Abiertos 46`, `Aceptados 49`, `Cerrados 265 = 254 Fixed + 11 Obsolete`.

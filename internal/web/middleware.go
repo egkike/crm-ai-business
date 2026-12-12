@@ -40,6 +40,25 @@ const (
 	assetsCacheControl = "public, max-age=31536000, immutable"
 )
 
+// MaxPanelBodyBytes is the largest request body the panel accepts, and the panel enforces it
+// itself because nothing below it does.
+//
+// The panel's only previous bound was the listener's ReadTimeout (cmd/server/main.go), a TIME bound:
+// a body that arrives fast enough was read whole however large it was. The remote-access recipes put
+// the panel behind a proxy, and a proxy forwards in one request the body it accepted, so the size
+// bound has to live in the handler. One mebibyte is orders of magnitude above the largest form this
+// panel renders — the workflow editor, whose tables the domain caps — and small enough that one
+// request can never cost the process its memory.
+const MaxPanelBodyBytes = 1 << 20
+
+// msgBodyTooLarge is the Spanish refusal of a declared body over MaxPanelBodyBytes. The number is
+// derived from the constant so the copy cannot advertise a limit the panel no longer enforces.
+var msgBodyTooLarge = fmt.Sprintf(
+	"el formulario es demasiado grande: el panel acepta hasta %d MiB por envío. "+
+		"volvé a enviarlo con menos texto.",
+	MaxPanelBodyBytes>>20,
+)
+
 // sessionState is what a document request resolved about its session.
 type sessionState struct {
 	// Active is true only when the cookie named a session that authenticates as of this
@@ -52,7 +71,8 @@ type sessionState struct {
 }
 
 // ServeHTTP mounts the panel and applies C7's headers to every response, including the
-// refusals, before any handler writes a byte.
+// refusals, before any handler writes a byte — and bounds the request body, which is the one
+// protection no handler and no listener below this layer provides.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	header := w.Header()
 	header.Set("X-Content-Type-Options", "nosniff")
@@ -70,6 +90,27 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveHead(w, r)
 		return
 	}
+
+	// The body cap, decided HERE because this is the only point every panel request passes through
+	// and a handler that bounds itself needs no help from the composition root. Two shapes, in this
+	// order:
+	//
+	//  1. a DECLARED length over the cap is refused before a byte is read. The 413 is chosen here
+	//     instead of left to http.MaxBytesHandler's side effects, so the answer is the same whatever
+	//     the route and whatever the mux would have done with the request.
+	//  2. everything else — a chunked body (no length at all) or one that lies about its length — is
+	//     bounded by http.MaxBytesReader: the read fails at the cap, so the route's existing
+	//     parse-failure path answers it and nothing reads past. MaxBytesReader reads at most ONE byte
+	//     beyond the limit, and only to learn that it went over.
+	//
+	// A HEAD is above this on purpose: it carries no body (serveHead discards it), and it must keep
+	// answering exactly like its GET — a HEAD refused as too large would contradict the document the
+	// GET of the same URL still serves.
+	if r.ContentLength > MaxPanelBodyBytes {
+		h.renderError(w, http.StatusRequestEntityTooLarge, msgBodyTooLarge)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, MaxPanelBodyBytes)
 
 	h.mux.ServeHTTP(w, r)
 }
