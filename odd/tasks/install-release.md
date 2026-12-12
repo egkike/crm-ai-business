@@ -250,7 +250,7 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
 - **T9 · S3** · inline · Tope de body del panel cuando las recetas lo dejan detrás de un proxy:
   paga `R3-panel-body-size-unbounded` con su test. · commit: `fix(panel): tope explícito de body en el panel`
 - **T10 · S8,S15** · writer · GoReleaser (`.goreleaser.yml`) con checksums SHA256 y workflow de
-  release sobre tag. · commit: —
+  release sobre tag. · commit: `feat(release): GoReleaser con checksums SHA256 y workflow de release`
 - **T11 · S8,S14** · writer · Smoke e2e del installer en CI con matriz Linux + macOS: instala,
   arranca el servicio, responde el panel, desinstala limpio. · commit: —
 - **T12 · S6,S11,S12** · writer · `docs/installation.md` end-to-end (VPS limpia → demo, < 30 min),
@@ -542,3 +542,20 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   Tailcat los pasos son los tres `### Paso N` y el «cuándo» es `### Qué es y por qué esta receta`,
   nombres conservados del documento absorbido para no perder su trazabilidad. Fences balanceados,
   sólo placeholders, sin IPs reales ni puertos efímeros, y el scan de identificadores en verde.
+- **L24** — T10 (release) entregado: `.goreleaser.yml` (schema v2) y `.github/workflows/release.yml`
+  disparado por tag `v*`, más `/dist/` en `.gitignore`. El nombre de los assets **no es una
+  elección**: reproduce `ASSET_NAME`/`CHECKSUMS_NAME`/`RELEASE_BASE_URL` de `scripts/install.sh:445-449`
+  y las cuatro plataformas de `:125`, y el encabezado del config lo dice para que un rename futuro
+  se lea como ruptura de contrato. El workflow replica el cableado `web → webdist` de
+  `ci.yml:74-89` **antes** de compilar —saltearlo publicaría un binario sin panel y todos los
+  checks quedarían verdes— y corre `go vet` + `go test -race` antes de publicar, por decisión del
+  owner.
+  **Verificación real**: `goreleaser check` limpio y un `--snapshot` con `GORELEASER_CURRENT_TAG=v9.9.9`
+  que produjo los cuatro archives y el checksums; `sha256sum -c` validó los cuatro, y el binario
+  extraído del `linux/amd64` tiene el panel adentro (`/login` ×7 y los `webdist/*` embebidos).
+  **Corrección de mi expectativa, no del config**: `--snapshot` sustituye `.Version` por
+  `<ver>-SNAPSHOT-<sha>`, así que un snapshot **no puede** llamarse `crm-ai-business_9.9.9_*`; los
+  templates renderizaron bien y en el release `.Version` es el tag sin `v`. No se agregó
+  `snapshot.version_template` a propósito: hacer que un artefacto de prueba sea indistinguible de
+  uno publicado es un riesgo de silencio, no una mejora.
+  **Slice**: dos archivos nuevos y tres líneas de `.gitignore` en un commit.
