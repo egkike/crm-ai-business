@@ -150,10 +150,10 @@
 > `--download-timeout` se saltea con un valor mayor al rango del shell; fix en el unit que toque el
 > installer). Las otras 45 son del barrido post-F6, de la Migración 13 o de decisiones de producto,
 > todas formas admitidas. Conteos recontados por fila y confirmados por `verify-backlog.sh`:
-> `Abiertos 46`, `Aceptados 49`, `Cerrados 265 = 254 Fixed + 11 Obsolete`.
+> `Abiertos 48`, `Aceptados 52`, `Cerrados 265 = 254 Fixed + 11 Obsolete`.
 
 
-## Abiertos (46)
+## Abiertos (48)
 
 
 
@@ -216,9 +216,11 @@
 
 | R3-timeout-overflow (review-5dcbced921c9f549) | **F6** — `--download-timeout` acepta un valor numérico mayor que el rango entero del shell: la comparación `[ "$2" -le 0 ]` falla y el guard se saltea, así que el valor gigante pasa a `curl --max-time`. Es cosmético (ningún operador escribe 20 dígitos) pero el guard está para rechazar, no para fallar de costado. Fix: validar por forma (sólo dígitos) y con un techo explícito antes de comparar, en el mismo unit que toque T1 |
 | R4-002 (review-5dcbced921c9f549) | **F6** — el techo por intento subió a 900 s y hay hasta 4 intentos por archivo, así que un host colgado puede stallar una descarga hasta 3600 s (dos archivos ⇒ ~2 h de peor caso). Sigue siendo mejor que la línea base —que no tenía techo alguno y colgaba para siempre—, pero el peor caso y el comando para bajarlo (`--download-timeout`) deben estar declarados en la documentación de instalación (T12), no descubiertos por el operador |
+| R3-mcp-body-cap-inherited (revisión del transporte MCP, 2026-12-12) | El tope de body de `/mcp` existe pero es **heredado**: `StreamableHTTPOptions.MaxRequestBodyBytes` queda en 0 y el constructor lo normaliza a `DefaultMaxRequestBodyBytes` (4 MiB — `go-sdk/mcp/streamable.go:277,299-301`). Nuestras options (`internal/mcp/handler.go:273-279`) sólo pasan `Stateless` y `JSONResponse`, y ningún test afirma el 413, así que un minor del SDK puede mover la superficie expuesta sin un commit nuestro | **F6** — paga T14 |
+| R3-mcp-no-time-bounds (revisión del transporte MCP, 2026-12-12) | El server MCP no fija cotas de tiempo: `newServer` (`cmd/server/main.go:857-863`) sólo pone `ReadHeaderTimeout` de 5 s, mientras el panel fija `ReadTimeout` 10 s, `WriteTimeout` 30 s e `IdleTimeout` 120 s (`:896-901`). Detrás de un proxy (T8) un cliente que envía el cuerpo de a poco sobre `/mcp` no tiene más techo que el del proxy | **F6** — paga T14 |
 
 
-## Aceptados (49)
+## Aceptados (52)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
@@ -273,6 +275,9 @@
 | R2-dup-unit-template (review-67df0536dbc77f70) | El texto de la unidad vive dos veces: `scripts/crm-ai-business.service` y el heredoc de `render_unit` (y T3 repite el patrón con `scripts/crm-ai-business.plist` y `render_plist`) | **Aceptado por diseño** — `install.sh` se descarga y se corre solo, así que no puede leer el repositorio, que es la misma razón por la que `sha256_of` está duplicado. El control es un caso por plantilla (`unit_matches_the_versioned_template`, `launchd_plist_matches_the_versioned_template`) que diffea los bytes y falla si la copia inline deriva. Unificar exigiría publicar un segundo archivo junto al installer |
 | R1-unit-template-copy (review-67df0536dbc77f70) | La plantilla versionada se **copió dentro** del script en vez de generarse desde ella | **Aceptado por diseño** — la copia es el contrato: lo que se instala sale del texto que el test diffea contra el archivo versionado, así que la duplicación está pineada y no puede derivar en silencio. Generar el heredoc desde el repo en tiempo de build exigiría un paso de build del installer que hoy no existe y rompería la propiedad de «un archivo que se descarga y se corre» |
 | R2-dup-service-gate (review-67df0536dbc77f70) | La compuerta del servicio aparece dos veces: el camino real (`install_service` y el instalador por plataforma) y el plan de `--dry-run` (`report_service_dry_run`) repiten las mismas condiciones y rótulos de estado | **Aceptado por diseño** — el dry-run no puede llamar al camino real ni con una bandera: cualquier rama de escritura que sobreviviera a la bandera sería un dry-run capaz de escribir, que es el defecto que el modo existe para no tener. La duplicación queda acotada a condiciones de una línea y rótulos, y los casos de dry-run de las dos plataformas pinean que no se escribe ni se invoca nada |
+| R3-body-cap-early-return-order (review-6bf79fb09931aa1c) | El tope del panel se instala después del alias de `HEAD`, así que un pedido que ese camino responda antes nunca queda acotado | **Aceptado por escrito** (política S1 opción c): el único early-return previo es el alias de `HEAD` (`internal/web/middleware.go:90-93`), que por definición no lleva cuerpo y tiene que responder igual que su `GET`; acotarlo lo haría contradecir al documento que el mismo URL sirve por GET. Se revisa sólo si un camino previo nuevo pudiera atender un request con cuerpo |
+| R3-body-cap-non-form-routes (review-6bf79fb09931aa1c) | El caso 2 del contrato —el cuerpo truncado que emerge como el 403 de parseo existente— sólo está probado en la ruta de formulario de workflows, que pasa por `ParseForm` | **Refutado hoy, registrado como guarda**: el único `r.Body` del panel no-test es la propia línea que instala `MaxBytesReader` (`internal/web/middleware.go:113`); todas las rutas leen por `ParseForm`. Una ruta futura que lea el cuerpo directo tiene que extender `bodylimit_test.go` con su caso |
+| R3-sdk-meta-protocol-32022 (issue #253) | Con v1.9.1 el handler responde `-32022 CodeUnsupportedProtocolVersion` en vez del 400 en texto plano cuando el request trae `_meta.protocolVersion` de una versión desconocida, y ninguna prueba cubre esa forma | **Aceptado por escrito**: el 400 en texto plano sigue intacto para lo que el producto recibe (`internal/mcp/handler_test.go:155-190` verde sin cambios), porque la rama `-32022` está gateada por `_meta.protocolVersion`, que ninguna request nuestra lleva; si un cliente futuro la manda, `-32022` es la respuesta correcta de la spec (el cliente renegocia hacia abajo). Se revisa si aparece un cliente que mande `_meta` |
 
 ## Cerrados (265)
 

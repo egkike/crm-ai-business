@@ -259,6 +259,11 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
 - **T13 · S9** · inline · Barrido de cierre de fase (regla 11): cada fila con dueño `F6` pagada o
   re-dueñada con la razón escrita; `verify-backlog.sh` y su self-test verdes; DoD de S9 corrido
   sobre el binario único. · commit: —
+- **T14 · S3** · inline · Límites del transporte MCP, **antes de T8**: `MaxRequestBodyBytes`
+  explícito y pineado por test (hoy el tope de 4 MiB es un default heredado del SDK, no una
+  decisión nuestra), y cotas de tiempo en `newServer` (`ReadTimeout` + `IdleTimeout`, con
+  `WriteTimeout` decidido y documentado en vez de copiado a ciegas). Paga `R3-mcp-body-cap-inherited`
+  y `R3-mcp-no-time-bounds`. · commit: —
 
 ## Deuda del backlog en esta fase
 
@@ -487,3 +492,19 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   proxy, y el fix anotado era literalmente `http.MaxBytesReader` en el mux. En el mismo commit se
   registra el advisory `R3-001` (`review-abf22b229ccdb7bb`) del review de #250. Ledger:
   `Abiertos 46`, `Aceptados 49`, `Cerrados 265 = 254 Fixed + 11 Obsolete`.
+- **L21** — Unidad de deps (issue #253): `go-sdk` v1.7.0 → v1.9.1, y **cero cambios de código o de
+  tests**. `go build` compiló sin tocar nada y el suite entero quedó verde (2583 aserciones, 0
+  fallas, 0 skips): no hubo una sola aserción que mover. Los tres cambios de contrato que las notas
+  de release anunciaban quedaron inertes por construcción, cada uno con su razón **medida**: el
+  `-32603` para errores sin código no aplica porque `internal/mcp/errors.go:115` lo fija él mismo;
+  el `StructuredContent` en `json.Number` no es observable porque toda deserialización de los tests
+  va a structs tipados; y el `-32022` del handler está gateado por `_meta.protocolVersion`, que
+  ninguna request del producto lleva — el 400 en texto plano sigue verde sin cambios
+  (`internal/mcp/handler_test.go:155-190`). `go.sum` cambió sólo el par de hashes del SDK, y el
+  hash de `v1.9.1/go.mod` es idéntico al de `v1.7.0/go.mod`: los requisitos propios del SDK no se
+  movieron, así que no arrastró ningún indirecto.
+  **Decisión del owner en el mismo ciclo**: nace **T14 · límites del transporte MCP**, antes de T8,
+  con el tope explícito y pineado más cotas de tiempo en `newServer`. La corrección de un informe
+  previo quedó registrada en la fila correspondiente: el SDK **sí** acota `/mcp` desde v1.7.0
+  (4 MiB por defecto); lo que falta no es el tope sino su autoría y sus cotas de tiempo. Ledger:
+  `Abiertos 48`, `Aceptados 52`, `Cerrados 265 = 254 Fixed + 11 Obsolete`.

@@ -3,7 +3,7 @@ module github.com/egkike/crm-ai-business
 go 1.27.5
 
 require (
-	github.com/modelcontextprotocol/go-sdk v1.7.0
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/crypto v0.59.0
 	modernc.org/sqlite v1.58.0
 )
