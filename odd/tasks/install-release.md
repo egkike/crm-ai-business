@@ -462,3 +462,12 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   y este log juntos), el mismo orden de magnitud que T3 (~1.350) y bien por debajo del presupuesto
   de lens del nativo (~3.2k). Se entrega como un PR único: partir el suite del script que prueba
   dejaría dos candidatas que no se sostienen solas.
+- **L19** — Unidad de toolchain (issue #249, antes de T10): `go.mod:3` pasa de `go 1.27.4` a `go
+  1.27.5`. La razón no es cosmética: `.github/workflows/ci.yml:39` usa `go-version-file: go.mod`,
+  así que el mínimo declarado **es** el toolchain con el que se compila el binario publicado — con
+  1.27.4 el RC y el `1.0.0` habrían salido de una versión donde nada se midió. Costo declarado y
+  aceptado: quien compile desde fuentes necesita 1.27.5. En la misma unidad se cierra `R3-003`
+  (`review-15ebf00d81654095`, que estaba en `## Aceptados` como *Monitor*): el pin ya no es una
+  dependencia a vigilar sino el toolchain verificado. No se toca el comentario de la máquina de
+  referencia (`internal/db/volume_test.go:105`) ni el Log L2 de `core-mcp.md`: declaran el entorno
+  donde se declaró el techo de performance, no el toolchain vigente.
