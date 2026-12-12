@@ -150,7 +150,7 @@
 > `--download-timeout` se saltea con un valor mayor al rango del shell; fix en el unit que toque el
 > installer). Las otras 45 son del barrido post-F6, de la Migración 13 o de decisiones de producto,
 > todas formas admitidas. Conteos recontados por fila y confirmados por `verify-backlog.sh`:
-> `Abiertos 47`, `Aceptados 50`, `Cerrados 262 = 251 Fixed + 11 Obsolete`.
+> `Abiertos 47`, `Aceptados 49`, `Cerrados 263 = 252 Fixed + 11 Obsolete`.
 
 
 ## Abiertos (47)
@@ -219,7 +219,7 @@
 | R4-002 (review-5dcbced921c9f549) | **F6** — el techo por intento subió a 900 s y hay hasta 4 intentos por archivo, así que un host colgado puede stallar una descarga hasta 3600 s (dos archivos ⇒ ~2 h de peor caso). Sigue siendo mejor que la línea base —que no tenía techo alguno y colgaba para siempre—, pero el peor caso y el comando para bajarlo (`--download-timeout`) deben estar declarados en la documentación de instalación (T12), no descubiertos por el operador |
 
 
-## Aceptados (50)
+## Aceptados (49)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
@@ -238,7 +238,6 @@
 | R3-006 (review-98a3c461c83bcf31) | El literal del CSP está duplicado entre la constante y la matriz de tests | **Aceptada**: asertar el literal que recibe el navegador es lo que evita un test auto-referencial que pasaría con una errata en la cabecera |
 | NFD-gate-key (verificador S-B) | Una grafía Unicode no canónica (NFD) de una dirección que existe crea una fila propia en `login_attempts`: la clave del gate pliega con `strings.ToLower` de Go (Unicode, sin normalizar NFC/NFD) mientras `accounts` matchea con `lower()` de SQLite (ASCII). Medido: cuatro grafías de la misma cuenta dieron una sola fila; la NFD dio una segunda | **Aceptada** — inerte para fuerza bruta (la resolución falla antes de argon2) y acotada por el CHECK de 320, misma familia que la tolerancia ya declarada en L13/L14. Se revisa si el panel se expone más allá de loopback con varias cuentas |
 | R1-port-range (review-15ebf00d81654095) | `resolvePort` accepts ports < 1024 | **No action** — loopback dev skeleton; acceptable, revisit if the listener ever binds non-loopback |
-| R3-003 (review-15ebf00d81654095) | `go.mod` pins go 1.27.4 (fine-grained) — CI toolchain resolution dependency | **Monitor** — first CI run green (run 45884152670); no action |
 | R1-001 (review-10f6baa897a67c71) | pr-gate.yml: non-numeric guard now exit 1 — fail-closed accepted, spurious red at worst | **No action** — accepted design (sweep review) |
 | R1-002 (review-10f6baa897a67c71) | pr-gate.yml: issue_labels still swallows gh stderr; improved message mitigates | **No action** — message is honest and actionable |
 | R2-sleep-constant (review-10f6baa897a67c71) | pr-gate.yml: bare 5s literal in the backoff | **No action** — surrounding comment explains the intent |
@@ -276,9 +275,9 @@
 | R1-unit-template-copy (review-67df0536dbc77f70) | La plantilla versionada se **copió dentro** del script en vez de generarse desde ella | **Aceptado por diseño** — la copia es el contrato: lo que se instala sale del texto que el test diffea contra el archivo versionado, así que la duplicación está pineada y no puede derivar en silencio. Generar el heredoc desde el repo en tiempo de build exigiría un paso de build del installer que hoy no existe y rompería la propiedad de «un archivo que se descarga y se corre» |
 | R2-dup-service-gate (review-67df0536dbc77f70) | La compuerta del servicio aparece dos veces: el camino real (`install_service` y el instalador por plataforma) y el plan de `--dry-run` (`report_service_dry_run`) repiten las mismas condiciones y rótulos de estado | **Aceptado por diseño** — el dry-run no puede llamar al camino real ni con una bandera: cualquier rama de escritura que sobreviviera a la bandera sería un dry-run capaz de escribir, que es el defecto que el modo existe para no tener. La duplicación queda acotada a condiciones de una línea y rótulos, y los casos de dry-run de las dos plataformas pinean que no se escribe ni se invoca nada |
 
-## Cerrados (262)
+## Cerrados (263)
 
-### Fixed (251)
+### Fixed (252)
 
 | ID | Evidencia |
 |---|---|
@@ -536,6 +535,8 @@
 | R3-lingernotretried-on-all-paths-untested (review-1b1660111d770607) | **Fixed (T7, mismo ciclo)** — el reintento de linger queda afirmado también en la rama de **upgrade con restart** (`upgrade_restarts_the_service`) además de la de servicio parado, así que borrar el `enable_linger` de una rama ya no pasa el suite |
 | R3-001 (review-29499277ba9ea71f) | **Fixed (T7, mismo ciclo)** — los tres párrafos de comentario superpuestos del caso del salto de línea se colapsaron en uno, que además nombra el glob real (`<db>*.bak`, no `<db>.bak`) |
 | R3-002 (review-29499277ba9ea71f) | **Fixed (T7, mismo ciclo)** — el sitio de producción de `backups_under_data_dir` declara en un comentario que el contrato es **salida NUL-terminada** y que los consumidores leen con `read -r -d ''`, para que un refactor a una-línea-por-path se detecte en el call site y no sólo en el suite |
+| R3-003 (review-15ebf00d81654095) | **Fixed (unidad de toolchain, 2026-12-12)** — `go.mod:3` declara `go 1.27.5`, el mismo toolchain con el que CI compila el release (`go-version-file: go.mod`, `.github/workflows/ci.yml:39`); el pin dejó de ser una dependencia a vigilar. Issue #249 |
+
 ### Obsolete (11)
 
 | ID | Por qué ya no aplica |
