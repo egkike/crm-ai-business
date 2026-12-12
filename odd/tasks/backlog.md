@@ -150,7 +150,7 @@
 > `--download-timeout` se saltea con un valor mayor al rango del shell; fix en el unit que toque el
 > installer). Las otras 45 son del barrido post-F6, de la Migración 13 o de decisiones de producto,
 > todas formas admitidas. Conteos recontados por fila y confirmados por `verify-backlog.sh`:
-> `Abiertos 46`, `Aceptados 52`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
+> `Abiertos 46`, `Aceptados 55`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
 
 
 ## Abiertos (46)
@@ -218,7 +218,7 @@
 | R4-002 (review-5dcbced921c9f549) | **F6** — el techo por intento subió a 900 s y hay hasta 4 intentos por archivo, así que un host colgado puede stallar una descarga hasta 3600 s (dos archivos ⇒ ~2 h de peor caso). Sigue siendo mejor que la línea base —que no tenía techo alguno y colgaba para siempre—, pero el peor caso y el comando para bajarlo (`--download-timeout`) deben estar declarados en la documentación de instalación (T12), no descubiertos por el operador |
 
 
-## Aceptados (52)
+## Aceptados (55)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
@@ -276,6 +276,9 @@
 | R3-body-cap-early-return-order (review-6bf79fb09931aa1c) | El tope del panel se instala después del alias de `HEAD`, así que un pedido que ese camino responda antes nunca queda acotado | **Aceptado por escrito** (política S1 opción c): el único early-return previo es el alias de `HEAD` (`internal/web/middleware.go:90-93`), que por definición no lleva cuerpo y tiene que responder igual que su `GET`; acotarlo lo haría contradecir al documento que el mismo URL sirve por GET. Se revisa sólo si un camino previo nuevo pudiera atender un request con cuerpo |
 | R3-body-cap-non-form-routes (review-6bf79fb09931aa1c) | El caso 2 del contrato —el cuerpo truncado que emerge como el 403 de parseo existente— sólo está probado en la ruta de formulario de workflows, que pasa por `ParseForm` | **Refutado hoy, registrado como guarda**: el único `r.Body` del panel no-test es la propia línea que instala `MaxBytesReader` (`internal/web/middleware.go:113`); todas las rutas leen por `ParseForm`. Una ruta futura que lea el cuerpo directo tiene que extender `bodylimit_test.go` con su caso |
 | R3-sdk-meta-protocol-32022 (issue #253) | Con v1.9.1 el handler responde `-32022 CodeUnsupportedProtocolVersion` en vez del 400 en texto plano cuando el request trae `_meta.protocolVersion` de una versión desconocida, y ninguna prueba cubre esa forma | **Aceptado por escrito**: el 400 en texto plano sigue intacto para lo que el producto recibe (`internal/mcp/handler_test.go:155-190` verde sin cambios), porque la rama `-32022` está gateada por `_meta.protocolVersion`, que ninguna request nuestra lleva; si un cliente futuro la manda, `-32022` es la respuesta correcta de la spec (el cliente renegocia hacia abajo). Se revisa si aparece un cliente que mande `_meta` |
+| R3-001 (review-b0d2454290f7166b) | El test del 413 no distingue un rechazo por `Content-Length` declarado de un truncado de cuerpo en stream, así que no prueba por sí solo cuál de los dos caminos frenó el request | **Aceptado por escrito**: el contrato que la unidad promete es el observable —**413**, ninguna tool ejecutada, ningún `result`— y eso queda cubierto. El SDK envuelve `req.Body` con `MaxBytesReader` en las dos formas (`go-sdk/mcp/streamable.go:383`), así que el camino declarado es sólo un atajo. Guarda anotada: si el SDK dejara de envolver el body en stream, ese test no lo notaría — se revisa al subir de minor |
+| R3-002 (review-b0d2454290f7166b) | El `ReadTimeout` de 30 s es un techo que la línea base no tenía: un cliente que envía 2 MiB de a poco podía tardar más y ahora falla | **Aceptado por diseño**: es exactamente lo que la unidad buscaba —antes no había cota alguna— y el cuerpo está acotado a 4 MiB, así que 30 s es holgado. Se revisa si un cliente legítimo aparece fallando por tiempo |
+| R3-003 (review-b0d2454290f7166b) | El test del `-32022` pinea detalles internos del SDK (el mensaje y la forma de `data`), así que un reformateo del upstream lo rompería aunque el contrato se mantenga | **Aceptado por escrito**: que falle ruidosamente cuando el SDK cambia la forma de una respuesta que documentamos es el comportamiento deseable. El test deja escrito contra qué versión está pineado (v1.9.1) y qué implica actualizarlo |
 
 ## Cerrados (268)
 

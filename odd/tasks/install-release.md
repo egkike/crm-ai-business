@@ -246,7 +246,7 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   dos plataformas**.
 - **T8 · S3,S6** · writer · Recetas de acceso remoto consolidadas (túnel SSH / Tailcat / Caddy+HTTPS
   / Tailscale) como opt-in, con sus invariantes (`--allow` de Tailcat, canal privado, panel nunca
-  público); absorbe `docs/remote-access-tailcat.md`. · commit: —
+  público); absorbe `docs/remote-access-tailcat.md`. · commit: `docs(install): recetas de acceso remoto consolidadas y opt-in`
 - **T9 · S3** · inline · Tope de body del panel cuando las recetas lo dejan detrás de un proxy:
   paga `R3-panel-body-size-unbounded` con su test. · commit: `fix(panel): tope explícito de body en el panel`
 - **T10 · S8,S15** · writer · GoReleaser (`.goreleaser.yml`) con checksums SHA256 y workflow de
@@ -522,3 +522,23 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   antes de despachar, en texto plano), y una `_meta` sin los headers que la acompañan responde
   `-32020 CodeHeaderMismatch`. Ledger: `Abiertos 46`, `Aceptados 52`,
   `Cerrados 268 = 257 Fixed + 11 Obsolete`.
+- **L23** — T8 (recetas de acceso remoto) entregado como **documentación con prerequisitos
+  medidos**, a decisión del owner. El documento canónico es `docs/remote-access.md` (cuatro recetas
+  más Funnel declarado *no recomendado*) y absorbe y elimina `docs/remote-access-tailcat.md`. La
+  verificación de punta a punta **no se hizo, y el documento lo dice receta por receta**: el túnel
+  SSH choca con `AllowTcpForwarding no` (medido: *administratively prohibited*), Tailscale Serve con
+  `Serve` no habilitado en el tailnet más `Access denied: serve config denied` —con sus dos remedios
+  en el mensaje—, y Caddy ni está instalado. Lo que sí quedó medido y escrito: las dos formas de
+  falla de `serve` (incluido que **cuelga** en vez de fallar cuando Serve está deshabilitado), el
+  listener efímero de `tailscaled` en la IP del tailnet que un lector puede confundir con el panel
+  —un falso positivo que cometí y que el documento ahora evita— y la regla de verificar por puerto y
+  proceso en vez de por ausencia de listeners. Se corrige en el mismo commit la cita colgada que el
+  borrado dejaba en `odd/tasks/internal-panel.md`. Ledger: `Abiertos 46`, `Aceptados 55`,
+  `Cerrados 268 = 257 Fixed + 11 Obsolete`, con los tres advisories del review de T14 pagados acá.
+  **Slice**: 718 líneas autoradas en un commit, por encima del presupuesto de ~400, porque un
+  documento canónico no se parte a la mitad sin dejar media receta; se entrega como un PR único.
+  **Readback estructural** (assess `passive` / `non_executable_only`: el readback del padre es la
+  verificación completa): las cuatro recetas tienen invariantes, verificación y reversión; en la de
+  Tailcat los pasos son los tres `### Paso N` y el «cuándo» es `### Qué es y por qué esta receta`,
+  nombres conservados del documento absorbido para no perder su trazabilidad. Fences balanceados,
+  sólo placeholders, sin IPs reales ni puertos efímeros, y el scan de identificadores en verde.

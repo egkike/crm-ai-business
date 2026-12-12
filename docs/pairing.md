@@ -538,6 +538,12 @@ La allowlist **no es un estado que se gana una vez**. Volvé a correr §6.2, §6
 Un `hermes tools list --platform <plataforma>` que volvió a mostrar `terminal`, o un plugin
 habilitado que no estaba, es la señal de que el límite se abrió sin que nadie lo decidiera.
 
+> **El límite del runtime no es el único control del canal.** La allowlist acota lo que Hermes
+> puede ejecutar; la otra mitad es que el panel **nunca** quede en un puerto público. Las recetas
+> opt-in para llegar al panel desde afuera —túnel SSH, Tailcat, Caddy+HTTPS, Tailscale—, con sus
+> invariantes, su verificación y su reversión, están en
+> [`docs/remote-access.md`](remote-access.md).
+
 ## 7. Checklist mínimo antes de dar el canal a clientes
 
 - [ ] `/healthz` responde 200 y `GET /mcp` responde 405 (el endpoint es POST-only).
