@@ -1,0 +1,148 @@
+# smoke-installer — end-to-end smoke of the installer against the PUBLISHED release
+# (F6 T11, odd/tasks/install-release.md · S8 "smoke e2e del installer en CI (Linux y
+# macOS)" and S14 "macOS entregable real"; issue #267).
+#
+# What runs, and why it runs here and not in `ci`:
+#
+#   scripts/install-smoke.sh downloads the release from
+#   github.com/egkike/crm-ai-business/releases/download/v<VER>, verifies its SHA256
+#   against the published `_checksums.txt`, installs it with the REAL scripts/install.sh
+#   (default destination, default service step — no `--release-base` seam, no local
+#   binary anywhere in the path), asserts that the panel is real (`GET /login` is 200
+#   AND the `/assets/*.css` its `<link>` names is 200 with a non-empty text/css body),
+#   and uninstalls with `--purge-data` behind its `/dev/tty` gate, driving that gate
+#   through a real pty (`script`). It is the only check that touches the release
+#   contract end to end: T10's asset names, the `_checksums.txt` format and the archive
+#   layout can only be proven against a tag that was actually published. The offline
+#   logic lives in scripts/install_test.sh and runs in `ci`.
+#
+# The RUNNER LABELS follow the precedent of the reference project
+# (egkike/mcp-appointments-crm, .github/workflows/ci.yml): `macos-15`, never bare
+# `macos-latest` (unpinned, and the arm64 pool is small — an unpinned job competes with
+# every other macOS job on GitHub) and never `macos-14` (that image was retired
+# 2026-11-02). Linux keeps `ubuntu-latest`, the label ci.yml/release.yml/pr-gate.yml
+# already use — churning it would be a change with no evidence behind it.
+#
+# The macOS job is GATED BY A PATH FILTER, exactly like the precedent, because the
+# macOS arm64 pool is scarce: a squash-merge once went red on runner capacity alone
+# ("Due to capacity constraints, jobs targeting macOS arm64 runners may experience
+# longer queue times") with ZERO steps executed. A job filtered out still reports its
+# check (a conditional job is `skipped`, which the PR shows), so skipping costs
+# nothing; an absent check is what blocks a required status. The Linux leg is gated by
+# the same filter so a docs-only PR does not download a release twice for no reason.
+#
+# THE FILTER IS NARROWER THAN THE PRECEDENT'S, for a different reason. Their smoke
+# builds the binary locally from a `file://` fake release, so their filter has to
+# follow the Go tree (`setup/**`, `go.mod`). Ours installs the PUBLISHED artifact, so
+# it consumes exactly two things: the installer scripts it EXECUTES and this file. No
+# `internal/**`, no `cmd/**`, no `go.mod`/`go.sum`: this workflow never runs `go
+# build`, so a Go change cannot alter its outcome (the Go pipeline is `ci`'s job, and
+# the darwin compile gate is the cross-build pair added to `ci`).
+#
+# ARCH HONESTY: `macos-15` is arm64, so the macOS leg executes
+# `crm-ai-business_<VER>_darwin_arm64.tar.gz` and the Linux leg executes
+# `..._linux_amd64.tar.gz`. Each leg selects the asset that `uname -m` resolves, the
+# same way the installer does for an operator. `darwin_amd64` is NOT executed here: it
+# is compiled (the `GOOS=darwin GOARCH=amd64` cross-build in ci.yml) and published by
+# GoReleaser, but this workflow makes no Rosetta claim — running an x86_64 Mach-O under
+# Rosetta 2 on the arm64 runner is an unverified capability, so claiming it would be a
+# guess, and the RC that motivated T11 was verified asset by asset by hand.
+#
+# Action pins are commit SHAs with the version in the trailing comment (repo style),
+# resolved read-only: actions/checkout v7.0.1 is the SHA already used by ci.yml,
+# release.yml and pr-gate.yml; dorny/paths-filter v4.0.3 was resolved with
+# `git ls-remote --tags https://github.com/dorny/paths-filter 'v4*'` (the `v4` tag
+# points at ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d, the v4.0.3 commit).
+name: smoke-installer
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A superseded run is worth cancelling here: this workflow downloads a release and
+# provisions a macOS runner, and nothing it produces is a deployable artifact. The
+# release workflow is the opposite case and says so in its own file.
+concurrency:
+  group: smoke-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The RC pre-release that exercises the real GoReleaser contract without consuming
+  # 1.0.0 (owner decision recorded in odd/tasks/install-release.md, 2026-12-10).
+  SMOKE_VERSION: "1.0.0-rc.1"
+
+jobs:
+  # The path filter only decides WHETHER the two installer jobs run; it never decides
+  # what they assert. Both installer jobs require it, so a filtered-out PR reports
+  # `skipped` for every one of their checks instead of a green check that ran nothing.
+  changes:
+    name: Detect installer changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      installer: ${{ steps.filter.outputs.installer }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The five paths are the complete set of inputs this workflow consumes: the three
+      # scripts it executes (install.sh and uninstall.sh are the operator path,
+      # install-smoke.sh is the smoke itself), the offline suite that pins the
+      # installer's contract (a change there means the contract moved) and this file.
+      # Adding a path here that the smoke does not read would only spend runner time.
+      - name: Filter paths
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            installer:
+              - 'scripts/install.sh'
+              - 'scripts/uninstall.sh'
+              - 'scripts/install-smoke.sh'
+              - 'scripts/install_test.sh'
+              - '.github/workflows/smoke-installer.yml'
+
+  install-linux:
+    name: Installer smoke (Linux)
+    needs: changes
+    if: needs.changes.outputs.installer == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The script is the assertion: every criterion it prints (`ok - ...`) is required,
+      # and it has no skip path — a missing tool is a failure there, not a green run
+      # with nothing proven. Exit 0 means the published release was installed, served a
+      # real panel and was uninstalled clean.
+      - name: Installer smoke against the published v${{ env.SMOKE_VERSION }} release
+        run: bash scripts/install-smoke.sh --version "${SMOKE_VERSION}"
+
+  install-macos:
+    name: Installer smoke (macOS)
+    needs: changes
+    if: needs.changes.outputs.installer == 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Same script, same assertions, and the macOS-only branch of the installer runs for
+      # real: the launchd agent is rendered into ${HOME}/Library/LaunchAgents and loaded
+      # with `launchctl bootstrap gui/$UID` where the runner has a GUI domain. The
+      # installer's documented degradation covers the case where it does not (the binary
+      # is the product, the service is best-effort), and the smoke asserts WHICH branch
+      # happened, so a degraded service cannot pass as a served one.
+      #
+      # Worth recording from the first real run: the checksummed asset this leg executes
+      # is darwin/arm64 (see ARCH HONESTY above), and `bash` here is macOS 3.2 — the
+      # script is written for it on purpose.
+      - name: Installer smoke against the published v${{ env.SMOKE_VERSION }} release
+        run: bash scripts/install-smoke.sh --version "${SMOKE_VERSION}"

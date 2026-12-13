@@ -252,7 +252,8 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
 - **T10 · S8,S15** · writer · GoReleaser (`.goreleaser.yml`) con checksums SHA256 y workflow de
   release sobre tag. · commit: `feat(release): GoReleaser con checksums SHA256 y workflow de release`
 - **T11 · S8,S14** · writer · Smoke e2e del installer en CI con matriz Linux + macOS: instala,
-  arranca el servicio, responde el panel, desinstala limpio. · commit: —
+  arranca el servicio, responde el panel, desinstala limpio.
+  · commit: `feat(release): smoke e2e del installer contra el release publicado`
 - **T12 · S6,S11,S12** · writer · `docs/installation.md` end-to-end (VPS limpia → demo, < 30 min),
   deployment y mantenimiento, bootstrap en dos pasos; actualiza `README.md:21-22` y `:79`.
   Paga `f3-demo-accounts-cannot-log-in` y la receta del operador de `R4-001`. · commit: —
@@ -643,3 +644,81 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   `Cerrados 271 = 260 Fixed + 11 Obsolete`. Ningún hallazgo bloqueó la entrega —la autoridad quedó
   aprobada y burnada—, así que esto es registro durable, nunca una segunda revisión. Unidad
   documental pura: cierra por la regla 7.
+- **L28** — **T11 entregada** (issue #267, 2026-12-13): el instalador deja de ser la única
+  superficie de operador sin gate. Dos piezas y un gate que faltaba.
+  **El smoke** (`scripts/install-smoke.sh`) recorre el camino del operador contra el release
+  **publicado**: descarga `v1.0.0-rc.1`, verifica el SHA256 con la herramienta del host, instala con
+  el `install.sh` real (destinos por defecto, sin costura), exige el **criterio fuerte** —`GET /login`
+  200 **y** el `/assets/*.css` que ese documento enlaza, 200, `text/css` y cuerpo no vacío—, corre el
+  uninstall con `--purge-data` detrás de su gate de `/dev/tty` manejado por un pty real, y falla si
+  queda algo con el nombre del producto. **El sandbox, con una excepción medida y corregida**:
+  `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` y `TMPDIR` apuntan a un `mktemp -d`, pero `install.sh`
+  corre `loginctl enable-linger` y el uninstall lo deja a propósito (S13), así que la primera versión
+  prometía «nada fuera del sandbox» y **el verificador encontró la promesa falsa con timestamp**: la
+  corrida dejó `/var/lib/systemd/linger/<user>` en este host. Ahora el smoke mide si el host ya tenía
+  linger **antes** de instalar y lo desactiva en `cleanup()` sólo si lo activó él (un linger
+  preexistente es política del operador y se respeta), y el run deja el host como lo encontró.
+  Las aserciones, **ninguna saltable**: un `script` ausente es FAIL, porque un smoke que se saltea su
+  propio criterio reporta «el instalador está bien» sin afirmar nada. Dos más entraron por el mismo
+  review: el **puerto queda libre después del uninstall** (en un host con systemd real, un `stop` que
+  sólo advierte igual sale 0 y todas las aserciones de archivos pasan con el servidor todavía
+  escuchando sobre una base purgada) y en darwin `launchctl` es requisito, no una aserción que
+  desaparece si falta el binario.
+  **Criterio y no un 200**: el writer lo probó en negativo con un binario sin panel (build por
+  `-overlay`, árbol intacto) — `GET /login` = 200 **con cero `<link>`**, que es exactamente lo que un
+  chequeo de status habría dado por bueno. El verificador **no pudo reproducir ese overlay** (su
+  intento falló por la forma del overlay, no por contradicción) y confirmó el mecanismo por lectura
+  (`internal/web/handler.go:552-559`: sin assets el documento se sirve 200 sin `<link>`) más el link
+  real en su corrida feliz. Queda declarado como «probado por el writer, mecanismo confirmado por
+  lectura», no como una reproducción independiente.
+  **El servicio, sin stubs**: el contrato documentado del instalador es «el binario es el producto, el
+  servicio es best-effort», así que el smoke corre el paso real y asserta la rama que ocurrió —unidad
+  escrita ⇒ el uninstall debe borrarla; unidad ausente ⇒ el instalador **debe** haber impreso el
+  `service skipped:` documentado— y el silencio es FAIL. En esta máquina las dos cosas pasaron a la
+  vez (unidad escrita, `systemctl --user` rechazado porque el manager no lee el `XDG` del sandbox):
+  eso es lo que un stub habría tapado.
+  **La doctrina del macOS sale del precedente, no de la intuición** (orden del owner): de
+  `mcp-appointments-crm/.github/workflows/ci.yml` —`macos-15` pineado (no `macos-14`, retirada el
+  2026-11-02; no `macos-latest` suelto), **filtro de paths a nivel job** con `dorny/paths-filter`
+  porque el pool arm64 es escaso y una vez fue rojo por capacidad con cero pasos ejecutados, y la
+  compilación darwin cubierta por **cross-builds en el job Linux**—. Aplicado: filtro de **5 paths**
+  exactamente lo que el workflow consume (`install.sh`, `uninstall.sh`, `install-smoke.sh`,
+  `install_test.sh`, el propio workflow; **no** `internal/**`, `cmd/**`, `go.mod`, `web/**`: este
+  workflow no corre ningún comando Go e instala un tarball publicado), `needs: changes` + `if:` en
+  los dos jobs (un skipped sigue reportando su check), y **este repo gana su primer gate de
+  compilación darwin** (`GOOS=darwin GOARCH=amd64|arm64` después de `go build`; antes había cero
+  `GOOS`/`GOARCH` en `.github/workflows/`). Pins por SHA: `dorny/paths-filter@ceb8a2b8… # v4.0.3`
+  (commit del tag, verificado con `ls-remote` + `gh api`) y `checkout` con el SHA que el repo ya usa.
+  **Honestidad de arquitectura**: el runner macOS es arm64, así que ejecuta
+  `darwin_arm64.tar.gz` (asset elegido por `uname -m`, como un operador); `darwin_amd64` **no** se
+  ejecuta y **no** se declara cobertura Rosetta. El comentario del workflow lo dice.
+  **Gate que faltaba**: `ci.yml` ahora corre `scripts/install_test.sh` (**88 passed, 0 failed, 0
+  skipped**), que hasta esta unidad ningún workflow corría.
+  **No probado, y dicho**: la pata macOS (launchd, dialecto BSD de `script`/`shasum`, bash 3.2) sólo
+  se prueba en el PR con `macos-15`; el script falla ruidoso con la razón, así que la primera corrida
+  es diagnóstica y no misteriosa. **Pendiente anotado para el owner**: `SMOKE_VERSION` está pineado a
+  `1.0.0-rc.1`, así que al publicar `1.0.0` hay que subirlo o el smoke sigue ejercitando el RC; y
+  `scripts/uninstall_test.sh` sigue sin correr en ningún workflow (misma clase de gap, fuera del
+  alcance de esta unidad).
+  **Verificado por el padre, no sólo reportado por el writer**: smoke `EXIT=0` contra el release
+  publicado, `shellcheck` limpio, los dos cross-builds OK, `install_test.sh` 88/88, YAML de los tres
+  jobs con sus runners y sus gates, y el scan de identificadores limpio.
+  **Forma del slice**: 1025 líneas autoradas en un commit (929 del writer y el resto los arreglos
+  del verificador: la reversión del linger, la aserción del puerto y el requisito de `launchctl`),
+  por encima de la guía de ~400, y otra vez
+  deliberadamente en **unidad única**: el smoke sin el workflow no prueba nada en CI, y el workflow
+  sin el smoke no tiene qué correr; separarlos dejaría media unidad sin recibo posible. Composición:
+  689 líneas del smoke (la mayoría aserciones y el porqué de cada una), 148 del workflow (comentarios
+  de doctrina incluidos), 30 en `ci.yml`, 13 en `README.md` y 50 de fase. El código no cambió: el
+  árbol Go quedó intacto, así que `go vet` y `go test -race` no dependen de esta unidad.
+  **El review nativo encontró el bug que la pata macOS habría encontrado primero**
+  (`review-1e8420c0e03d8abd`, corrección acotada declarada en **2 líneas** de diff): el parser del
+  status del uninstaller le pasaba el transcript del pty a `sed` con el escape `\r`, que **BSD sed no
+  interpreta** —matchea una `r` literal—, así que en darwin la línea `__STATUS:N` terminada en retorno
+  de carro real nunca matcheaba, `status` volvía vacío y el smoke habría fallado en **todas** las
+  corridas del job macOS con «the uninstaller run under a pty never reported its exit status», aun con
+  el uninstaller saliendo 0. Corregido con `tr -d '\r'` antes del `sed`, portable en GNU y BSD. El
+  refuter del provider lo corroboró como **CRITICAL** y causado por el candidato (`evidence_class:
+  inferential`, `causal_disposition: introduced`). Es la prueba de que el smoke necesitaba una pata
+  real en darwin aunque la mutación sólo viva en un runner.
+

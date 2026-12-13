@@ -91,6 +91,19 @@ jobs:
       - name: go build
         run: go build -o /dev/null ./...
 
+      # `.goreleaser.yml` publishes darwin/amd64 AND darwin/arm64, and until this pair
+      # existed the pipeline only ever proved linux: a change that compiles here and
+      # not for darwin (a syscall, a build tag, an OS-specific constant) would have
+      # surfaced at tag time, on the one path that must not be the first to find out.
+      # Cross-compiling on the Linux runner is what removes the macOS runner as a
+      # dependency of a darwin BREAK; the e2e macOS behaviour is proven by
+      # smoke-installer.yml, which needs a real launchd host.
+      - name: Cross-build darwin amd64
+        run: GOOS=darwin GOARCH=amd64 go build -o /dev/null ./...
+
+      - name: Cross-build darwin arm64
+        run: GOOS=darwin GOARCH=arm64 go build -o /dev/null ./...
+
       - name: go test -race
         run: go test -v -race ./...
 
@@ -127,3 +140,20 @@ jobs:
       # `go test -race` above, as internal/releasecontract (F6 T15).
       - name: release guard self-test
         run: bash scripts/release-guard_test.sh
+
+      # The installer's contract, offline (F6 T11): no network, no release server —
+      # `curl`/`uname` are stubs and every fixture is built at runtime — but it is the
+      # suite that pins the version gate, the checksum gate, the atomic install, the
+      # user-level unit/agent rendering, the wizard and the skill step. No workflow ran
+      # it until T11: the installer was the one operator-facing surface this pipeline
+      # did not gate. The end-to-end half (a PUBLISHED release actually
+      # installed, panel served, uninstalled clean) lives in smoke-installer.yml,
+      # because it needs a tag that exists and cannot be replaced by stubs.
+      #
+      # The macOS behaviour of these same cases is not proven here: this job is
+      # ubuntu-latest and the suite's BSD-tool paths (`script`, `sed`, `shasum`) only
+      # get exercised on a darwin host. The launchd end-to-end leg does run on macOS in
+      # smoke-installer.yml, so the macOS installer is not ungated — only this
+      # suite's darwin specifics are, and that gap is named instead of implied.
+      - name: install.sh offline suite
+        run: bash scripts/install_test.sh
