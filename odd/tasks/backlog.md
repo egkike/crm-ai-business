@@ -18,6 +18,11 @@
 > tres advisories del review de T10 —`Abiertos 46`, `Aceptados 55`, `Cerrados 271 = 260 Fixed + 11
 > Obsolete`—. Ninguna fila de las secciones abiertas quedó sin dueño admitido; las tres filas pagadas
 > citan su test y su corrida, no su intención.
+> **Advisories de T15 (2026-12-13)**: el review `review-846a09996cf0e84e` dejó **12 hallazgos no
+> bloqueantes** y quedan registrados acá en el mismo ciclo (regla 11): once en `Abiertos` —diez con
+> dueño `F6 — paga T13` y `R4-001` como decisión del owner— y uno en `Aceptados` por diseño. Conteos
+> recalculados **contando filas**: `Abiertos 57`, `Aceptados 56`, `Cerrados 271 = 260 Fixed + 11
+> Obsolete`.
 
 > **Re-auditoría 2026-12-07 (cierre de T7)**: los tres conteos se verificaron contra sus filas contándolas, no
 > leyendo el encabezado; ninguna fila de Abiertos/Aceptados quedó sin dueño; `R1-enabled-shadow` pasó a Cerrados porque
@@ -157,7 +162,7 @@
 > `Abiertos 49`, `Aceptados 55`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
 
 
-## Abiertos (46)
+## Abiertos (57)
 
 
 
@@ -221,8 +226,20 @@
 | R3-timeout-overflow (review-5dcbced921c9f549) | **F6** — `--download-timeout` acepta un valor numérico mayor que el rango entero del shell: la comparación `[ "$2" -le 0 ]` falla y el guard se saltea, así que el valor gigante pasa a `curl --max-time`. Es cosmético (ningún operador escribe 20 dígitos) pero el guard está para rechazar, no para fallar de costado. Fix: validar por forma (sólo dígitos) y con un techo explícito antes de comparar, en el mismo unit que toque T1 |
 | R4-002 (review-5dcbced921c9f549) | **F6** — el techo por intento subió a 900 s y hay hasta 4 intentos por archivo, así que un host colgado puede stallar una descarga hasta 3600 s (dos archivos ⇒ ~2 h de peor caso). Sigue siendo mejor que la línea base —que no tenía techo alguno y colgaba para siempre—, pero el peor caso y el comando para bajarlo (`--download-timeout`) deben estar declarados en la documentación de instalación (T12), no descubiertos por el operador |
 
+| R1-yaml-parser-fragility (review-846a09996cf0e84e) | El contrato se chequea con un parser YAML propio orientado a líneas (`internal/releasecontract/releasecontract.go:163-260`): las formas fuera del conjunto probado —items `- id:` en `builds`/`archives`, reindentado profundo, valores entrecomillados de línea completa— pueden leerse mal en **cualquiera de las dos** direcciones: bloquear un release válido o dejar pasar un rename. Fix: ampliar la tabla de formas probadas o acotar por escrito lo que el parser acepta | **F6** — paga T13 |
+| R2-001 (review-846a09996cf0e84e) | Los dos guards hablan distinto idioma al operador: los mensajes del paquete Go van en español y el guard de shell, el paso del workflow y las herramientas en inglés, así que un release fallido se depura con dos voces para una sola regla; además el mensaje de `ignore`/`ignores` mezcla instrucción y paréntesis en una oración que no se escanea. Fix: elegir una voz y partir ese mensaje | **F6** — paga T13 |
+| R2-002 (review-846a09996cf0e84e) | El mensaje de cero-hojas hardcodea el comando de remedio que el workflow ya ejecuta como su propio paso (`scripts/release-guard.sh:88-92`): el mismo texto de pipeline vive en dos lugares, así que un cambio en la copia deja al operador con un comando que ya no coincide con lo que el workflow corre | **F6** — paga T13 |
+| R2-003 (review-846a09996cf0e84e) | `parseGoreleaser` es un parser por indentación con estado (`block`, `listKey`) y cuatro escotillas repartidas en helpers; cada una está justificada en su comentario, pero **nada marca el borde** de lo que el parser acepta, así que una forma futura falla cerrado con una divergencia que el operador no puede distinguir de un rename real | **F6** — paga T13 |
+| R2-004 (review-846a09996cf0e84e) | `run_guard` toma el status con una asignación separada de la sustitución (`scripts/release-guard_test.sh:52-58`): si el intérprete no llega a lanzar el guard, el caso se sigue leyendo RED y `assert_red` puede pasar mientras stderr contenga la subcadena esperada. Fix: distinguir el fallo de lanzamiento del rojo legítimo | **F6** — paga T13 |
+| R2-005 (review-846a09996cf0e84e) | El chequeo compara `publisher.algorithm` contra el literal `sha256` en el cuerpo de `Check` (`releasecontract.go:100-108`) mientras `sha256HexLength` documenta el lado del instalador: el algoritmo esperado no tiene nombre propio. Fix: una constante y el mensaje derivado de ella | **F6** — paga T13 |
+| R3-extra-formats-uncompared (review-846a09996cf0e84e) | La comparación usa sólo `formats[0]` (`releasecontract.go:138-152`): un config con `tar.gz` **y** `zip` diverge del `ASSET_NAME` único del instalador sin que el guard lo reporte — un falso negativo de la misma clase que el `ignore` que sí se cierra. Fix: exigir exactamente un formato | **F6** — paga T13 |
+| R3-guard-dangling-symlink (review-846a09996cf0e84e) | El conteo usa `[ -e ]` (`scripts/release-guard.sh:88-98`), así que un symlink roto `*.css` bajo `_astro` se saltea en vez de contarse: un resto de bundle viejo queda ignorado justo donde la regla de ambigüedad existe para detectar estado rancio | **F6** — paga T13 |
+| R3-installer-regex-indent (review-846a09996cf0e84e) | Los regex de `ASSET_NAME`/`CHECKSUMS_NAME`/`RELEASE_URL` exigen indentación inicial (`^[ \t]+`, `releasecontract.go:63-72`), así que un refactor que mueva esas definiciones a columna 0 devuelve plantillas vacías y el chequeo reporta «no se encontró la plantilla» sobre un archivo que sigue siendo consistente; `PROG_NAME` y `SUPPORTED_PLATFORMS` sí aceptan cualquier columna. Fix: una sola regla para las cinco constantes | **F6** — paga T13 |
+| R3-tag-trigger-first-match (review-846a09996cf0e84e) | `parseTagTriggers` vuelve en la **primera** clave `tags:` del documento (`releasecontract.go:398-428`), sin mirar anidamiento: un `tags:` de otro paso que aparezca antes (metadata de docker, por ejemplo) se lee como disparador del release, y la forma flow-mapping (`on: push: {tags: [v*]}`) se lee como ilegible. Las dos reportan un workflow válido y bloquean un release válido | **F6** — paga T13 |
+| R4-001 (review-846a09996cf0e84e) | El `before.hooks` nuevo corre el guard en toda invocación de goreleaser que llegue al build, incluido un `--snapshot` local (`.goreleaser.yml:23-36`): un desarrollador que a propósito compila sin panel ahora falla duro y no hay camino de omisión declarado. **Decisión del owner**: si se quiere una salida explícita (variable de entorno o flag documentado) o se acepta el fallo duro como el comportamiento pedido | **decisión del owner** — elegir entre salida explícita y fallo duro |
 
-## Aceptados (55)
+
+## Aceptados (56)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
@@ -283,6 +300,8 @@
 | R3-001 (review-b0d2454290f7166b) | El test del 413 no distingue un rechazo por `Content-Length` declarado de un truncado de cuerpo en stream, así que no prueba por sí solo cuál de los dos caminos frenó el request | **Aceptado por escrito**: el contrato que la unidad promete es el observable —**413**, ninguna tool ejecutada, ningún `result`— y eso queda cubierto. El SDK envuelve `req.Body` con `MaxBytesReader` en las dos formas (`go-sdk/mcp/streamable.go:383`), así que el camino declarado es sólo un atajo. Guarda anotada: si el SDK dejara de envolver el body en stream, ese test no lo notaría — se revisa al subir de minor |
 | R3-002 (review-b0d2454290f7166b) | El `ReadTimeout` de 30 s es un techo que la línea base no tenía: un cliente que envía 2 MiB de a poco podía tardar más y ahora falla | **Aceptado por diseño**: es exactamente lo que la unidad buscaba —antes no había cota alguna— y el cuerpo está acotado a 4 MiB, así que 30 s es holgado. Se revisa si un cliente legítimo aparece fallando por tiempo |
 | R3-003 (review-b0d2454290f7166b) | El test del `-32022` pinea detalles internos del SDK (el mensaje y la forma de `data`), así que un reformateo del upstream lo rompería aunque el contrato se mantenga | **Aceptado por escrito**: que falle ruidosamente cuando el SDK cambia la forma de una respuesta que documentamos es el comportamiento deseable. El test deja escrito contra qué versión está pineado (v1.9.1) y qué implica actualizarlo |
+| R1-guard-css-only-criterion (review-846a09996cf0e84e) | El guard acepta un árbol cuyo único contenido en `_astro` es una hoja de estilo aunque falte el resto del bundle (HTML/JS): un `web/dist` copiado a medias puede pasar el gate. Se acepta **por diseño** porque replica la regla del runtime (`internal/webassets/embed.go`: cero hojas es el estado legal de desarrollo) y un criterio más estricto sería una segunda regla, no la misma | Decisión: aceptado por diseño (T15). El resto observable lo cubre el smoke de T11, que exige `GET /login` 200 **y** el `<link>` a `/assets/*.css` respondiendo 200 |
+
 
 ## Cerrados (271)
 
