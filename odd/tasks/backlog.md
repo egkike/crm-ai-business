@@ -150,10 +150,10 @@
 > `--download-timeout` se saltea con un valor mayor al rango del shell; fix en el unit que toque el
 > installer). Las otras 45 son del barrido post-F6, de la Migración 13 o de decisiones de producto,
 > todas formas admitidas. Conteos recontados por fila y confirmados por `verify-backlog.sh`:
-> `Abiertos 46`, `Aceptados 55`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
+> `Abiertos 49`, `Aceptados 55`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
 
 
-## Abiertos (46)
+## Abiertos (49)
 
 
 
@@ -216,6 +216,9 @@
 
 | R3-timeout-overflow (review-5dcbced921c9f549) | **F6** — `--download-timeout` acepta un valor numérico mayor que el rango entero del shell: la comparación `[ "$2" -le 0 ]` falla y el guard se saltea, así que el valor gigante pasa a `curl --max-time`. Es cosmético (ningún operador escribe 20 dígitos) pero el guard está para rechazar, no para fallar de costado. Fix: validar por forma (sólo dígitos) y con un techo explícito antes de comparar, en el mismo unit que toque T1 |
 | R4-002 (review-5dcbced921c9f549) | **F6** — el techo por intento subió a 900 s y hay hasta 4 intentos por archivo, así que un host colgado puede stallar una descarga hasta 3600 s (dos archivos ⇒ ~2 h de peor caso). Sigue siendo mejor que la línea base —que no tenía techo alguno y colgaba para siempre—, pero el peor caso y el comando para bajarlo (`--download-timeout`) deben estar declarados en la documentación de instalación (T12), no descubiertos por el operador |
+| R1-asset-name-contract-coupling (review-f91dbe49142efd97) | El contrato de nombres entre `.goreleaser.yml` y `scripts/install.sh` —asset, checksums y base URL— se sostiene **sólo en comentarios**: un rename en cualquiera de los dos rompe la instalación en silencio para el operador, y ningún test ni constante compartida lo impide | **F6** — paga T15 |
+| R3-001 (review-f91dbe49142efd97) | El workflow borra el `webdist` previo antes de copiar, pero **nada verifica que `web/dist` haya traído assets**: un build web que salga vacío publica un binario sin panel y todos los gates siguientes quedan verdes | **F6** — paga T15 |
+| R3-002 (review-f91dbe49142efd97) | Un `goreleaser` corrido a mano —como el `--snapshot` de la propia unidad— compila con sólo el `.gitkeep` de `webdist` y produce un binario sin panel fuera de CI | **F6** — paga T15 |
 
 
 ## Aceptados (55)

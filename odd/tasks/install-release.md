@@ -264,6 +264,11 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   decisión nuestra), y cotas de tiempo en `newServer` (`ReadTimeout` + `IdleTimeout`, con
   `WriteTimeout` decidido y documentado en vez de copiado a ciegas). Paga `R3-mcp-body-cap-inherited`
   y `R3-mcp-no-time-bounds`. · commit: `fix(mcp): límites explícitos del transporte MCP`
+- **T15 · S8,S15** · inline · **Guard del embed y del contrato de nombres, antes del tag RC**: el
+  `web build` del workflow verifica que `web/dist` trajo assets y falla ruidoso si no; un chequeo
+  impide que un `goreleaser` corrido a mano compile con sólo `.gitkeep`; y un test compara las
+  plantillas de `.goreleaser.yml` con las constantes de `scripts/install.sh`. Paga
+  `R1-asset-name-contract-coupling`, `R3-001` y `R3-002` del review de T10. · commit: —
 
 ## Deuda del backlog en esta fase
 
@@ -559,3 +564,13 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   `snapshot.version_template` a propósito: hacer que un artefacto de prueba sea indistinguible de
   uno publicado es un riesgo de silencio, no una mejora.
   **Slice**: dos archivos nuevos y tres líneas de `.gitignore` en un commit.
+- **L25** — Cierre de la sesión del 2026-12-12 con la fase a un paso del tag. T10 entregada
+  (`d88c4aa`): GoReleaser + workflow de release, verificado con un snapshot que produjo los cuatro
+  archives, un checksums validado por `sha256sum -c` y el binario con el panel embebido. Su review
+  (`risk` + `reliability`, tier **high** porque el assess marcó `shell_source`) dejó **tres
+  advisories con un mismo dueño**, y se abren acá porque el tag publica un artefacto real que T11 va
+  a instalar: **T15**, antes del RC, con el guard del embed —que `web/dist` no salga vacío y que un
+  `goreleaser` a mano no compile con `.gitkeep`— y el test que ata las plantillas de
+  `.goreleaser.yml` a las constantes de `scripts/install.sh`. Orden de la próxima sesión:
+  **T15 → tag RC (decisión del owner) → T11 → T12 → T13**. Ledger: `Abiertos 49`, `Aceptados 55`,
+  `Cerrados 268 = 257 Fixed + 11 Obsolete`.
