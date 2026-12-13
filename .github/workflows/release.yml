@@ -74,6 +74,16 @@ jobs:
           find internal/webassets/webdist -mindepth 1 ! -name .gitkeep -delete
           cp -r web/dist/. internal/webassets/webdist/
 
+      # The failure the ORDER above cannot see (F6 T15): a `pnpm build` that exits zero
+      # without writing `web/dist` makes the `cp` copy nothing, and
+      # `//go:embed all:webdist` then matches only the versioned `.gitkeep` — the release
+      # ships a binary WITHOUT styles while vet, the suite, `goreleaser check` and
+      # `goreleaser release` all stay green. This step turns that silence into a loud
+      # stop. The same guard runs as a `.goreleaser.yml` hook, so a release invoked by
+      # hand (outside this workflow) is covered by the same rule.
+      - name: panel assets guard
+        run: bash scripts/release-guard.sh assets
+
       # The suite gate the owner asked for, BEFORE publishing: a tag that lands on a broken
       # commit must fail here instead of producing a release nobody can install.
       - name: go vet

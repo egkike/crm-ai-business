@@ -20,6 +20,20 @@ version: 2
 
 project_name: crm-ai-business
 
+# The panel bundle must be in the tree before ANY build starts (F6 T15). A workflow can
+# only guard its own path, and CI does copy `web/dist` in first — but `goreleaser release`
+# (or the `--snapshot` a maintainer runs while iterating) invoked BY HAND compiles
+# whatever `internal/webassets/webdist` holds, and on a fresh clone that is only the
+# versioned `.gitkeep`: `//go:embed all:webdist` matches it, the build succeeds, and the
+# artifact ships a panel without styles, indistinguishable from a published one.
+#
+# The hook runs the SAME script the release workflow runs (scripts/release-guard.sh), so
+# there is one rule and one message. It is deliberately a hook and not a comment: a
+# comment cannot fail a build.
+before:
+  hooks:
+    - bash scripts/release-guard.sh assets
+
 builds:
   - id: crm-ai-business
     main: ./cmd/server

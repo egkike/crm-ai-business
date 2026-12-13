@@ -118,3 +118,12 @@ jobs:
       # required check and blocks the merge (issue #80).
       - name: forbidden identifiers scan
         run: bash .github/scripts/scan-forbidden-identifiers.sh
+
+      # The release guard's own contract, pinned the way the scan above is pinned: every
+      # case builds its own throwaway webdist, asserts the guard goes RED naming the
+      # cause, and one case asserts it goes GREEN — a guard that only ever fails would
+      # stop every release, and one that only ever passes ships a panel-less binary.
+      # The matching name contract (.goreleaser.yml <-> scripts/install.sh) runs in
+      # `go test -race` above, as internal/releasecontract (F6 T15).
+      - name: release guard self-test
+        run: bash scripts/release-guard_test.sh

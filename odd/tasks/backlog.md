@@ -14,6 +14,10 @@
 > **Dueños admitidos en `## Abiertos`**: `Segundo barrido post-F6` · `Migración 13` · `F6` · `decisión del owner` · `decisión de producto`
 >
 > El verificador exige que **cada fila** de esa sección nombre al menos una de esas formas, y editar la lista es parte de abrir o cerrar una fase. Un task id de una fase ya cerrada (`T4` de `internal-panel`, `L4` del sweep) **no es dueño**: no obliga a nadie.
+> **Re-auditoría 2026-12-13 (cierre de T15)**: conteos verificados **contando filas** tras pagar los
+> tres advisories del review de T10 —`Abiertos 46`, `Aceptados 55`, `Cerrados 271 = 260 Fixed + 11
+> Obsolete`—. Ninguna fila de las secciones abiertas quedó sin dueño admitido; las tres filas pagadas
+> citan su test y su corrida, no su intención.
 
 > **Re-auditoría 2026-12-07 (cierre de T7)**: los tres conteos se verificaron contra sus filas contándolas, no
 > leyendo el encabezado; ninguna fila de Abiertos/Aceptados quedó sin dueño; `R1-enabled-shadow` pasó a Cerrados porque
@@ -153,7 +157,7 @@
 > `Abiertos 49`, `Aceptados 55`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
 
 
-## Abiertos (49)
+## Abiertos (46)
 
 
 
@@ -216,9 +220,6 @@
 
 | R3-timeout-overflow (review-5dcbced921c9f549) | **F6** — `--download-timeout` acepta un valor numérico mayor que el rango entero del shell: la comparación `[ "$2" -le 0 ]` falla y el guard se saltea, así que el valor gigante pasa a `curl --max-time`. Es cosmético (ningún operador escribe 20 dígitos) pero el guard está para rechazar, no para fallar de costado. Fix: validar por forma (sólo dígitos) y con un techo explícito antes de comparar, en el mismo unit que toque T1 |
 | R4-002 (review-5dcbced921c9f549) | **F6** — el techo por intento subió a 900 s y hay hasta 4 intentos por archivo, así que un host colgado puede stallar una descarga hasta 3600 s (dos archivos ⇒ ~2 h de peor caso). Sigue siendo mejor que la línea base —que no tenía techo alguno y colgaba para siempre—, pero el peor caso y el comando para bajarlo (`--download-timeout`) deben estar declarados en la documentación de instalación (T12), no descubiertos por el operador |
-| R1-asset-name-contract-coupling (review-f91dbe49142efd97) | El contrato de nombres entre `.goreleaser.yml` y `scripts/install.sh` —asset, checksums y base URL— se sostiene **sólo en comentarios**: un rename en cualquiera de los dos rompe la instalación en silencio para el operador, y ningún test ni constante compartida lo impide | **F6** — paga T15 |
-| R3-001 (review-f91dbe49142efd97) | El workflow borra el `webdist` previo antes de copiar, pero **nada verifica que `web/dist` haya traído assets**: un build web que salga vacío publica un binario sin panel y todos los gates siguientes quedan verdes | **F6** — paga T15 |
-| R3-002 (review-f91dbe49142efd97) | Un `goreleaser` corrido a mano —como el `--snapshot` de la propia unidad— compila con sólo el `.gitkeep` de `webdist` y produce un binario sin panel fuera de CI | **F6** — paga T15 |
 
 
 ## Aceptados (55)
@@ -283,12 +284,15 @@
 | R3-002 (review-b0d2454290f7166b) | El `ReadTimeout` de 30 s es un techo que la línea base no tenía: un cliente que envía 2 MiB de a poco podía tardar más y ahora falla | **Aceptado por diseño**: es exactamente lo que la unidad buscaba —antes no había cota alguna— y el cuerpo está acotado a 4 MiB, así que 30 s es holgado. Se revisa si un cliente legítimo aparece fallando por tiempo |
 | R3-003 (review-b0d2454290f7166b) | El test del `-32022` pinea detalles internos del SDK (el mensaje y la forma de `data`), así que un reformateo del upstream lo rompería aunque el contrato se mantenga | **Aceptado por escrito**: que falle ruidosamente cuando el SDK cambia la forma de una respuesta que documentamos es el comportamiento deseable. El test deja escrito contra qué versión está pineado (v1.9.1) y qué implica actualizarlo |
 
-## Cerrados (268)
+## Cerrados (271)
 
-### Fixed (257)
+### Fixed (260)
 
 | ID | Evidencia |
 |---|---|
+| R1-asset-name-contract-coupling (review-f91dbe49142efd97) | **Fixed (T15, 2026-12-13)** — `internal/releasecontract` compara las tres piezas y **deriva** la plantilla esperada de las constantes de `scripts/install.sh` (`${PROG_NAME}`→`{{ .ProjectName }}`, `${VERSION}`→`{{ .Version }}`, `${PLATFORM_OS}`→`{{ .Os }}`, `${PLATFORM_ARCH}`→`{{ .Arch }}`) en vez de repetirla: `project_name`, `builds.binary`, `archives.name_template`+formato, `checksum.name_template`, `checksum.algorithm`, la matriz `goos×goarch` contra `SUPPORTED_PLATFORMS`, la forma de `RELEASE_BASE_URL` y el prefijo `v` del tag contra el disparador de `release.yml`. `TestReleaseContractHoldsInThisRepository` falla nombrando archivo y campo, y **12 casos de deriva** prueban que sepa fallar —parten de los archivos reales y mutan un campo cada uno—. Corre en `go test -race`, que el workflow de release ejecuta **antes** de publicar |
+| R3-001 (review-f91dbe49142efd97) | **Fixed (T15, 2026-12-13)** — el paso `panel assets guard` de `release.yml` corre `scripts/release-guard.sh assets` después de la copia: exige exactamente una hoja `_astro/*.css` y falla ruidoso, nombrando la causa y el comando que la arregla, cuando `web/dist` vino vacío. `scripts/release-guard_test.sh` (**9/9**, sandbox hermético) prueba las dos direcciones: `.gitkeep` solo ⇒ RED, dos hojas ⇒ RED (ambigua, la misma regla de `internal/webassets/embed.go`), una ⇒ GREEN con el bundle nombrado |
+| R3-002 (review-f91dbe49142efd97) | **Fixed (T15, 2026-12-13)** — el mismo script corre como `before.hooks` de `.goreleaser.yml`, así que la corrida a mano queda cubierta. **Probado, no supuesto**: con el bundle movido fuera de `webdist`, `goreleaser release --snapshot --clean --skip=publish` sale `exit 1` **en el hook** con el mensaje del guard, en vez de compilar un binario sin panel; `goreleaser check` valida la config con el hook |
 | R3-error-text-coupling | **Fixed (L5 del barrido, 2026-12-09)** — la clasificación de colisiones usa el **código extendido** del motor (`errors.As` a un `Code() int`, `2067` = UNIQUE) y ya no lee el mensaje. Como el código dice la clase pero no cuál de las tres constraints de `accounts` saltó, la identidad sale de una lectura de existencia por constraint, y el orden (owner → email → phone) es el que el motor aplica, **medido**. `grep "UNIQUE constraint failed"` en producción devuelve vacío |
 | R1-owner-unique-phrasing-coupling | **Fixed (L5 del barrido, 2026-12-09)** — cerrada por la misma unidad que su gemela: el trade-off aceptado en F4 (clasificar por el texto inglés) ya no existe. `mapAccountConstraint` clasifica por código y nombra la identidad con datos; una frase reformulada por el driver degrada a error interno, nunca a un rechazo de negocio equivocado |
 | R3-002 (review-41a737441d4ac8aa) | **Fixed (L5 del barrido, 2026-12-09)** — `NewMultiSweeper` rechaza el **typed-nil** con un chequeo de `reflect` sobre el valor de la interfaz; `TestNewMultiSweeperRefusesANilRule` pasa la interfaz nula y dos typed-nil reales de producción (`*usecase.InactivitySweeper` entre ellos) |
