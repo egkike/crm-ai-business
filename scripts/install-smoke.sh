@@ -650,10 +650,27 @@ uninstall_release() {
 	fi
 
 	inner="bash '${UNINSTALLER}' --yes --purge-data; printf '__STATUS:%s\\n' \$?"
+	# Feeds the gate's answer and keeps the pipe OPEN until the reader exits.
+	#
+	# Why not a plain `printf 'yes\n' |`: BSD/macOS `script` closes the pty as soon as
+	# ITS stdin reaches EOF, and the uninstaller asks for the answer only after it has
+	# already unloaded the agent and inspected the files. Observed on macos-15
+	# (run 49143715099): the transcript echoed `^D^H^Hyes` and the uninstaller died with
+	# "the terminal closed without an answer", failing a run whose panel assertions had
+	# ALL passed. Repeating the write is what keeps the pty's input side alive; the loop
+	# ends on the reader's EPIPE, so it never waits longer than the uninstaller takes.
+	feed_the_gate_answer() {
+		local attempt=0 attempts="${PTY_FEED_ATTEMPTS:-60}"
+		while [ "$attempt" -lt "$attempts" ]; do
+			printf 'yes\n' 2>/dev/null || return 0
+			sleep 0.25 2>/dev/null || return 0
+			attempt=$((attempt + 1))
+		done
+	}
 	if [ "$style" = "gnu" ]; then
-		raw="$(printf 'yes\n' | script -q -e -c "$inner" /dev/null 2>&1)" || true
+		raw="$(feed_the_gate_answer | script -q -e -c "$inner" /dev/null 2>&1)" || true
 	else
-		raw="$(printf 'yes\n' | script -q /dev/null sh -c "$inner" 2>&1)" || true
+		raw="$(feed_the_gate_answer | script -q /dev/null sh -c "$inner" 2>&1)" || true
 	fi
 	printf '%s\n' "$raw" >"$log"
 	sed 's/^/      | /' "$log"

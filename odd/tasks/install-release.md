@@ -721,4 +721,15 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   refuter del provider lo corroboró como **CRITICAL** y causado por el candidato (`evidence_class:
   inferential`, `causal_disposition: introduced`). Es la prueba de que el smoke necesitaba una pata
   real en darwin aunque la mutación sólo viva en un runner.
+  **La primera corrida real de macOS falló, y era un defecto del smoke** (run `49143715099`, job
+  `Installer smoke (macOS)` en 11 s): las aserciones del panel pasaron todas —`/login` 200 y el CSS
+  200 sobre `darwin/arm64`, base creada, plist escrito y agente cargado— y falló en el **gate del
+  uninstall**: `printf 'yes\n' | script -q /dev/null sh -c …` hizo que BSD `script` cerrara el pty en
+  cuanto su stdin llegó a EOF, y el uninstaller pregunta **después** de desinstalar; el transcript
+  mostró `^D^H^Hyes` y murió con «the terminal closed without an answer». Corregido alimentando la
+  respuesta y **manteniendo la entrada abierta** hasta que el lector sale (el bucle termina por EPIPE,
+  así que no espera más de lo que tarda el uninstaller). `scripts/uninstall_test.sh` usa el **mismo
+  patrón** y nunca corrió en macOS: queda como advisory, es la misma clase de defecto. Esta corrida
+  es exactamente lo que la pata real compra — el job Linux llevaba dos corridas verdes con el patrón
+  roto en darwin.
 
