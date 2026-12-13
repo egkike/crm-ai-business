@@ -256,7 +256,9 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   · commit: `feat(release): smoke e2e del installer contra el release publicado`
 - **T12 · S6,S11,S12** · writer · `docs/installation.md` end-to-end (VPS limpia → demo, < 30 min),
   deployment y mantenimiento, bootstrap en dos pasos; actualiza `README.md:21-22` y `:79`.
-  Paga `f3-demo-accounts-cannot-log-in` y la receta del operador de `R4-001`. · commit: —
+  Paga `f3-demo-accounts-cannot-log-in`, la receta del operador de `R4-001` y la parte documental
+  de `R4-002`.
+  · commit: `docs(install): guía de instalación end-to-end en una VPS limpia`
 - **T13 · S9** · inline · Barrido de cierre de fase (regla 11): cada fila con dueño `F6` pagada o
   re-dueñada con la razón escrita; `verify-backlog.sh` y su self-test verdes; DoD de S9 corrido
   sobre el binario único. · commit: —
@@ -647,4 +649,34 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   `Cerrados 274 = 263 Fixed + 11 Obsolete`. Se deja anotado lo que el review del delta no podía ver:
   `scripts/uninstall_test.sh` usa **la misma invocación de pty** que falló en macOS y sigue sin correr
   en ningún workflow, así que ese patrón roto vive también ahí.
+- **L30** — **T12 entregada** (issue #271, 2026-12-13): `docs/installation.md` (878 líneas) lleva a un
+  operador de una **VPS limpia al panel verificado**, con el bootstrap en **dos pasos** y el
+  **criterio fuerte** del panel escrito como criterio (`/login` 200 **y** el `/assets/*.css` enlazado
+  en 200 `text/css`, con la salida real: 13.214 B). Cada comando se triangularon contra
+  `install.sh --help`, `uninstall.sh --help`, `--dry-run` y el release publicado — incluidas las
+  salidas negativas: `--download-timeout 0` rechazado, `--dry-run` sin versión rechazado («never
+  guesses 'latest'»), wizard sin terminal rechazado — y una **instalación real** en sandbox con el
+  binario del release (checksum OK, sha256 del instalado = el del tarball, 4,73 s). Sobre ese binario
+  se creó el Owner, se guardó el huso, y se verificó el panel. **§1.4 declara lo que el instalador SÍ
+  toca en el host** —`loginctl` linger incluido—, que es el punto que el repo ya corrigió una vez por
+  mentir de más.
+  **La receta del throttle se probó, no se supuso**: 5 fallos → «intento 5 de 5», el 6.º → 429 con
+  `Retry-After: 30`, denegado **aun con la contraseña correcta**, la alerta de denegación sostenida
+  aparece en el log a los 15 minutos y `setup --clear-login-attempts` desbloquea (existe en
+  `cmd/server/setup.go` y borró 8 intentos en la corrida).
+  **Filas pagadas** (en el mismo commit): `f3-demo-accounts-cannot-log-in` (la advertencia del seed de
+  F3 en `docs/demo.md`, con `password_hash` NULL y `schema.go:410`), `R4-001` (alerta + receta del
+  operador) y la parte documental de `R4-002` (900 s × 4 intentos × 2 archivos ≈ 2 h declarados, con
+  `--download-timeout`), declarado como límite **aritmético**, no medido en una descarga colgada.
+  **`README.md`** deja de mentir en dos lugares: la frase «No installers yet … you run the binary from
+  source» y la fila de F6 en `Planned`, ahora `Delivered` — el entregable de F6 existe; el cierre de
+  fase (T13) es bookkeeping de proceso y no cambia lo que el producto hace—. Ledger:
+  `Abiertos 72`, `Aceptados 57`, `Cerrados 277 = 266 Fixed + 11 Obsolete`.
+  **§10 lista lo NO verificado** en vez de afirmarlo: el servicio real bajo systemd/launchd y macOS
+  (los cubre el smoke de T11 en CI), y que el binario probado es el de la pre-release `rc.1`.
+  **Forma del slice**: 948 líneas autoradas en un commit —878 de la guía, 17 del `README.md`, 7 de
+  `docs/demo.md`, 46 de fase y ledger—, por encima de la guía de ~400 y sin forma razonable de
+  partirla: una guía de instalación es un documento continuo, y un corte en dos dejaría al operador
+  con la primera mitad y ninguna verificación. Es **documentación pura**, así que cierra por la regla
+  7 con cero corridas de modelo: el costo del tamaño lo paga la lectura del owner, no el review.
 

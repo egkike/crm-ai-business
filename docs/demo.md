@@ -428,6 +428,13 @@ Si ya corriste §0 de F2 sobre esta misma base, las dos cuentas existen y el `IN
 con el índice único del email: alcanza con
 `UPDATE accounts SET is_bookable = 1 WHERE id = '00000000-0000-4000-8000-000000000002';`.
 
+> ⚠️ **Estas cuentas no pueden entrar al panel.** El `INSERT` de arriba no escribe
+> `password_hash`, y el login del panel exige un hash argon2id (`internal/db/schema.go:410`):
+> una fila con `password_hash` en NULL significa «todavía no puede entrar», nunca «sin
+> contraseña». Sirven para el canal y para el tablero por MCP, que es todo lo que esta demo
+> usa. Para encadenar F3 con el panel no se reusa este seed: la demo del panel (F4 §0) crea
+> **su propio** Owner con `setup --create-owner`, y un segundo Owner no se puede crear.
+
 Los clientes entran por el loop público de F1 §2 (no se siembran: el registro por canal es
 el camino real, RF3):
 
