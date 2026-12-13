@@ -633,3 +633,13 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   **aceptado por diseño** que el guard mide hojas de estilo y no HTML/JS: ésa es la regla del runtime
   (cero hojas es el estado legal de desarrollo) y una más estricta sería una segunda regla, no la
   misma.
+- **L27** — Registro de los advisories del review de T15 (issue #265, 2026-12-13). El review
+  `review-846a09996cf0e84e` dejó **12 hallazgos no bloqueantes** y quedan en el ledger en el mismo
+  ciclo (regla 11): **once en `## Abiertos`** —diez con dueño `F6 — paga T13`, más `R4-001` como
+  **decisión del owner**, porque pide elegir entre una salida explícita para compilar sin panel y
+  aceptar el fallo duro— y **uno en `## Aceptados`** por diseño: el criterio CSS-only, que replica la
+  regla del runtime y cuyo resto observable cubre el smoke de T11 (`GET /login` 200 **y** el `<link>`
+  a `/assets/*.css` en 200). Conteos recalculados **contando filas**: `Abiertos 57`, `Aceptados 56`,
+  `Cerrados 271 = 260 Fixed + 11 Obsolete`. Ningún hallazgo bloqueó la entrega —la autoridad quedó
+  aprobada y burnada—, así que esto es registro durable, nunca una segunda revisión. Unidad
+  documental pura: cierra por la regla 7.
