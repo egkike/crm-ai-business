@@ -23,6 +23,11 @@
 > dueño `F6 — paga T13` y `R4-001` como decisión del owner— y uno en `Aceptados` por diseño. Conteos
 > recalculados **contando filas**: `Abiertos 57`, `Aceptados 56`, `Cerrados 271 = 260 Fixed + 11
 > Obsolete`.
+> **Advisories de T11 (2026-12-13)**: los reviews `review-1e8420c0e03d8abd` (15 hallazgos) y
+> `review-d4ebd80f67d61efe` (7, del delta del pty) quedan registrados en el mismo ciclo: **18 en
+> `Abiertos`** con dueño `F6 — paga T13`, **1 en `Aceptados`** por diseño (origen único del checksum) y
+> **3 pagados acá** (las tres afirmaciones que el candidato mismo introdujo). Conteos recalculados
+> **contando filas**: `Abiertos 75`, `Aceptados 57`, `Cerrados 274 = 263 Fixed + 11 Obsolete`.
 
 > **Re-auditoría 2026-12-07 (cierre de T7)**: los tres conteos se verificaron contra sus filas contándolas, no
 > leyendo el encabezado; ninguna fila de Abiertos/Aceptados quedó sin dueño; `R1-enabled-shadow` pasó a Cerrados porque
@@ -162,7 +167,7 @@
 > `Abiertos 49`, `Aceptados 55`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
 
 
-## Abiertos (57)
+## Abiertos (75)
 
 
 
@@ -238,8 +243,27 @@
 | R3-tag-trigger-first-match (review-846a09996cf0e84e) | `parseTagTriggers` vuelve en la **primera** clave `tags:` del documento (`releasecontract.go:398-428`), sin mirar anidamiento: un `tags:` de otro paso que aparezca antes (metadata de docker, por ejemplo) se lee como disparador del release, y la forma flow-mapping (`on: push: {tags: [v*]}`) se lee como ilegible. Las dos reportan un workflow válido y bloquean un release válido | **F6** — paga T13 |
 | R4-001 (review-846a09996cf0e84e) | El `before.hooks` nuevo corre el guard en toda invocación de goreleaser que llegue al build, incluido un `--snapshot` local (`.goreleaser.yml:23-36`): un desarrollador que a propósito compila sin panel ahora falla duro y no hay camino de omisión declarado. **Decisión del owner**: si se quiere una salida explícita (variable de entorno o flag documentado) o se acepta el fallo duro como el comportamiento pedido | **decisión del owner** — elegir entre salida explícita y fallo duro |
 
+| R1-host-linger (review-1e8420c0e03d8abd) | El smoke muta estado del host con `loginctl` linger y lo revierte best-effort: si `loginctl` falla en `cleanup`, el host queda con linger y el run igual reporta éxito | **F6** — paga T13 |
+| R2-003 (review-1e8420c0e03d8abd) | `digest_line` guarda un **conteo** (`grep -c`), no una línea: el nombre engaña sobre la aserción de unicidad | **F6** — paga T13 |
+| R2-004 (review-1e8420c0e03d8abd) | Un encabezado con `# #` duplicado, el único lugar del archivo que rompe el estilo de los demás encabezados | **F6** — paga T13 |
+| R3-002 (review-1e8420c0e03d8abd) | `workflow_dispatch` no tiene base de diff para `dorny/paths-filter`, así que un dispatch manual saltea los dos jobs: dos checks `skipped` y **cero aserciones**, sin señal de que no corrió nada | **F6** — paga T13 |
+| R3-003 (review-1e8420c0e03d8abd) | `SMOKE_VERSION` pineado a `1.0.0-rc.1` y el filtro sólo cubre los scripts: tras publicar `1.0.0` —y para cualquier cambio de Go que altere el panel o el embed— el único chequeo e2e del artefacto publicado no corre y sigue ejercitando el RC | **F6** — paga T13 |
+| R3-005 (review-1e8420c0e03d8abd) | El trap de `cleanup` se instala **después** de `prepare_sandbox`: un `fail()` entre `mktemp -d` y el trap deja el sandbox en el host y no intenta revertir el linger | **F6** — paga T13 |
+| R3-006 (review-1e8420c0e03d8abd) | `scripts/uninstall_test.sh` sigue sin correr en ningún workflow: el contrato del uninstaller queda gateado sólo indirectamente por el happy path del smoke | **F6** — paga T13 |
+| R4-001 (review-1e8420c0e03d8abd) | `cleanup()` no detiene el servicio user-level de systemd en Linux: si el run falla después de instalar y antes del uninstall, la unidad queda cargada mientras se borra el sandbox y el panel sigue escuchando, así que el próximo run falla en `assert_panel_port_is_free` | **F6** — paga T13 |
+| R4-002 (review-1e8420c0e03d8abd) | Las descargas usan `curl` **sin `--retry`**: un 5xx o un corte transitorio del release host pone rojo el smoke sin ningún defecto en el instalador | **F6** — paga T13 |
+| R4-003 (review-1e8420c0e03d8abd) | El uninstaller corre bajo `script` **sin timeout** y su status se captura con `|| true`: si el gate se cuelga, el run cuelga hasta el timeout del job sin fallo nombrado. Igual en `stop_the_started_binary` (`wait` sin cota) | **F6** — paga T13 |
+| R4-004 (review-1e8420c0e03d8abd) | La reversión del linger decide sólo con el estado previo y el de `cleanup`: si alguien habilita linger durante el run, `cleanup` lo apaga porque el run no lo habilitó | **F6** — paga T13 |
+| R2-doc-drift (review-d4ebd80f67d61efe) | El Log nombra el arreglo del pty pero no menciona `PTY_FEED_ATTEMPTS`: quien ajuste el comportamiento leyendo la doc no ve la perilla | **F6** — paga T13 |
+| R2-pty-feed-tuning (review-d4ebd80f67d61efe) | El feed fija 60 × 0,25 s y expone `PTY_FEED_ATTEMPTS` sin documentar; los `return 0` locales no distinguen un final limpio de un feed abortado | **F6** — paga T13 |
+| R3-1 (review-d4ebd80f67d61efe) | Si `sleep 0.25` no existe o `PTY_FEED_ATTEMPTS` viene inválido, el helper vuelve tras la primera escritura y reproduce el fallo de darwin **sin diagnóstico** | **F6** — paga T13 |
+| R3-2 (review-d4ebd80f67d61efe) | Escribe `yes` hasta 60 veces: sobran líneas en el buffer del pty y un segundo prompt podría satisfacerse con una `yes` vieja. Conviene dejar en el log si el feed se agotó | **F6** — paga T13 |
+| R4-001 (review-d4ebd80f67d61efe) | El presupuesto del feed es ~15 s: en un runner lento el uninstaller puede llegar al gate más tarde, el pty se cierra sin respuesta y se reproduce el fallo original; la cota no se anuncia | **F6** — paga T13 |
+| R4-002 (review-d4ebd80f67d61efe) | `sleep 0.25 2>/dev/null || return 0` puede volver tras la primera escritura en un host sin `sleep` fraccionario, revirtiendo al comportamiento de una sola escritura sin error visible | **F6** — paga T13 |
+| R4-003 (review-d4ebd80f67d61efe) | Las `yes` repetidas siguen después de que el uninstaller consumió la suya y se pueden ecoar en el transcript que va al log, cambiando lo que el log muestra | **F6** — paga T13 |
 
-## Aceptados (56)
+
+## Aceptados (57)
 
 | ID | Hallazgo | Decisión |
 |---|---|---|
@@ -302,13 +326,18 @@
 | R3-003 (review-b0d2454290f7166b) | El test del `-32022` pinea detalles internos del SDK (el mensaje y la forma de `data`), así que un reformateo del upstream lo rompería aunque el contrato se mantenga | **Aceptado por escrito**: que falle ruidosamente cuando el SDK cambia la forma de una respuesta que documentamos es el comportamiento deseable. El test deja escrito contra qué versión está pineado (v1.9.1) y qué implica actualizarlo |
 | R1-guard-css-only-criterion (review-846a09996cf0e84e) | El guard acepta un árbol cuyo único contenido en `_astro` es una hoja de estilo aunque falte el resto del bundle (HTML/JS): un `web/dist` copiado a medias puede pasar el gate. Se acepta **por diseño** porque replica la regla del runtime (`internal/webassets/embed.go`: cero hojas es el estado legal de desarrollo) y un criterio más estricto sería una segunda regla, no la misma | Decisión: aceptado por diseño (T15). El resto observable lo cubre el smoke de T11, que exige `GET /login` 200 **y** el `<link>` a `/assets/*.css` respondiendo 200 |
 
+| R1-checksum-origin (review-1e8420c0e03d8abd) | El SHA256 se verifica contra un checksums bajado por el **mismo canal** que el asset: prueba integridad contra el publicador, no contra el compromiso de ese origen único | Decisión: aceptado por diseño (T11). Es una propiedad del **release** —GoReleaser publica y checksumea—, no del smoke; firmar los artefactos sería otra decisión de release |
 
-## Cerrados (271)
 
-### Fixed (260)
+## Cerrados (274)
+
+### Fixed (263)
 
 | ID | Evidencia |
 |---|---|
+| R2-001 (review-1e8420c0e03d8abd) | **Fixed (T11 docs, 2026-12-13)** — el `README.md` nombra la excepción medida: el instalador habilita `loginctl` linger y el smoke lo revierte en `cleanup` cuando fue él quien lo habilitó |
+| R3-004 (review-1e8420c0e03d8abd) | **Fixed (T11 docs, 2026-12-13)** — misma corrección: la promesa «touches nothing outside a temporary sandbox» quedó acotada a la excepción que el propio script implementa |
+| R2-002 (review-1e8420c0e03d8abd) | **Fixed (T11 docs, 2026-12-13)** — el Log declara la composición **medida con `git show --numstat` sobre el squash**: 782 del smoke, 148 del workflow, 30 en `ci.yml`, 14 en `README.md`, 91 de fase; 1065 líneas en dos commits |
 | R1-asset-name-contract-coupling (review-f91dbe49142efd97) | **Fixed (T15, 2026-12-13)** — `internal/releasecontract` compara las tres piezas y **deriva** la plantilla esperada de las constantes de `scripts/install.sh` (`${PROG_NAME}`→`{{ .ProjectName }}`, `${VERSION}`→`{{ .Version }}`, `${PLATFORM_OS}`→`{{ .Os }}`, `${PLATFORM_ARCH}`→`{{ .Arch }}`) en vez de repetirla: `project_name`, `builds.binary`, `archives.name_template`+formato, `checksum.name_template`, `checksum.algorithm`, la matriz `goos×goarch` contra `SUPPORTED_PLATFORMS`, la forma de `RELEASE_BASE_URL` y el prefijo `v` del tag contra el disparador de `release.yml`. `TestReleaseContractHoldsInThisRepository` falla nombrando archivo y campo, y **12 casos de deriva** prueban que sepa fallar —parten de los archivos reales y mutan un campo cada uno—. Corre en `go test -race`, que el workflow de release ejecuta **antes** de publicar |
 | R3-001 (review-f91dbe49142efd97) | **Fixed (T15, 2026-12-13)** — el paso `panel assets guard` de `release.yml` corre `scripts/release-guard.sh assets` después de la copia: exige exactamente una hoja `_astro/*.css` y falla ruidoso, nombrando la causa y el comando que la arregla, cuando `web/dist` vino vacío. `scripts/release-guard_test.sh` (**9/9**, sandbox hermético) prueba las dos direcciones: `.gitkeep` solo ⇒ RED, dos hojas ⇒ RED (ambigua, la misma regla de `internal/webassets/embed.go`), una ⇒ GREEN con el bundle nombrado |
 | R3-002 (review-f91dbe49142efd97) | **Fixed (T15, 2026-12-13)** — el mismo script corre como `before.hooks` de `.goreleaser.yml`, así que la corrida a mano queda cubierta. **Probado, no supuesto**: con el bundle movido fuera de `webdist`, `goreleaser release --snapshot --clean --skip=publish` sale `exit 1` **en el hook** con el mensaje del guard, en vez de compilar un binario sin panel; `goreleaser check` valida la config con el hook |
