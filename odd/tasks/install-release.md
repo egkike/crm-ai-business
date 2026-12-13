@@ -268,7 +268,8 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   `web build` del workflow verifica que `web/dist` trajo assets y falla ruidoso si no; un chequeo
   impide que un `goreleaser` corrido a mano compile con sólo `.gitkeep`; y un test compara las
   plantillas de `.goreleaser.yml` con las constantes de `scripts/install.sh`. Paga
-  `R1-asset-name-contract-coupling`, `R3-001` y `R3-002` del review de T10. · commit: —
+  `R1-asset-name-contract-coupling`, `R3-001` y `R3-002` del review de T10.
+  · commit: `feat(release): guard del embed del panel y del contrato de nombres`
 
 ## Deuda del backlog en esta fase
 
@@ -574,3 +575,61 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   `.goreleaser.yml` a las constantes de `scripts/install.sh`. Orden de la próxima sesión:
   **T15 → tag RC (decisión del owner) → T11 → T12 → T13**. Ledger: `Abiertos 49`, `Aceptados 55`,
   `Cerrados 268 = 257 Fixed + 11 Obsolete`.
+- **L26** — **T15 entregada** (issue #263, 2026-12-13): los dos silencios que podían publicar
+  un binario sin panel quedan cerrados, y el contrato de nombres deja de sostenerse en comentarios.
+  Tres guards, cada uno con la prueba de que sabe fallar.
+  **Contrato de nombres (c)**: paquete nuevo `internal/releasecontract` — `Check(install.sh,
+  .goreleaser.yml, release.yml)` **deriva** la plantilla esperada de las constantes del instalador
+  (``${PROG_NAME}``→`{{ .ProjectName }}`, ``${VERSION}``→`{{ .Version }}`,
+  ``${PLATFORM_OS}``→`{{ .Os }}`, ``${PLATFORM_ARCH}``→`{{ .Arch }}`) en vez de repetirla, y compara
+  `project_name`, `builds.binary`, `archives.name_template`+`formats[0]`, `checksum.name_template`,
+  `checksum.algorithm`, la matriz `goos×goarch` contra `SUPPORTED_PLATFORMS`, la forma de
+  `RELEASE_BASE_URL` (`/releases/download`) y el prefijo `v` del tag contra el disparador del
+  workflow. Un placeholder sin equivalente es **divergencia**, no un detalle. Por qué es un **test
+  de Go** y no un script: el workflow de release corre `go test -race` **antes** de publicar, así que
+  el contrato se chequea en el único lugar que de verdad se ejecuta en el camino de publicación —
+  ningún workflow corría un `scripts/*_test.sh` en el camino de publicación hasta esta unidad
+  —ahora el self-test corre en `ci.yml` y el guard mismo corre en el de release—, y un guard que
+  no corre no guarda nada.
+  **RED/GREEN del contrato**: `undefined: Check` primero; después `TestReleaseContractHoldsInThis
+  Repository` (árbol real) más **12 casos de deriva** que parten de los archivos reales y mutan un
+  solo campo: los 12 nombran el campo divergido (y el caso "árbol real" es el que impide que un
+  guard que falla siempre pase por bueno).
+  **Embed (a) y (b)**: `scripts/release-guard.sh assets` es la regla única —exactamente una hoja
+  `_astro/*.css`, la misma que `internal/webassets/embed.go` aplica en runtime (cero es legal en
+  desarrollo, más de una es ambiguo)— y la usan los dos caminos: paso `panel assets guard` en
+  `release.yml` después de la copia, y `before.hooks` de `.goreleaser.yml` para la corrida a mano.
+  **Probado end-to-end, no sólo configurado**: `goreleaser check` valida 1 config; con el bundle
+  movido fuera de `webdist`, `goreleaser release --snapshot --clean --skip=publish` **falló en el
+  hook** (`exit status 1`, mensaje con la causa y el remedio) en vez de compilar un binario sin
+  panel; restaurado el bundle, el guard vuelve a verde con el nombre del bundle que sale.
+  `scripts/release-guard_test.sh`: **9/9** (`.gitkeep` solo ⇒ RED; dos hojas ⇒ RED ambiguo; una ⇒
+  GREEN; el éxito nombra el bundle; `webdist` ausente ⇒ RED; un `.js` en `_astro` no cuenta; y tres
+  casos de interfaz: check desconocido, invocación sin check, `--root` sin valor).
+  **Ledger**: `Abiertos 49 → 46`, `Cerrados 268 → 271 = 260 Fixed + 11 Obsolete`; las tres filas de
+  T10 pasan a Fixed con su evidencia. `verify-backlog.sh` exit 0.
+  **Forma del slice**: 1161 líneas autoradas en un commit —990 en la primera versión y el resto los arreglos que pidió
+  el verificador—, por encima de la guía de ~400. Se
+  entrega como **unidad única** a propósito: las tres piezas son un solo contrato —«el release
+  publica el panel, y los dos lados coinciden en cómo se llaman los artefactos»— y partirla dejaría
+  el guard de assets viajando sin la prueba de nombres que lo completa; `T15` está definida como una
+  tarea inline en `## Tasks`, y el provider diffea un rango, no una intención. Composición medida:
+  443 + 277 líneas Go (`internal/releasecontract`), 117 + 222 shell (guard y self-test), 33 de
+  cableado (`release.yml`, hook de `.goreleaser.yml`, `ci.yml`) y 69 de documentación y ledger. El
+  peso está en comentarios que explican **por qué** la regla existe —el repo entero está escrito así—
+  y en la tabla de mutaciones, no en lógica.
+  **Verificación independiente (Risk item 5, antes del review)**: `gentle-ai-verify` confirmó las
+  tres afirmaciones y no encontró nada bloqueante —(a) el orden real de `release.yml` no deja ventana
+  entre el guard y `goreleaser release`, y el criterio es el mismo de `internal/webassets/embed.go`;
+  (b) el hook no se condiciona a `release` vs `--snapshot`; (c) las siete dimensiones del contrato
+  están cubiertas y fallan cerrado si falta una constante—. De sus siete advisories se pagaron en
+  esta misma unidad los cuatro que ampliaban el defecto del guard: tres **falsos positivos** del
+  parser que habrían bloqueado un release válido (`formats: [tar.gz]` en línea, `tags` en bloque,
+  `# comment` al final de un escalar) y el **falso negativo** de `builds.ignore` —el producto
+  `goos×goarch` no puede restar exclusiones, así que ahora es una divergencia explícita que pide que
+  se lo enseñen, en vez de contar un excluido como cubierto—; se documentó la intención de exigir
+  `checksum.algorithm` en vez de heredar el default de GoReleaser; y se corrigió la frase de este
+  mismo Log que decía que ningún workflow corría un `scripts/*_test.sh`. Queda como residual
+  **aceptado por diseño** que el guard mide hojas de estilo y no HTML/JS: ésa es la regla del runtime
+  (cero hojas es el estado legal de desarrollo) y una más estricta sería una segunda regla, no la
+  misma.
