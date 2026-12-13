@@ -125,7 +125,9 @@ bash scripts/install-smoke.sh --version 1.0.0-rc.1    # installs the PUBLISHED r
 The smoke downloads and checksums the release, installs it with the real `install.sh`,
 fails unless the panel serves a real stylesheet (`GET /login` 200 **and** the
 `/assets/*.css` it links is 200), then uninstalls it and fails if anything is left. It
-touches nothing outside a temporary sandbox.
+touches nothing outside a temporary sandbox **with one measured exception**: the installer
+enables `loginctl` linger, and the smoke reverses it in cleanup when it was the one that
+enabled it (a host that already had linger keeps it).
 
 The standards this code follows —
 hexagonal architecture, prepared statements only, semantic Spanish errors, the
