@@ -28,6 +28,10 @@
 > `Abiertos`** con dueño `F6 — paga T13`, **1 en `Aceptados`** por diseño (origen único del checksum) y
 > **3 pagados acá** (las tres afirmaciones que el candidato mismo introdujo). Conteos recalculados
 > **contando filas**: `Abiertos 75`, `Aceptados 57`, `Cerrados 274 = 263 Fixed + 11 Obsolete`.
+> **Cierre documental de T12 (2026-12-13)**: tres filas pagadas en el commit de la unidad —
+> `f3-demo-accounts-cannot-log-in`, `R4-001` (review-a66bc544) y `R4-002` (review-5dcbced9)— con su
+> evidencia medida, no con su intención. Conteos contando filas: `Abiertos 72`, `Aceptados 57`,
+> `Cerrados 277 = 266 Fixed + 11 Obsolete`.
 
 > **Re-auditoría 2026-12-07 (cierre de T7)**: los tres conteos se verificaron contra sus filas contándolas, no
 > leyendo el encabezado; ninguna fila de Abiertos/Aceptados quedó sin dueño; `R1-enabled-shadow` pasó a Cerrados porque
@@ -167,7 +171,7 @@
 > `Abiertos 49`, `Aceptados 55`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
 
 
-## Abiertos (75)
+## Abiertos (72)
 
 
 
@@ -194,7 +198,6 @@
 | panel-is-go-templates-not-astro (T9, auditoría documental) | `README.md`, `AGENTS.md` y `docs/PRD.md` describen el panel como «Astro embebido (`go:embed`)». Lo que `go:embed` lleva es la **capa de estilos** generada por `pnpm --dir web build` (`internal/webassets/embed.go` → `//go:embed all:webdist`, con sólo `_astro/*.css` en el dist); el HTML lo renderizan **plantillas Go** (`internal/web/templates/*.html`). Un lector deduce lo contrario: que el panel es una app Astro | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **La unidad que toque el PRD o la documentación de arquitectura**: unificar la frase en los tres archivos —el canon dice lo mismo, así que corregir uno solo crearía una contradicción nueva— y decidir el término («panel con estilos Astro embebidos» vs «panel server-rendered con assets embebidos») |
 
 
-| f3-demo-accounts-cannot-log-in (T9, corrida del DoD) | El seed de cuentas de la demo F3 (`docs/demo.md:419-421`) inserta en `accounts` **sin `password_hash`**, que el login del panel exige (`internal/db/schema.go:410`): esas cuentas sirven para el canal y para el board por MCP, pero **no pueden entrar al panel**. No rompe F3 —esa demo no usa el panel— pero invita al error a quien encadene F3 con F4 y crea que ya tiene un login | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **La unidad que vuelva a tocar §F3 de `docs/demo.md`**: aclarar ahí que la demo del panel crea su propio Owner con `setup --create-owner` (hoy lo dice §F4), o sembrar el hash si prefiere que la cuenta sea la misma. Documentado, no supuesto: la corrida del DoD usó el Owner del bootstrap, no el seed de F3 |
 
 | ID | Hallazgo | Dueño |
 |---|---|---|
@@ -226,10 +229,8 @@
 | R3-003 (review-2a037ca5bc407acf) | El board no tiene confirmación al pasar a Resuelto, una transición que **notifica al cliente**; la fila de confirmación destructiva de `design/system.md` habla de acciones destructivas, no de transiciones con efecto externo | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216) — T4 no la entregó: confirmación explícita (nombre de la transición y su consecuencia) en toda transición que emita notificación al cliente, no sólo en las destructivas |
 | R3-4 (review-68f3ef68636ecdaa) | Asimetría de convenciones: `ExpiredAt`/`InactiveAt` aceptan un `now` tolerante mientras el almacenamiento exige la forma canónica; la comparación sigue siendo correcta en tiempo, pero el mismo tipo de parámetro se pasa de dos maneras | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216) — documentar una vez la convención en la firma del puerto, no en cada implementación |
 | R3-5 (review-68f3ef68636ecdaa) | La tabla de hashes ilegibles duplica dos casos de `TestVerifyRejectsForeignParameters`; con dos suites separadas los bordes (vacío, campos de más, base64 roto, largos, cola truncada) pueden derivar | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **Próxima unidad que toque `password_test.go`** — consolidar en una sola tabla sin perder ningún borde |
-| R4-001 (review-a66bc54473160a48) | Con la escalera como única regla, un atacante que falla una vez por ventana mantiene al identificador en denegación indefinida (RF13 prohíbe el lock-out permanente); las salidas son un login exitoso o el comando del operador, y hoy no hay handler que llame al gate | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216) — al conectar el handler: emitir la alerta de `SustainedThrottle` y documentar la receta del operador en el README de instalación. Decisión del owner registrada en L15 |
 
 | R3-timeout-overflow (review-5dcbced921c9f549) | **F6** — `--download-timeout` acepta un valor numérico mayor que el rango entero del shell: la comparación `[ "$2" -le 0 ]` falla y el guard se saltea, así que el valor gigante pasa a `curl --max-time`. Es cosmético (ningún operador escribe 20 dígitos) pero el guard está para rechazar, no para fallar de costado. Fix: validar por forma (sólo dígitos) y con un techo explícito antes de comparar, en el mismo unit que toque T1 |
-| R4-002 (review-5dcbced921c9f549) | **F6** — el techo por intento subió a 900 s y hay hasta 4 intentos por archivo, así que un host colgado puede stallar una descarga hasta 3600 s (dos archivos ⇒ ~2 h de peor caso). Sigue siendo mejor que la línea base —que no tenía techo alguno y colgaba para siempre—, pero el peor caso y el comando para bajarlo (`--download-timeout`) deben estar declarados en la documentación de instalación (T12), no descubiertos por el operador |
 
 | R1-yaml-parser-fragility (review-846a09996cf0e84e) | El contrato se chequea con un parser YAML propio orientado a líneas (`internal/releasecontract/releasecontract.go:163-260`): las formas fuera del conjunto probado —items `- id:` en `builds`/`archives`, reindentado profundo, valores entrecomillados de línea completa— pueden leerse mal en **cualquiera de las dos** direcciones: bloquear un release válido o dejar pasar un rename. Fix: ampliar la tabla de formas probadas o acotar por escrito lo que el parser acepta | **F6** — paga T13 |
 | R2-001 (review-846a09996cf0e84e) | Los dos guards hablan distinto idioma al operador: los mensajes del paquete Go van en español y el guard de shell, el paso del workflow y las herramientas en inglés, así que un release fallido se depura con dos voces para una sola regla; además el mensaje de `ignore`/`ignores` mezcla instrucción y paréntesis en una oración que no se escanea. Fix: elegir una voz y partir ese mensaje | **F6** — paga T13 |
@@ -329,12 +330,15 @@
 | R1-checksum-origin (review-1e8420c0e03d8abd) | El SHA256 se verifica contra un checksums bajado por el **mismo canal** que el asset: prueba integridad contra el publicador, no contra el compromiso de ese origen único | Decisión: aceptado por diseño (T11). Es una propiedad del **release** —GoReleaser publica y checksumea—, no del smoke; firmar los artefactos sería otra decisión de release |
 
 
-## Cerrados (274)
+## Cerrados (277)
 
-### Fixed (263)
+### Fixed (266)
 
 | ID | Evidencia |
 |---|---|
+| f3-demo-accounts-cannot-log-in (T9, corrida del DoD) | **Fixed (T12, 2026-12-13)** — `docs/demo.md` §F3 lleva la advertencia **antes** de encadenar: esas filas tienen `password_hash` en NULL (`internal/db/schema.go:410`) y por eso no entran al panel; la demo del panel crea su propio Owner con `setup --create-owner`. Verificado corriendo el binario del release: Owner creado y login con 303 a `/` |
+| R4-001 (review-a66bc54473160a48) | **Fixed (T12, 2026-12-13)** — las dos mitades están y se probaron juntas: la alerta de denegación sostenida se emite (log «panel: ALERTA denegación sostenida … lleva al menos 15 minutos denegado (throttled)») y la receta del operador vive en `docs/installation.md` §8 —429 con `Retry-After`, denegado aun con contraseña correcta, y `crm-ai-business setup --clear-login-attempts=<id>`, que existe en `cmd/server/setup.go` y desbloqueó la cuenta en la corrida real— |
+| R4-002 (review-5dcbced921c9f549) | **Fixed (T12, 2026-12-13)** — `docs/installation.md` §2.5 declara el peor caso aritmético del techo de descarga (**900 s por intento, hasta 4 intentos, 2 archivos ≈ 2 h**) y el comando que lo baja (`--download-timeout`); el `--dry-run` real imprime «network bounds: 900s per attempt, up to 4 attempts». El límite queda declarado como aritmético, no medido en una descarga colgada |
 | R2-001 (review-1e8420c0e03d8abd) | **Fixed (T11 docs, 2026-12-13)** — el `README.md` nombra la excepción medida: el instalador habilita `loginctl` linger y el smoke lo revierte en `cleanup` cuando fue él quien lo habilitó |
 | R3-004 (review-1e8420c0e03d8abd) | **Fixed (T11 docs, 2026-12-13)** — misma corrección: la promesa «touches nothing outside a temporary sandbox» quedó acotada a la excepción que el propio script implementa |
 | R2-002 (review-1e8420c0e03d8abd) | **Fixed (T11 docs, 2026-12-13)** — el Log declara la composición **medida con `git show --numstat` sobre el squash**: 782 del smoke, 148 del workflow, 30 en `ci.yml`, 14 en `README.md`, 91 de fase; 1065 líneas en dos commits |

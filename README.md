@@ -12,14 +12,16 @@
 
 <div align="center">
 
-🚧 **Pre-alpha — F1 to F5 delivered.** One Go binary runs both surfaces: the MCP server
+🚧 **Pre-alpha — F1 to F6 delivered.** One Go binary runs both surfaces: the MCP server
 (identity by sender, anonymous client registration, catalog search with agent-oriented
 knowledge, tickets with an audited history, a configurable workflow engine, bookings on
 bookable staff) and an internal panel on loopback — login with server-side sessions,
 ticket board, workflow editor, business settings and operational reports. Create the Owner
 account with `setup --create-owner`. See [`docs/demo.md`](./docs/demo.md) for the
-reproducible end-to-end scripts. No installers yet — those land with F6; today you run the
-binary from source.
+reproducible end-to-end scripts, and [`docs/installation.md`](./docs/installation.md) to go
+from a clean VPS to the panel in under 30 minutes: `scripts/install.sh` installs a pinned
+release (SHA256 verified) with the user-level service, and `scripts/uninstall.sh` reverses
+it without touching your data unless you ask for `--purge-data`.
 
 </div>
 
@@ -58,7 +60,7 @@ interface:
 | Backend | Go, single self-contained binary; SQLite (WAL, FTS5) via `modernc.org/sqlite` |
 | MCP transport | Streamable HTTP POST-only, `127.0.0.1:3001` — loopback invariant |
 | Identity | `X-Caller-Id` per sender, per request, verbatim — the channel transports an identity, never a role; RBAC resolved server-side against the database |
-| Admin panel | Astro + Tailwind + TypeScript, built to static and **embedded in the Go binary** (`go:embed`), loopback `127.0.0.1:3002`; remote access by documented opt-in recipes (SSH tunnel / Caddy+HTTPS / Tailscale) |
+| Admin panel | Astro + Tailwind + TypeScript, built to static and **embedded in the Go binary** (`go:embed`), loopback `127.0.0.1:3002`; remote access by documented [opt-in recipes](./docs/remote-access.md) (SSH tunnel / Tailcat / Caddy+HTTPS / Tailscale) |
 | Notifications | 100% via Hermes: the backend only generates pending alerts; Hermes delivers them over its channels |
 | Scheduling | in-process, state in SQLite — deadlines, inactivity and sales follow-ups become alert rows; survives restarts |
 | Workflows | configurable ticket types, states, transitions and declarative rules (on-enter/on-exit notifications, deadlines with overdue alerts, per-area round-robin assignment) — no scripting |
@@ -76,7 +78,7 @@ interface:
 | F3 · `bookings` | Bookable staff, schedules, slot search (per staff or per area), three appointment kinds with address and buffer | **Delivered** |
 | F4 · `web-internal` | Embedded Astro panel: login (sessions/argon2id/CSRF), ticket board, workflow editor, business settings, reports | **Delivered** |
 | F5 · `loyalty-alerts` | Inactivity reminders, loyalty reports, lead follow-up alerts, CSV export and charts | **Delivered** |
-| F6 · `install-release` | `install.sh` covenant (pinned, SHA256, user-level service, uninstall), Hermes allowlist documentation, release automation | Planned |
+| F6 · `install-release` | `install.sh` covenant (pinned, SHA256, user-level service, uninstall), Hermes allowlist documentation, release automation | **Delivered** |
 
 The full definition — 23 functional requirements with acceptance criteria, the data model,
 the authorization model, risks and dependencies — lives in the
@@ -89,6 +91,11 @@ the authorization model, risks and dependencies — lives in the
 - [`docs/pairing.md`](./docs/pairing.md) — connecting Hermes: identity contract, channels (the
   e-mail channel is **pending verification**), the skill install and the mandatory tool allowlist
 - [`docs/demo.md`](./docs/demo.md) — reproducible end-to-end demo of what works today
+- [`docs/installation.md`](./docs/installation.md) — from a clean VPS to the panel in under
+  30 minutes: pinned release with verified checksum, the two-step bootstrap, the panel
+  verification criterion, maintenance and the operator recipe for a sustained login denial
+- [`docs/remote-access.md`](./docs/remote-access.md) — opt-in recipes for reaching the panel
+  from outside (SSH tunnel / Tailcat / Caddy+HTTPS / Tailscale), with their invariants
 - [`skills/recepcionista-negocio/SKILL.md`](./skills/recepcionista-negocio/SKILL.md) — the Hermes
   skill (resolutive doctrine, personas, guardrails)
 - [`AGENTS.md`](./AGENTS.md) — project conventions, architecture enforcement contract and
