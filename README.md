@@ -113,6 +113,20 @@ go test -race ./...
 go test -run TestScaleCeiling ./internal/db/   # 10k clients / 100k tickets
 ```
 
+The installer has two more checks; `ci` runs the offline suite, and `smoke-installer` runs the
+smoke on Linux and macOS (that workflow is path-filtered to the installer's own files, so the
+small macOS pool is only asked for when one of them changes):
+
+```bash
+bash scripts/install_test.sh                          # offline: stubbed curl/uname, no network
+bash scripts/install-smoke.sh --version 1.0.0-rc.1    # installs the PUBLISHED release end to end
+```
+
+The smoke downloads and checksums the release, installs it with the real `install.sh`,
+fails unless the panel serves a real stylesheet (`GET /login` 200 **and** the
+`/assets/*.css` it links is 200), then uninstalls it and fails if anything is left. It
+touches nothing outside a temporary sandbox.
+
 The standards this code follows —
 hexagonal architecture, prepared statements only, semantic Spanish errors, the
 loopback invariant, PII masking, the full pre-commit pipeline — are already contracted
