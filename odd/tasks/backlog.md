@@ -40,6 +40,9 @@
 > con filas propias sin resolver: se resuelven pagándolas **o** re-dueñándolas con razón, y esto es lo
 > segundo. Conteos contando filas: `Abiertos 71`, `Aceptados 57`, `Cerrados 278 = 267 Fixed + 11
 > Obsolete`.
+> **Advisories de T13 (2026-12-13)**: el review que cerró la fase dejó 3 hallazgos no bloqueantes;
+> quedan en `Abiertos` con dueño `Segundo barrido post-F6` y su razón escrita. Conteos contando filas:
+> `Abiertos 74`, `Aceptados 57`, `Cerrados 278 = 267 Fixed + 11 Obsolete`.
 
 > **Re-auditoría 2026-12-07 (cierre de T7)**: los tres conteos se verificaron contra sus filas contándolas, no
 > leyendo el encabezado; ninguna fila de Abiertos/Aceptados quedó sin dueño; `R1-enabled-shadow` pasó a Cerrados porque
@@ -179,7 +182,7 @@
 > `Abiertos 49`, `Aceptados 55`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
 
 
-## Abiertos (71)
+## Abiertos (74)
 
 
 
@@ -269,6 +272,10 @@
 | R4-001 (review-d4ebd80f67d61efe) | El presupuesto del feed es ~15 s: en un runner lento el uninstaller puede llegar al gate más tarde, el pty se cierra sin respuesta y se reproduce el fallo original; la cota no se anuncia | **Segundo barrido post-F6** (decisión del owner 2026-12-13 al cerrar F6: el barrido de cierre heredó 28 advisories de los reviews de T15 y T11 sobre los dos subsistemas nuevos —el guard del release y el smoke del instalador—; pagarlas era varias unidades más, así que el owner las re-dueña al barrido con esta razón escrita, y el barrido las paga o las re-dueña con la suya) |
 | R4-002 (review-d4ebd80f67d61efe) | `sleep 0.25 2>/dev/null || return 0` puede volver tras la primera escritura en un host sin `sleep` fraccionario, revirtiendo al comportamiento de una sola escritura sin error visible | **Segundo barrido post-F6** (decisión del owner 2026-12-13 al cerrar F6: el barrido de cierre heredó 28 advisories de los reviews de T15 y T11 sobre los dos subsistemas nuevos —el guard del release y el smoke del instalador—; pagarlas era varias unidades más, así que el owner las re-dueña al barrido con esta razón escrita, y el barrido las paga o las re-dueña con la suya) |
 | R4-003 (review-d4ebd80f67d61efe) | Las `yes` repetidas siguen después de que el uninstaller consumió la suya y se pueden ecoar en el transcript que va al log, cambiando lo que el log muestra | **Segundo barrido post-F6** (decisión del owner 2026-12-13 al cerrar F6: el barrido de cierre heredó 28 advisories de los reviews de T15 y T11 sobre los dos subsistemas nuevos —el guard del release y el smoke del instalador—; pagarlas era varias unidades más, así que el owner las re-dueña al barrido con esta razón escrita, y el barrido las paga o las re-dueña con la suya) |
+
+| R2-001 (review-bbb4cb837e1ba1fb) | El techo `86400` es un literal en tres lugares —mensaje del techo por longitud, mensaje del rango y `--help`— y se repite en la guía: nombrarlo una sola vez (constante usada por el guard, el `--help` y la expectativa del test) evita que deriven | **Segundo barrido post-F6** (decisión del owner 2026-12-13 al cerrar F6: advisory del review que cerró la fase; el barrido lo paga o lo re-dueña con su razón) |
+| R3-leading-zero-length-guard (review-bbb4cb837e1ba1fb) | El techo **por longitud** rechaza por forma valores de 6+ caracteres aunque su valor numérico esté en rango: `000010` vale 10 y se rechaza con «at most 86400 seconds», un mensaje que no describe el motivo. Daño confinado a entradas con ceros a la izquierda | **Segundo barrido post-F6** (decisión del owner 2026-12-13 al cerrar F6: advisory del review que cerró la fase; el barrido lo paga o lo re-dueña con su razón) |
+| R4-001 (review-bbb4cb837e1ba1fb) | El techo aceptado es **un día por intento**, así que un operador que lo suba en un enlace colgado puede esperar hasta 4 × 86400 s por archivo. El default sigue en 900 s: sólo aplica si el operador lo elige | **Segundo barrido post-F6** (decisión del owner 2026-12-13 al cerrar F6: advisory del review que cerró la fase; el barrido lo paga o lo re-dueña con su razón) |
 
 
 ## Aceptados (57)

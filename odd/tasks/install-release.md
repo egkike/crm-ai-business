@@ -712,3 +712,11 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   publicado como pre-release y los cuatro artefactos verificados. Lo que queda **no es de F6**:
   `1.0.0` estable es decisión del owner, y las filas abiertas del ledger tienen dueño
   `Segundo barrido post-F6`, `Migración 13` o decisión de producto.
+- **L32** — Registro de los advisories de T13 (issue #275, 2026-12-13). El review que cerró la fase dejó
+  **3 hallazgos no bloqueantes** y quedan en el ledger con dueño `Segundo barrido post-F6` y su razón
+  escrita: el literal `86400` repetido en tres lugares, el techo por longitud que rechaza `000010` con
+  un mensaje que no describe el motivo, y el peor caso de cuatro días por archivo si el operador sube
+  el techo a un día. Conteos: `Abiertos 74`, `Aceptados 57`, `Cerrados 278 = 267 Fixed + 11 Obsolete`.
+  Con esto **toda la deuda de los reviews de F6 está o pagada o con dueño nombrado**; la fase ya está
+  cerrada y esto es registro, no reapertura.
+
