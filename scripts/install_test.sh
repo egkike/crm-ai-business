@@ -1234,6 +1234,19 @@ case_invalid_download_timeout_aborts() {
 	assert_status_nonzero || return 1
 	assert_output_contains 'must be greater than 0' || return 1
 	assert_no_download || return 1
+
+	# Wider than the shell's integer range: `[ "$x" -le 0 ]` FAILS on it instead of
+	# deciding, so before this guard the value was passed straight to `curl --max-time`.
+	run_install --version "$VERSION_UNDER_TEST" --download-timeout 99999999999999999999
+	assert_status_nonzero || return 1
+	assert_output_contains 'at most 86400 seconds' || return 1
+	assert_no_download || return 1
+
+	# Just past the ceiling, still inside the integer range: the numeric branch decides.
+	run_install --version "$VERSION_UNDER_TEST" --download-timeout 86401
+	assert_status_nonzero || return 1
+	assert_output_contains 'at most 86400 seconds' || return 1
+	assert_no_download || return 1
 }
 
 case_checksums_without_asset_line_aborts() {
