@@ -239,10 +239,11 @@ Options:
                       variable. There is no default: without it the script aborts.
   --install-dir <dir> destination directory (default: \$HOME/.local/bin)
   --download-timeout <seconds>
-                      ceiling for ONE download attempt (default: 900). A
-                      transient failure is retried up to 3 times, so a full
-                      download can take up to 4 x this value; raise it on a slow
-                      link instead of editing this script.
+                      ceiling for ONE download attempt (default: 900; accepted
+                      range 1 to 86400 — one day). A transient failure is
+                      retried up to 3 times, so a full download can take up to
+                      4 x this value; raise it on a slow link instead of editing
+                      this script.
   --no-service        install the binary only: do not write, enable or load the
                       user-level service. On Linux that is the systemd unit in
                       \$XDG_CONFIG_HOME/systemd/user (default
@@ -362,8 +363,19 @@ parse_args() {
 				usage_error "invalid --download-timeout: '$2' (expected a whole number of seconds)"
 				;;
 			esac
-			if [ "$2" -le 0 ]; then
+			# Shape first, then SIZE, then comparison. A digits-only value can still be wider
+			# than the shell's integer range, and `[ "$2" -le 0 ]` on such a value FAILS
+			# (integer expression expected) instead of deciding: the guard was skipped and the
+			# number went straight to `curl --max-time`. Length is a safe pre-check precisely
+			# because the value is digits only: six digits already exceed the ceiling.
+			if [ "${#2}" -gt 5 ]; then
+				usage_error "invalid --download-timeout: '$2' (at most 86400 seconds: one day per attempt)"
+			fi
+			if [ "$2" -lt 1 ]; then
 				usage_error "invalid --download-timeout: '$2' (must be greater than 0)"
+			fi
+			if [ "$2" -gt 86400 ]; then
+				usage_error "invalid --download-timeout: '$2' (at most 86400 seconds: one day per attempt)"
 			fi
 			DOWNLOAD_TIMEOUT="$2"
 			shift 2

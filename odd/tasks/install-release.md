@@ -261,7 +261,8 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   · commit: `docs(install): guía de instalación end-to-end en una VPS limpia`
 - **T13 · S9** · inline · Barrido de cierre de fase (regla 11): cada fila con dueño `F6` pagada o
   re-dueñada con la razón escrita; `verify-backlog.sh` y su self-test verdes; DoD de S9 corrido
-  sobre el binario único. · commit: —
+  sobre el binario único.
+  · commit: `fix(install): el guard de --download-timeout decide por forma, tamaño y rango`
 - **T14 · S3** · inline · Límites del transporte MCP, **antes de T8**: `MaxRequestBodyBytes`
   explícito y pineado por test (hoy el tope de 4 MiB es un default heredado del SDK, no una
   decisión nuestra), y cotas de tiempo en `newServer` (`ReadTimeout` + `IdleTimeout`, con
@@ -679,4 +680,35 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   partirla: una guía de instalación es un documento continuo, y un corte en dos dejaría al operador
   con la primera mitad y ninguna verificación. Es **documentación pura**, así que cierra por la regla
   7 con cero corridas de modelo: el costo del tamaño lo paga la lectura del owner, no el review.
-
+- **L31** — **T13 entregada y F6 cerrada** (issue #273, paraguas #228, 2026-12-13).
+  **`R3-timeout-overflow` pagada**: el guard de `--download-timeout` decide ahora **forma → tamaño →
+  rango** —sólo dígitos, después un **techo por longitud** (`${#2} -gt 5`, seguro porque el valor ya
+  es numérico puro) y recién entonces `-lt 1` / `-gt 86400`—. El motivo está medido, no supuesto: con
+  el valor gigante la comparación vieja devolvía **status 2** («se esperaba un entero»), así que el
+  `if` no decidía y el número pasaba derecho a `curl --max-time`. Verificado: `99999999999999999999`
+  ⇒ exit 2 con «at most 86400 seconds: one day per attempt», `86401` ⇒ exit 2, `86400` ⇒ exit 0, y
+  `install_test.sh` **88/88** con los dos casos nuevos y `assert_no_download` en ambos.
+  **Barrido de cierre (regla 11), con la corrección que el verificador exigió**: la primera versión de
+  esta entrada decía que no había habido re-dueños, y era falso. T9, T11, T12 y T13 pagaron **14
+  filas**, y **28 advisories** de los reviews de T15 y T11 —registrados en esta misma fase con dueño
+  `F6 — paga T13`— seguían vivos: el verificador los contó, encontró las tres citas que lo negaban
+  (mensaje del commit, cabecera del ledger, esta entrada) y lo marcó **bloqueante**, con razón. Por
+  decisión del owner (2026-12-13) esas 28 quedan **re-dueñadas a `Segundo barrido post-F6` con la
+  razón escrita en cada fila**: son deuda de los dos subsistemas nuevos de la fase —el guard del
+  release y el smoke del instalador— y pagarlas era varias unidades más. La fase cierra porque cada
+  fila propia está pagada o re-dueñada con razón, no porque el número haya bajado. Su hallazgo **no
+  bloqueante** también se pagó en vez de diferirse: el rango **1 a 86400** ahora vive en el `--help`
+  del instalador y en `docs/installation.md` §2.5, no sólo en el mensaje de error — un operador con
+  un enlace patológico tiene que poder saber de antemano que `86401` es inválido—. Ledger:
+  `Abiertos 71`, `Aceptados 57`, `Cerrados 278 = 267 Fixed + 11 Obsolete`, contados por fila.
+  **DoD de S9**: RF20 (allowlist mínima de Hermes) vive en `docs/installation.md` §5 referenciando
+  `pairing.md`; RF21 (instalador pineado por SHA256, servicio user-level, uninstall con `--dry-run`,
+  recetas de acceso remoto) está entregado en `scripts/install.sh`/`uninstall.sh` y
+  `docs/remote-access.md`; la instalación **end-to-end desde cero está documentada y probada en CI**
+  (`smoke-installer.yml`: Linux 28 s y macOS 11 s verdes contra el release publicado); y la sección
+  de seguridad del canal sigue el formato del proyecto de referencia con **comandos verificados**, no
+  de memoria — el smoke y las salidas pegadas en L28/L30 son la prueba.
+  **Estado de la fase**: T1–T15 entregadas, `main` con CI verde por unidad, tag `v1.0.0-rc.1`
+  publicado como pre-release y los cuatro artefactos verificados. Lo que queda **no es de F6**:
+  `1.0.0` estable es decisión del owner, y las filas abiertas del ledger tienen dueño
+  `Segundo barrido post-F6`, `Migración 13` o decisión de producto.
