@@ -719,4 +719,15 @@ Una línea por tarea: `ID · S# · ruta · entrega · commit`. El commit se anot
   el techo a un día. Conteos: `Abiertos 74`, `Aceptados 57`, `Cerrados 278 = 267 Fixed + 11 Obsolete`.
   Con esto **toda la deuda de los reviews de F6 está o pagada o con dueño nombrado**; la fase ya está
   cerrada y esto es registro, no reapertura.
+- **L33** — Segundo barrido S1 (issue #278, 2026-12-23). **R2-doc-drift (review-d4ebd80f67d61efe)
+  pagada**: el feed del pty del smoke ya no es un bucle fijo de 60 × 0,25 s:
+  `scripts/install-smoke.sh` documenta en su cabecera, en `--help` y en el log las dos perillas de
+  entorno, `PTY_FEED_ATTEMPTS` (ticks que el pty se mantiene abierto para el gate del uninstaller;
+  default **240**) y `PTY_FEED_INTERVAL` (segundos por tick; default **0,25**), con un presupuesto
+  efectivo de **60 s** anunciado al inicio. Si el host no tiene `sleep` fraccionario cae a ticks de
+  1 s avisando visiblemente, en vez de volver tras la primera escritura; valores inválidos fallan
+  con diagnóstico nombrado. El pty se mantiene abierto con un FIFO y **una sola** respuesta `yes`
+  (sin ecos repetidos de `yes`); agotar el presupuesto es un fallo nombrado, no un cierre
+  silencioso. Ledger tras la unidad: `Abiertos 53`, `Aceptados 57`, `Cerrados 301 = 290 Fixed + 11
+  Obsolete`. La evidencia del resto de las filas de S1 vive en `odd/tasks/backlog.md` `## Cerrados`.
 

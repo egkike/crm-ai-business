@@ -137,6 +137,10 @@ readonly PROBE_TIMEOUT_TICKS=20
 # and why --download-timeout exists.
 readonly CURL_CONNECT_TIMEOUT=10      # seconds allowed to establish the connection
 readonly DEFAULT_DOWNLOAD_TIMEOUT=900 # per-attempt transfer ceiling, in seconds
+# The accepted ceiling for --download-timeout is declared ONCE: the guard, the
+# --help text and the suite expectation all read this constant, so the bound
+# cannot drift between them (R2-001, review-bbb4cb837e1ba1fb).
+readonly MAX_DOWNLOAD_TIMEOUT=86400   # one day per download attempt, in seconds
 readonly DOWNLOAD_RETRIES=3           # extra attempts after a transient failure
 readonly DOWNLOAD_RETRY_DELAY=2       # seconds to wait between attempts
 
@@ -240,10 +244,11 @@ Options:
   --install-dir <dir> destination directory (default: \$HOME/.local/bin)
   --download-timeout <seconds>
                       ceiling for ONE download attempt (default: 900; accepted
-                      range 1 to 86400 — one day). A transient failure is
-                      retried up to 3 times, so a full download can take up to
-                      4 x this value; raise it on a slow link instead of editing
-                      this script.
+                      range 1 to ${MAX_DOWNLOAD_TIMEOUT} — one day). A transient
+                      failure is retried up to 3 times, so a full download can
+                      take up to 4 x this value (at the ${MAX_DOWNLOAD_TIMEOUT} ceiling,
+                      4 days per file and 8 days per install); raise it on a slow
+                      link instead of editing this script.
   --no-service        install the binary only: do not write, enable or load the
                       user-level service. On Linux that is the systemd unit in
                       \$XDG_CONFIG_HOME/systemd/user (default
@@ -358,26 +363,33 @@ parse_args() {
 			if [ "$#" -lt 2 ]; then
 				usage_error "--download-timeout requires a number of seconds (e.g. --download-timeout 900)"
 			fi
-			case "$2" in
+			local timeout_value=""
+			timeout_value="$2"
+			case "$timeout_value" in
 			'' | *[!0-9]*)
-				usage_error "invalid --download-timeout: '$2' (expected a whole number of seconds)"
+				usage_error "invalid --download-timeout: '$timeout_value' (expected a whole number of seconds)"
 				;;
 			esac
 			# Shape first, then SIZE, then comparison. A digits-only value can still be wider
-			# than the shell's integer range, and `[ "$2" -le 0 ]` on such a value FAILS
+			# than the shell's integer range, and `[ "$x" -le 0 ]` on such a value FAILS
 			# (integer expression expected) instead of deciding: the guard was skipped and the
 			# number went straight to `curl --max-time`. Length is a safe pre-check precisely
-			# because the value is digits only: six digits already exceed the ceiling.
-			if [ "${#2}" -gt 5 ]; then
-				usage_error "invalid --download-timeout: '$2' (at most 86400 seconds: one day per attempt)"
+			# because the value is digits only — but only AFTER leading zeros are stripped,
+			# so `000010` is 10 seconds and is decided by value, not by spelling
+			# (R3-leading-zero-length-guard, review-bbb4cb837e1ba1fb).
+			while [ "${#timeout_value}" -gt 1 ] && [ "${timeout_value#0}" != "$timeout_value" ]; do
+				timeout_value="${timeout_value#0}"
+			done
+			if [ "${#timeout_value}" -gt 5 ]; then
+				usage_error "invalid --download-timeout: '$2' (at most ${MAX_DOWNLOAD_TIMEOUT} seconds: one day per attempt)"
 			fi
-			if [ "$2" -lt 1 ]; then
+			if [ "$timeout_value" -lt 1 ]; then
 				usage_error "invalid --download-timeout: '$2' (must be greater than 0)"
 			fi
-			if [ "$2" -gt 86400 ]; then
-				usage_error "invalid --download-timeout: '$2' (at most 86400 seconds: one day per attempt)"
+			if [ "$timeout_value" -gt "$MAX_DOWNLOAD_TIMEOUT" ]; then
+				usage_error "invalid --download-timeout: '$2' (at most ${MAX_DOWNLOAD_TIMEOUT} seconds: one day per attempt)"
 			fi
-			DOWNLOAD_TIMEOUT="$2"
+			DOWNLOAD_TIMEOUT="$timeout_value"
 			shift 2
 			;;
 		--dry-run)
@@ -1225,6 +1237,10 @@ enable_linger() {
 	info "running: loginctl enable-linger ${user}"
 	if ! loginctl enable-linger "$user"; then
 		info "warning: loginctl enable-linger ${user} was refused, so the service is enabled but will stop when your last session on this host ends: the host answers only while somebody is logged in. This run still exits 0 because the binary and the unit are installed; fix it with exactly: loginctl enable-linger ${user}"
+	else
+		# Explicit success marker: the smoke asserts whether THIS run enabled linger
+		# before deciding whether cleanup may reverse it (R4-004, review-1e8420c0e03d8abd).
+		info "linger enabled: loginctl enable-linger ${user} succeeded, so the service survives logout"
 	fi
 	return 0
 }

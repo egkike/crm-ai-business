@@ -351,24 +351,57 @@ run_uninstall_with_tty() {
 	inner="${inner}; printf '__STATUS:%s\\n' \$?"
 
 	local raw=""
-	if [ "${style}" = "gnu" ]; then
-		if [ -n "${answer}" ]; then
-			raw="$(printf '%s\n' "${answer}" | env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u MCP_DB_PATH \
+	if [ -n "${answer}" ]; then
+		# Same pty contract as the smoke: BSD/macOS `script` closes the pty the
+		# moment its stdin hits EOF, and the uninstaller asks for the answer only
+		# after teardown. Keep the input side open on a FIFO, write the single
+		# answer, and hold the FIFO open until the reader exits (or a bounded wait
+		# expires, so a hung uninstaller fails instead of hanging the suite).
+		local pty_in="${SANDBOX}/pty.in" rawfile="${SANDBOX}/pty.raw"
+		local script_pid="" ticks=0 tick="0.05" max_ticks=200
+		if ! sleep 0.05 2>/dev/null; then
+			tick="1"
+			max_ticks=15
+		fi
+		rm -f "${pty_in}" "${rawfile}"
+		if ! mkfifo "${pty_in}"; then
+			STATUS=1
+			OUT="uninstall_test: could not create the pty FIFO ${pty_in}"
+			return 0
+		fi
+		if [ "${style}" = "gnu" ]; then
+			env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u MCP_DB_PATH \
 				HOME="${SANDBOX}/home" TMPDIR="${SANDBOX}/tmp" \
 				FAKE_SERVICE_LOG="${SERVICE_LOG}" PATH="${STUBS}:${PATH}" \
-				script -q -e -c "${inner}" /dev/null 2>&1)"
+				script -q -e -c "${inner}" /dev/null <"${pty_in}" >"${rawfile}" 2>&1 &
 		else
+			env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u MCP_DB_PATH \
+				HOME="${SANDBOX}/home" TMPDIR="${SANDBOX}/tmp" \
+				FAKE_SERVICE_LOG="${SERVICE_LOG}" PATH="${STUBS}:${PATH}" \
+				script -q /dev/null sh -c "${inner}" <"${pty_in}" >"${rawfile}" 2>&1 &
+		fi
+		script_pid=$!
+		exec 3<>"${pty_in}"
+		printf '%s\n' "${answer}" >&3 || true
+		while kill -0 "${script_pid}" 2>/dev/null; do
+			if [ "${ticks}" -ge "${max_ticks}" ]; then
+				kill -TERM "${script_pid}" 2>/dev/null || true
+				sleep "${tick}" 2>/dev/null || sleep 1
+				kill -KILL "${script_pid}" 2>/dev/null || true
+				break
+			fi
+			sleep "${tick}" 2>/dev/null || sleep 1
+			ticks=$((ticks + 1))
+		done
+		exec 3>&-
+		wait "${script_pid}" 2>/dev/null || true
+		raw="$(cat "${rawfile}" 2>/dev/null || true)"
+	else
+		if [ "${style}" = "gnu" ]; then
 			raw="$(env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u MCP_DB_PATH \
 				HOME="${SANDBOX}/home" TMPDIR="${SANDBOX}/tmp" \
 				FAKE_SERVICE_LOG="${SERVICE_LOG}" PATH="${STUBS}:${PATH}" \
 				script -q -e -c "${inner}" /dev/null </dev/null 2>&1)"
-		fi
-	else
-		if [ -n "${answer}" ]; then
-			raw="$(printf '%s\n' "${answer}" | env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u MCP_DB_PATH \
-				HOME="${SANDBOX}/home" TMPDIR="${SANDBOX}/tmp" \
-				FAKE_SERVICE_LOG="${SERVICE_LOG}" PATH="${STUBS}:${PATH}" \
-				script -q /dev/null sh -c "${inner}" 2>&1)"
 		else
 			raw="$(env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u MCP_DB_PATH \
 				HOME="${SANDBOX}/home" TMPDIR="${SANDBOX}/tmp" \

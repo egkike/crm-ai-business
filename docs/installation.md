@@ -307,7 +307,12 @@ los números reales (`scripts/install.sh`: `CURL_CONNECT_TIMEOUT=10`,
 Ese techo por intento existe porque la línea base no tenía **ninguno**: un host colgado no
 vuelve nunca. Si tu enlace es lento o querés acotar el peor caso, bajalo explícitamente —
 `--download-timeout` toma segundos enteros y el rango aceptado es **de 1 a 86400** (un día por
-intento): fuera de ahí el instalador lo rechaza antes de tocar la red.
+intento; la constante `MAX_DOWNLOAD_TIMEOUT` de `scripts/install.sh` es la única fuente del
+techo y `--help` imprime el rango): fuera de ahí el instalador lo rechaza antes de tocar la red.
+El techo es **por intento**: si lo subís al máximo, el peor caso es 4 intentos × 86400 s =
+**4 días por archivo** y **8 días por instalación** (dos archivos); el default de 900 s mantiene
+el peor caso por defecto en ~2 h. Un valor con ceros a la izquierda se interpreta por su valor
+(`000010` es 10 s), no por su forma.
 
 ```bash
 bash /tmp/install.sh --version "$CRM_VERSION" --download-timeout 60

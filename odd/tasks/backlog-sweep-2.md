@@ -1,0 +1,151 @@
+# backlog-sweep-2 — segundo barrido: pagar el 100% del backlog abierto
+
+Segundo barrido de deuda del proyecto (`odd/tasks/backlog.md`, `Abiertos 74`), después de F6
+(install-release) y **antes de cualquier tag de producción**. Issue paraguas #277 (aprobado,
+`type:refactor` + `status:approved`); cada unidad se aterriza con su issue propio aprobado,
+su review nativo y su recibo.
+
+## Specs
+
+**S1 — Objetivo del issue #277** (verbatim de #277, 2026-12-13)
+> Pagar el **100% del backlog abierto antes de cualquier tag de producción**. Decisión del owner (2026-12-13): no se publica `1.0.0` estable con deuda conocida pendiente, y 31 de las filas abiertas son advisories de los dos subsistemas de entrega que entregó F6 (guard del release y smoke del instalador), así que sacar un tag con ellas sería justo lo que T15/T11 vinieron a prevenir.
+
+**S2 — S1 · smoke e instalador** (verbatim de #277)
+> **S1 · smoke e instalador** — las de mayor riesgo y las que este barrido tiene más frescas: `cleanup()` que no detiene el servicio systemd en Linux (`R4-001`), uninstaller sin timeout (`R4-003`), `curl` sin `--retry` (`R4-002`), `cancel-in-progress: true` que cancela evidencia nativa, el diagnóstico del feed del pty (`R3-1`, `R3-2`, `R4-002`, `R4-003`), el techo por longitud que rechaza `000010`, el literal `86400` en tres lugares, y el `printf | script` de `uninstall_test.sh` (`R3-006`) más hacerlo correr en CI.
+
+**S3 — S2 · guard del release y contrato de nombres** (verbatim de #277)
+> **S2 · guard del release y contrato de nombres** — `R1-yaml-parser-fragility`, `R2-001`, `R2-002`, `R2-003`, `R2-004`, `R2-005`, `R3-extra-formats-uncompared`, `R3-guard-dangling-symlink`, `R3-installer-regex-indent`, `R3-tag-trigger-first-match`, y los `R2-*` de la unidad T13.
+
+**S4 — S3 · MCP y transporte** (verbatim de #277)
+> **S3 · MCP y transporte** — body caps, timeouts, doble conteo, `R3-mcp-*`.
+
+**S5 — S4 · panel y reportes** (verbatim de #277)
+> **S4 · panel y reportes** — bordes de renderizado, filtros, tendencia, export.
+
+**S6 — S5 · auth, throttle y sesiones** (verbatim de #277)
+> **S5 · auth, throttle y sesiones** — `R4-001` de la escalera, reset de contraseña, identidad.
+
+**S7 — S6 · clientes y merge** (verbatim de #277)
+> **S6 · clientes y merge** — la dirección en una fusión, la sonda de existencia, el guard de concurrencia.
+
+**S8 — S7 · Migración 13** (verbatim de #277)
+> **S7 · Migración 13** — sus 4 filas con **su propio verificador** (rebuild de tablas): UNIQUE de `ticket_types.name`, CHECK del nombre de área, índice descendente del board e índice de agregados.
+
+**S9 — S8 · las 13 decisiones** (verbatim de #277)
+> **S8 · las 13 decisiones** — una sesión de decisiones **en bloque** con el owner: cada fila necesita su respuesta antes de poder pagarse, y con la respuesta se abre la unidad mínima que la paga. No se puede barrer el 100% sin esto.
+
+**S10 — S9 · cierre del barrido** (verbatim de #277)
+> **S9 · cierre del barrido** — `verify-backlog.sh` y su self-test verdes, conteos contados por fila, cero filas sin dueño, y **recién ahí** la decisión del tag `1.0.0`.
+
+**S11 — Invariantes** (verbatim de #277)
+> - Nada de "pagar" cerrando filas sin evidencia: cada fila cerrada cita test, `file:line` o refutación, como pide la regla 11.
+> - Ninguna unidad entra a `main` sin su recibo; ninguna fase cierra con filas propias sin resolver.
+> - El barrido **no** es una excusa para re-dueñar: `Segundo barrido post-F6` es el dueño actual y su trabajo es pagar, no volver a diferir. Si una fila resulta obsoleta, se cierra como `Obsolete` con la razón escrita.
+> - El tag `1.0.0` queda congelado hasta que S9 cierre.
+
+**S12 — Riesgo** (verbatim de #277)
+> `Risk: item 5` en las unidades que tocan el instalador, el smoke o el workflow de release; `item 1` en `Migración 13` (rebuild de tablas). Cada unidad lleva el verificador que su riesgo pida.
+
+**S13 — Inventario real verificado y aprobado por el owner** (decisión del owner, 2026-12-23)
+> El ledger de partida (`odd/tasks/backlog.md`, `Abiertos 74`, `verify-backlog.sh` exit 0) tiene
+> **66** filas cuyo dueño es `Segundo barrido post-F6`, **3** de `Migración 13`
+> (`t6-profile-bounds-not-in-schema`, `display-name-cap-not-in-schema`,
+> `reports-type-name-collision`) y **5** de decisión (`merge-does-not-carry-the-client-address`,
+> `RF16-canales-no-columns`, `password-reset-flow-missing`,
+> `trend-skips-non-canonical-silently`, `R4-001 (review-846a09996cf0e84e)`), no 57/4/13 como
+> decía el body de #277 (el total 74 sí coincide). Las 69 técnicas se reparten en S1–S7 (S7
+> absorbe las 3 de Migración 13 y los índices candidatos de S4); S8 tiene **5** decisiones.
+> Además, `cancel-in-progress: true` en `smoke-installer.yml` (trampa 75, `install-release.md`
+> L28) no tenía fila en el ledger: se paga en S1 y se registra en el commit de la unidad.
+
+**S14 — Directiva del owner** (verbatim, hand-off obs 1886 rev. 35)
+> lo siguiente que hacemos es **barrer el 100% del backlog abierto**, y **ningún tag de producción (`1.0.0`) se saca antes de eso**.
+
+## Tasks
+
+Una línea por tarea: `ID · S# · ruta · entrega · commit` (el commit se anota al aterrizar).
+Cada tarea paga **todas** sus filas en el mismo commit (o las cierra `Obsolete` con razón escrita)
+y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
+
+- **T1 · S2,S13,S14** · inline/worker con verificador propio (`Risk: item 5`) ·
+  **21 filas** de S1: las 11 de `review-1e8420c0e03d8abd` (R1-host-linger, R2-003, R2-004,
+  R3-002 workflow_dispatch, R3-003 SMOKE_VERSION/filtro, R3-005 trap, R3-006 uninstall_test en CI,
+  R4-001 cleanup systemd, R4-002 curl --retry, R4-003 uninstaller timeout, R4-004 linger revert),
+  las 7 de `review-d4ebd80f67d61efe` (R2-doc-drift, R2-pty-feed-tuning, R3-1, R3-2, R4-001,
+  R4-002, R4-003) y las 3 de `review-bbb4cb837e1ba1fb` (R2-001 literal 86400,
+  R3-leading-zero-length-guard, R4-001 peor caso 4×86400), más `cancel-in-progress: true`
+  (trampa 75) y el `printf | script` de `scripts/uninstall_test.sh` (trampa 76).
+  Superficie: `scripts/install.sh`, `scripts/install_test.sh`, `scripts/uninstall.sh`,
+  `scripts/uninstall_test.sh`, `scripts/install-smoke.sh`, `.github/workflows/smoke-installer.yml`,
+  `.github/workflows/ci.yml`, `odd/tasks/backlog.md`, `odd/tasks/backlog-sweep-2.md`,
+  `odd/tasks/install-release.md` (Log si pasa de fase). · commit: `fix(release): pagar los advisories del smoke y del instalador (S1)`
+- **T2 · S3,S13** · con verificador (`Risk: item 5`) · **10 filas** de `review-846a09996cf0e84e`:
+  R1-yaml-parser-fragility, R2-001, R2-002, R2-003, R2-004, R2-005, R3-extra-formats-uncompared,
+  R3-guard-dangling-symlink, R3-installer-regex-indent, R3-tag-trigger-first-match. · commit: `—`
+- **T3 · S4,S13** · inline · **1 fila**: R3-mcp-double-counts (`internal/mcp` dobles). · commit: `—`
+- **T4 · S5,S13** · inline · **24 filas** de panel y reportes: R3-typename-unique-widened,
+  R3-create-readback-unverified, R3-001/R3-002 (`review-2de1e4cc`), R3-003 (`review-41a73744`,
+  índices candidatos a S7), R2-doc-1, R2-doc-2, panel-does-not-edit-catalog-durations,
+  panel-is-go-templates-not-astro, R3-url-shape-tolerance,
+  buffer-min-checked-against-a-stricter-bound, R4-001 (`review-af9acf0e`),
+  R1-detail-visibility-window-500, R3-003 (`review-dba42455`), R3-board-assignee-shows-uuid,
+  R3-001 (`review-8e517be1`), dashboard-zone-read-semantic-passthrough,
+  ceiling-normalization-masks-raw, ceiling-calibration-costs-scans,
+  ceiling-plan-assertion-brittle, board-page-join-must-not-drop, reports-empty-area-name-collides,
+  closed-series-ignores-null-closed-at, R3-003 (`review-2a037ca5`). · commit: `—`
+- **T5 · S6,S13** · inline · **6 filas** de auth/throttle/sesiones: R3-sentinel-order-asserted-not-proven,
+  R3-diagnostic-read-toctou, R3-read-failure-drops-sentinel, R3-001 (`review-f9a5e302`),
+  R3-4 y R3-5 (`review-68f3ef68`). · commit: `—`
+- **T6 · S7,S13** · inline · **4 filas** de clientes/merge: R3-clients-message-fallback-removed,
+  clients-merge-existence-probe, merge-closes-only-absorbed-duplicate-alerts,
+  merge-concurrency-guard-unproven. · commit: `—`
+- **T7 · S8,S13** · verificador propio (`Risk: item 1`) · **3 filas** de Migración 13:
+  t6-profile-bounds-not-in-schema, display-name-cap-not-in-schema, reports-type-name-collision
+  (más los índices candidatos que T4/T8 identifiquen, si aplica). · commit: `—`
+- **T8 · S9,S13** · sesión de decisiones con el owner · **5 filas**:
+  merge-does-not-carry-the-client-address, RF16-canales-no-columns, password-reset-flow-missing,
+  trend-skips-non-canonical-silently, R4-001 (`review-846a09996cf0e84e`). Cada respuesta abre la
+  unidad mínima que paga su fila. · commit: `—`
+- **T9 · S10,S11,S13,S14** · inline · cierre del barrido: `verify-backlog.sh` + self-test verdes,
+  conteos contados por fila, cero filas sin dueño, `Closes #277` y recién ahí la decisión del
+  tag `1.0.0`. · commit: `—`
+
+## Log
+
+- **L1** (2026-12-23, pedido del owner, verbatim):
+  «Hola capo, revisa el Hand-off (crm-ai-business/handoff, obs 1886, rev. 35) de la sesión anterior para que podamos continuar. Antes de seguir asegurate de cargar y seguir las reglas y procedimientos del AGENTS.md correctamente, especialmente todo lo que tenga que ver con RDD+runbook, gopls y registro de backlogs. También asegurate de incluir los pendientes del Backlog donde correspondan. Luego avisame si estamos listos y te daré luz verde»
+- **L2** (2026-12-23, respuesta del owner, verbatim): «Si me parecen bien los 3 puntos... dale»
+  — Se aprueban los tres puntos: (1) abrir este documento con las 74 filas mapeadas y corregir
+  el inventario real (66/3/5); (2) arrancar por S1 con issue propio aprobado, RED/GREEN,
+  verificador por `Risk: item 5`, review nativo y filas pagadas en el mismo commit; (3) las 5
+  decisiones en bloque en S8 y la Migración 13 con su verificador por `Risk: item 1`.
+  Falta registrada: `cancel-in-progress: true` no tenía fila en el ledger; se registra y paga en
+  T1.
+- **L3** (2026-12-23, T1/S2 entregada — issue #278): se pagan las 21 filas de S1 más las dos
+  sin fila (`cancel-in-progress` y el pty de `uninstall_test.sh`), 23 en total. El ledger pasa a
+  `Abiertos 53`, `Aceptados 57`, `Cerrados 301 = 290 Fixed + 11 Obsolete` (verify-backlog exit 0).
+  Evidencia por fila en `odd/tasks/backlog.md` `## Cerrados`; suites `scripts/install_test.sh`
+  89/89 y `scripts/uninstall_test.sh` 33/33, `bash -n` y shellcheck limpios, `actionlint`
+  limpio salvo el SC2086 preexistente de `ci.yml:43` (corregido en el mismo commit). **Corte de
+  slice**: 620 líneas en el commit de la unidad (484 ins + 136 del; 741 en el rango desde
+  `origin/main` con el commit del documento), por encima de la guía de ~400; la unidad paga 23
+  filas cohesivas de un mismo subsistema (smoke/instalador incluyendo su ledger y Log) y partirlas
+  rompería la obligación de pagar cada fila en el commit que la paga. Se registra el corte en vez
+  de reescribir la historia. Verificador independiente PASS (S2/S13/S14) con advisories corregidos
+  antes de quemar recibo: nombres de step del workflow con la versión resuelta, versión por env
+  en `run:` y este recuento. La trampa 76 (pty de `uninstall_test.sh`) es portabilidad BSD: en
+  Linux el harness viejo también pasa 33/33, así que su prueba real es el job macOS.
+- **L4** (2026-12-23, S1 — fix del CI real de macOS): la corrida de `smoke-installer` en
+  `macos-15` falló en el gate del pty (`the uninstaller run under a pty never reported its exit
+  status`) con `script: tcgetattr/ioctl: Operation not supported on socket`: BSD `script` llama
+  `tcgetattr` sobre su propio stdin y aborta cuando el fd no es pipe/archivo. Fix: `cat <FIFO |
+  script ...` con fd 3 manteniendo el FIFO abierto y una sola respuesta `yes`. Se registran los 4
+  advisories no bloqueantes del review `review-bef151cd4de1f372` en el ledger (`Abiertos 57`);
+  el delta del fix es candidato aparte sobre el mismo PR #279.
+- **L5** (2026-12-23, S1 — fix del hang de Linux en el gate pty): la corrida
+  `smoke-installer` 51408050135 en Linux quedó colgada en `wait` tras el gate pty: el `cat` y
+  el `script` del pipeline heredaban fd 3 (O_RDWR sobre el FIFO), así que `cat` nunca veía EOF
+  y el job no terminaba (timeout de 20 min). Fix: los dos lados del pipeline corren en
+  subshell con `exec 3>&-` y `exec cat`/`exec script`, conservando `PTY_SCRIPT_PID` como el
+  PID de `script`. Además se registran los 3 advisories del review `review-f4f08358a14281f0`
+  (`Abiertos 60`).
