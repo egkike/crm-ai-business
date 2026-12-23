@@ -135,3 +135,10 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   antes de quemar recibo: nombres de step del workflow con la versión resuelta, versión por env
   en `run:` y este recuento. La trampa 76 (pty de `uninstall_test.sh`) es portabilidad BSD: en
   Linux el harness viejo también pasa 33/33, así que su prueba real es el job macOS.
+- **L4** (2026-12-23, S1 — fix del CI real de macOS): la corrida de `smoke-installer` en
+  `macos-15` falló en el gate del pty (`the uninstaller run under a pty never reported its exit
+  status`) con `script: tcgetattr/ioctl: Operation not supported on socket`: BSD `script` llama
+  `tcgetattr` sobre su propio stdin y aborta cuando el fd no es pipe/archivo. Fix: `cat <FIFO |
+  script ...` con fd 3 manteniendo el FIFO abierto y una sola respuesta `yes`. Se registran los 4
+  advisories no bloqueantes del review `review-bef151cd4de1f372` en el ledger (`Abiertos 57`);
+  el delta del fix es candidato aparte sobre el mismo PR #279.

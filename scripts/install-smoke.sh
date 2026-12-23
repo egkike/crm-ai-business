@@ -800,13 +800,19 @@ uninstall_release() {
 	# (R4-003/R4-001, review-1e8420c0e03d8abd and review-d4ebd80f67d61efe).
 	rm -f "$pty_in" "$log"
 	mkfifo "$pty_in" || fail "could not create the pty input FIFO ${pty_in}"
+	# Hand `script` a PIPE read from the FIFO instead of the FIFO itself: macOS's
+	# BSD `script` calls tcgetattr() on its own stdin and aborts with
+	# "Operation not supported on socket" when that fd is not a pipe/file
+	# (smoke-installer run 51403820675 on macos-15). `cat` keeps the pipe open
+	# while fd 3 keeps the FIFO open, so ONE `yes` reaches the pty and the pty
+	# never sees EOF until this function closes fd 3.
+	exec 3<>"$pty_in"
 	if [ "$style" = "gnu" ]; then
-		script -q -e -c "$inner" /dev/null <"$pty_in" >"$log" 2>&1 &
+		cat <"$pty_in" | script -q -e -c "$inner" /dev/null >"$log" 2>&1 &
 	else
-		script -q /dev/null sh -c "$inner" <"$pty_in" >"$log" 2>&1 &
+		cat <"$pty_in" | script -q /dev/null sh -c "$inner" >"$log" 2>&1 &
 	fi
 	PTY_SCRIPT_PID=$!
-	exec 3<>"$pty_in"
 	printf 'yes\n' >&3 || true
 	while kill -0 "$PTY_SCRIPT_PID" 2>/dev/null; do
 		if [ "$ticks" -ge "$PTY_FEED_ATTEMPTS" ]; then
