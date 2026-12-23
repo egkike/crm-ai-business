@@ -37,9 +37,11 @@ are NO web/mobile apps for end clients.
 - **MCP Transport:** Streamable HTTP (spec 2025-11-25), POST-only `/mcp` on `127.0.0.1:3001`
   (loopback invariant). Identity per request via the `X-Caller-Id` header, resolved against
   the database — the channel transports an identity, NEVER a role.
-- **Internal Panel:** Astro + Tailwind CSS + TypeScript, compiled to static assets and
-  **embedded in the Go binary** (`go:embed`, served on `127.0.0.1:3002`). No Node runtime in
-  production; Node exists only for development/CI builds.
+- **Internal Panel:** server-rendered Go templates (`internal/web/templates`), styled by the
+  Astro + Tailwind CSS + TypeScript build in `web/`, whose static asset layer (`_astro/*.css`)
+  is copied to `internal/webassets/webdist` and **embedded in the Go binary**
+  (`//go:embed all:webdist`, served on `127.0.0.1:3002`). No Node runtime in production; Node
+  exists only for development/CI builds.
 - **Scheduler:** in-process goroutine with state in SQLite — computes deadlines, inactivity,
   follow-ups; inserts pending alerts ONLY. The backend never sends messages: Hermes delivers
   every notification (`get_pending_alerts` / `mark_alert_as_sent`).
@@ -54,7 +56,8 @@ are NO web/mobile apps for end clients.
 - **Philosophy:** Create small components with a single responsibility.
 - **Logic:** Prefer composition over complex configurations. Avoid premature abstractions.
 - **Structure:** binaries in `cmd/<name>/`; private application code in `internal/`; the
-  Astro panel project lives in `web/` (its `dist/` output is embedded, never committed);
+  panel styles project lives in `web/` (its `dist/` output is copied into the embedded
+  `webdist` asset layer, never committed);
   installer scripts in `scripts/`; feature tracking docs in `odd/tasks/`; architecture
   decisions in `docs/` (new ADRs as they arise, following the numbering style of the
   predecessor project [mcp-appointments-crm](https://github.com/egkike/mcp-appointments-crm)).
@@ -100,7 +103,7 @@ layers. Cycles are forbidden.
 | Application | `internal/application/usecase`, `/dto` | Orchestration, RBAC re-assert, ticket re-engagement and workflow-engine semantics, semantic error strings (Spanish), DTO carriers |
 | Transport adapters | `internal/mcp` (MCP tools) · `internal/web` (panel HTTP: sessions, CSRF, HTML/JSON) | Tool handlers and typed input structs, wire schemas, error sanitization boundary |
 | Persistence adapters | `internal/repository` (+ `internal/db`) | SQLite adapters implementing domain ports; prepared statements only; canonical DDL + pragmas |
-| Embedded UI | `internal/webassets` (`go:embed` of `web/dist`) | Static panel assets — generated, never hand-edited |
+| Embedded UI | `internal/webassets` (`go:embed all:webdist`, copied from `web/dist`) | Generated panel stylesheet layer — never hand-edited; the HTML is rendered by `internal/web` Go templates |
 | Shared edges | `internal/auth`, `internal/scheduler` | Caller resolver + RBAC (`RequireCaller`/`RequireRole`) and the alert-generation loop. There is no `internal/validation` and no `internal/config` package: input validation lives in the transport input structs and the use cases, and app setup is environment reading in `cmd/server` plus the pragmas and migrations in `internal/db` |
 | Composition root | `cmd/server` | Wiring/DI, RBAC tool map, CLI entrypoints (`crm-ai-business`, `setup --create-owner`). No business rules |
 

@@ -92,7 +92,11 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   R3-001 (`review-8e517be1`), dashboard-zone-read-semantic-passthrough,
   ceiling-normalization-masks-raw, ceiling-calibration-costs-scans,
   ceiling-plan-assertion-brittle, board-page-join-must-not-drop, reports-empty-area-name-collides,
-  closed-series-ignores-null-closed-at, R3-003 (`review-2a037ca5`). · commit: `—`
+  closed-series-ignores-null-closed-at, R3-003 (`review-2a037ca5`). · commit parcial: `docs(panel): unify panel wording across README, AGENTS and PRD (T4a)` (T4a: R2-doc-1, R2-doc-2, panel-is-go-templates-not-astro)
+  · **T4 se ejecuta en subtareas** por áreas disjuntas (decisión registrada en L8):
+  T4a docs de fraseo (3 filas) · T4b panel/catálogo y validaciones · T4c board/detalle y
+  confirmación de transición · T4d reportes/tipos/lecturas y tests · T4e techo/invariantes
+  condicionales (Fixes o `Obsolete` con razón).
 - **T5 · S6,S13** · inline · **6 filas** de auth/throttle/sesiones: R3-sentinel-order-asserted-not-proven,
   R3-diagnostic-read-toctou, R3-read-failure-drops-sentinel, R3-001 (`review-f9a5e302`),
   R3-4 y R3-5 (`review-68f3ef68`). · commit: `—`
@@ -174,3 +178,18 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   verde. Se registran los 6 advisories del verificador y del review de S2
   (`review-0b577bdc19f712a6`) en el ledger: tras pagar T3 queda **`Abiertos 58`**, `Aceptados 57`,
   `Cerrados 312 = 301 Fixed + 11 Obsolete`, `verify-backlog.sh` exit 0.
+- **L8** (2026-12-23, T4 dividida en subtareas y T4a entregada — issue #284): T4 tiene 24
+  filas repartidas en cinco áreas disjuntas que no entran en un commit revisable de ~400
+  líneas; se ejecuta como T4a (docs de fraseo del panel: R2-doc-1, R2-doc-2,
+  panel-is-go-templates-not-astro), T4b (panel: duraciones de catálogo, URL del perfil,
+  buffer de staff, `fila` en `workflowFormAction`), T4c (board/detalle: ventana 500 de
+  visibilidad, UUID de asignado, confirmación de transición que notifica), T4d (reportes/
+  tipos/lecturas/tests: typename unique, create readback, mensajes de fidelidad, límite de
+  `ListTopConsumers`, serie de cerrados, área sin nombre, listas sin tope, índice de
+  inactividad coordinado con S7, flake `SQLITE_BUSY`), T4e (techo/invariantes
+  condicionales: normalización, calibración, plan assertion, join del board, passthrough
+  semántico). **T4a**: fraseo único en README/AGENTS/PRD («panel server-rendered con
+  plantillas Go + capa de estilos Astro/Tailwind embebida vía `all:webdist`»), fila
+  `Embedded UI` corregida; se registra el advisory `R3-1` del review `review-72808effd2893bb0`
+  (`+1` Abiertos); neto tras T4a: **`Abiertos 56`**, `Aceptados 57`, `Cerrados 315 = 304
+  Fixed + 11 Obsolete`, `verify-backlog.sh` exit 0.

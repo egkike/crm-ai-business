@@ -42,8 +42,9 @@ interface:
   routed salesperson), a booked service, a home-visit technician, a product delivery, or a
   filed complaint.
 - The backend is **Go + SQLite, one binary, no containers, no external services**
-  (no Redis, no Node in production). An embedded Astro admin panel serves the internal
-  team on loopback.
+  (no Redis, no Node in production). A server-rendered admin panel (Go templates) styled by
+  an Astro + Tailwind stylesheet build embedded in the binary serves the internal team on
+  loopback.
 
 ```
  Customers ── WhatsApp · e-mail ──▶  Hermes (AI agent)  ──MCP tools──▶  crm-ai-business
@@ -60,7 +61,7 @@ interface:
 | Backend | Go, single self-contained binary; SQLite (WAL, FTS5) via `modernc.org/sqlite` |
 | MCP transport | Streamable HTTP POST-only, `127.0.0.1:3001` — loopback invariant |
 | Identity | `X-Caller-Id` per sender, per request, verbatim — the channel transports an identity, never a role; RBAC resolved server-side against the database |
-| Admin panel | Astro + Tailwind + TypeScript, built to static and **embedded in the Go binary** (`go:embed`), loopback `127.0.0.1:3002`; remote access by documented [opt-in recipes](./docs/remote-access.md) (SSH tunnel / Tailcat / Caddy+HTTPS / Tailscale) |
+| Admin panel | Server-rendered Go templates (`internal/web`), styled by the Astro + Tailwind + TypeScript build in `web/` whose CSS layer is **embedded in the Go binary** (`//go:embed all:webdist`), loopback `127.0.0.1:3002`; remote access by documented [opt-in recipes](./docs/remote-access.md) (SSH tunnel / Tailcat / Caddy+HTTPS / Tailscale) |
 | Notifications | 100% via Hermes: the backend only generates pending alerts; Hermes delivers them over its channels |
 | Scheduling | in-process, state in SQLite — deadlines, inactivity and sales follow-ups become alert rows; survives restarts |
 | Workflows | configurable ticket types, states, transitions and declarative rules (on-enter/on-exit notifications, deadlines with overdue alerts, per-area round-robin assignment) — no scripting |
@@ -76,7 +77,7 @@ interface:
 | F1 · `core-mcp` | Hexagonal Go skeleton + SQLite schema + MCP server + RBAC + client registration + Hermes pairing — demo: a WhatsApp message becomes a ticket the staff answers | **Delivered** |
 | F2 · `workflow-engine` | Configurable ticket types/states/transitions + declarative rules + in-process scheduler + areas/visibility + the internal Telegram bot | **Delivered** |
 | F3 · `bookings` | Bookable staff, schedules, slot search (per staff or per area), three appointment kinds with address and buffer | **Delivered** |
-| F4 · `web-internal` | Embedded Astro panel: login (sessions/argon2id/CSRF), ticket board, workflow editor, business settings, reports | **Delivered** |
+| F4 · `web-internal` | Server-rendered panel (Go templates + embedded Astro styles): login (sessions/argon2id/CSRF), ticket board, workflow editor, business settings, reports | **Delivered** |
 | F5 · `loyalty-alerts` | Inactivity reminders, loyalty reports, lead follow-up alerts, CSV export and charts | **Delivered** |
 | F6 · `install-release` | `install.sh` covenant (pinned, SHA256, user-level service, uninstall), Hermes allowlist documentation, release automation | **Delivered** |
 

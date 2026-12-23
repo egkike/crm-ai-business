@@ -47,7 +47,8 @@ clientes finales, expuesto como **Servidor MCP** (Streamable HTTP, loopback) al 
 **Hermes** se conecta como vecino local. Hermes conversa con los clientes por WhatsApp y
 e-mail, y con el equipo (Owner/Admin/Staff) por un único bot de Telegram; cada operación de
 negocio pasa por las tools MCP con identidad y permisos por caller. Un **panel web interno**
-(Astro + Tailwind + TS, embebido en el mismo binario) sirve al equipo para administrar
+(server-rendered con plantillas Go; capa de estilos de `web/` con Astro + Tailwind + TS
+embebida en el mismo binario) sirve al equipo para administrar
 tickets, workflows, catálogo, reservas y reportes. El sistema genera **alertas pendientes**
 que Hermes entrega por los canales; el backend nunca envía mensajes por sí mismo. Producto
 **open source (MIT)** con licencia, documentación e instalación de primer nivel.
@@ -129,9 +130,10 @@ completitud del producto, no crecimiento de comunidad.
   - Fidelización: reportes (reincidencia, inactivos, ranking) + recordatorios automáticos de
     inactividad como alertas pendientes.
   - Reportes: dashboard operativo + export CSV + gráficos simples.
-- **Panel web interno**: Astro + Tailwind + TS, build estático **embebido en el binario**
-  (`go:embed`), servido en `127.0.0.1:3002` — login por sesión, board de tickets, editor de
-  workflows, settings del negocio, reportes.
+- **Panel web interno**: server-rendered con plantillas Go (`internal/web/templates`),
+  estilizado por el proyecto `web/` (Astro + Tailwind + TS) cuyo build estático **se embebe en
+  el binario** (`//go:embed all:webdist`), servido en `127.0.0.1:3002` — login por sesión,
+  board de tickets, editor de workflows, settings del negocio, reportes.
 - **Notificaciones**: 100% vía Hermes — el sistema solo genera **alertas pendientes**
   (`get_pending_alerts` / `mark_alert_as_sent`); scheduler in-process (goroutine) con estado
   en SQLite.
@@ -210,7 +212,8 @@ completitud del producto, no crecimiento de comunidad.
 - **MCP sobre Streamable HTTP** (spec 2025-11-25) POST-only en loopback — corrige la mención
   "SSE" del `docs/idea.md` original: el pairing con Hermes está verificado en CI contra ese
   contrato en el proyecto de referencia.
-- **Monorepo** con `web/` (proyecto Astro) compilado a estático y embebido con `go:embed`:
+- **Monorepo** con `web/` (proyecto de estilos Astro + Tailwind + TS) compilado a estático y
+  copiado a `internal/webassets/webdist` para embeberlo con `//go:embed all:webdist`:
   un tag = un release = un binario con SHA256. Trade-off: build step de Node solo en
   desarrollo/CI, nunca en producción.
 - **Scheduler in-process**: una goroutine consulta SQLite periódicamente (deadlines vencidos,
@@ -230,7 +233,7 @@ completitud del producto, no crecimiento de comunidad.
 - `cmd/server/` — composición y arranque (MCP + panel + scheduler).
 - `internal/` — hexagonal: application (DTOs/usecases), domain, adapters (db, mcp, web,
   scheduler), auth/resolver, webassets (`go:embed`).
-- `web/` — proyecto Astro + Tailwind + TS del panel interno (`dist/` embebido en el binario).
+- `web/` — proyecto Astro + Tailwind + TS de los estilos del panel interno (`dist/` copiado a `internal/webassets/webdist` y embebido en el binario con `//go:embed all:webdist`).
 - `docs/` — PRD (este documento), ADRs nuevos (bootstrap web, bot único Telegram, loopback
   por defecto + recetas opt-in), instalación (incluye allowlist de Hermes y recetas de
   acceso remoto), deployment, mantenimiento.
@@ -725,8 +728,9 @@ de referencia):
 
 - **Backend**: Go (misma línea de versiones que el proyecto de referencia, Go 1.27+),
   `modernc.org/sqlite` (puro Go, sin CGo), MCP go-sdk (Streamable HTTP, spec 2025-11-25).
-- **Frontend interno**: Astro + Tailwind CSS + TypeScript; build estático embebido con
-  `go:embed`; sin runtime Node en producción.
+- **Frontend interno**: plantillas Go server-rendered para el HTML y capa de estilos
+  Astro + Tailwind CSS + TypeScript embebida con `//go:embed all:webdist`; sin runtime Node en
+  producción.
 - **Base de datos**: SQLite, WAL, `busy_timeout=5000`, FTS5 para búsquedas de catálogo y
   clientes.
 - **Infraestructura**: cero servicios externos — sin Redis, sin colas, sin Docker; servicio
@@ -835,7 +839,7 @@ reglas declarativas — y el motor los ejecuta con avisos y deadlines.
 **Objetivo**: el negocio opera completo desde el navegador sin terminal.
 
 **Entregables**:
-- Panel Astro embebido (`go:embed`): login con sesión (argon2id/CSRF/rate-limit), board de
+- Panel server-rendered con plantillas Go y estilos embebidos (`//go:embed all:webdist`): login con sesión (argon2id/CSRF/rate-limit), board de
   tickets, editor de workflows, settings completos (perfil, catálogo, staff, áreas),
   reportes base.
 - `crm-ai-business setup --create-owner` (bootstrap CLI mínimo).
@@ -898,7 +902,7 @@ conversacional.
 | R2 | El rediseño staff/agendable unificado introduce regresiones de comportamiento respecto del modelo probado de reservas | Media | Alto | Tests de paridad diferencial contra los casos del proyecto de referencia (slots, excepciones, cancelaciones) en F3 |
 | R3 | Complejidad del motor de workflows (configuraciones rotas que el Owner no sabe diagnosticar) | Media | Medio | Reglas declarativas acotadas (sin scripting), validación íntegra fail-closed con errores semánticos en español, no-spam garantizado en recordatorios |
 | R4 | El pairing con Hermes (gateway per-sender, canales, skills) cambia con el runtime | Media | Alto | Smokes de canal por fase; versiones verificadas documentadas; seguimiento del contrato de gateway del proyecto de referencia |
-| R5 | El build de Astro en el pipeline de release rompe el binario único | Baja | Medio | CI compila web → embed → build Go desde F4; smoke del release con panel servido |
+| R5 | El build de estilos (`web/`, Astro) en el pipeline de release rompe el binario único | Baja | Medio | CI compila web → embed → build Go desde F4; smoke del release con panel servido |
 | R6 | Staff remoto sin acceso SSH no llega al panel | Media | Medio | Recetas opt-in documentadas (**Tailcat recomendada para staff sin SSH** / Caddy+HTTPS / Tailscale) elegibles por el dueño; asunción explícita registrada en §3.3 |
 | R7 | Uso por encima del techo micro (pyme) con expectativas de performance | Baja | Medio | Techo validado en CI y declarado en la documentación; índices y paginación revisadas al cruzar el techo |
 
