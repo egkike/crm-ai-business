@@ -78,7 +78,7 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   Superficie: `scripts/install.sh`, `scripts/install_test.sh`, `scripts/uninstall.sh`,
   `scripts/uninstall_test.sh`, `scripts/install-smoke.sh`, `.github/workflows/smoke-installer.yml`,
   `.github/workflows/ci.yml`, `odd/tasks/backlog.md`, `odd/tasks/backlog-sweep-2.md`,
-  `odd/tasks/install-release.md` (Log si pasa de fase). · commit: `—`
+  `odd/tasks/install-release.md` (Log si pasa de fase). · commit: `fix(release): pagar los advisories del smoke y del instalador (S1)`
 - **T2 · S3,S13** · con verificador (`Risk: item 5`) · **10 filas** de `review-846a09996cf0e84e`:
   R1-yaml-parser-fragility, R2-001, R2-002, R2-003, R2-004, R2-005, R3-extra-formats-uncompared,
   R3-guard-dangling-symlink, R3-installer-regex-indent, R3-tag-trigger-first-match. · commit: `—`
@@ -121,3 +121,17 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   decisiones en bloque en S8 y la Migración 13 con su verificador por `Risk: item 1`.
   Falta registrada: `cancel-in-progress: true` no tenía fila en el ledger; se registra y paga en
   T1.
+- **L3** (2026-12-23, T1/S2 entregada — issue #278): se pagan las 21 filas de S1 más las dos
+  sin fila (`cancel-in-progress` y el pty de `uninstall_test.sh`), 23 en total. El ledger pasa a
+  `Abiertos 53`, `Aceptados 57`, `Cerrados 301 = 290 Fixed + 11 Obsolete` (verify-backlog exit 0).
+  Evidencia por fila en `odd/tasks/backlog.md` `## Cerrados`; suites `scripts/install_test.sh`
+  89/89 y `scripts/uninstall_test.sh` 33/33, `bash -n` y shellcheck limpios, `actionlint`
+  limpio salvo el SC2086 preexistente de `ci.yml:43` (corregido en el mismo commit). **Corte de
+  slice**: 620 líneas en el commit de la unidad (484 ins + 136 del; 741 en el rango desde
+  `origin/main` con el commit del documento), por encima de la guía de ~400; la unidad paga 23
+  filas cohesivas de un mismo subsistema (smoke/instalador incluyendo su ledger y Log) y partirlas
+  rompería la obligación de pagar cada fila en el commit que la paga. Se registra el corte en vez
+  de reescribir la historia. Verificador independiente PASS (S2/S13/S14) con advisories corregidos
+  antes de quemar recibo: nombres de step del workflow con la versión resuelta, versión por env
+  en `run:` y este recuento. La trampa 76 (pty de `uninstall_test.sh`) es portabilidad BSD: en
+  Linux el harness viejo también pasa 33/33, así que su prueba real es el job macOS.

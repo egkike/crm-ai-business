@@ -31,13 +31,14 @@
 # nothing; an absent check is what blocks a required status. The Linux leg is gated by
 # the same filter so a docs-only PR does not download a release twice for no reason.
 #
-# THE FILTER IS NARROWER THAN THE PRECEDENT'S, for a different reason. Their smoke
-# builds the binary locally from a `file://` fake release, so their filter has to
-# follow the Go tree (`setup/**`, `go.mod`). Ours installs the PUBLISHED artifact, so
-# it consumes exactly two things: the installer scripts it EXECUTES and this file. No
-# `internal/**`, no `cmd/**`, no `go.mod`/`go.sum`: this workflow never runs `go
-# build`, so a Go change cannot alter its outcome (the Go pipeline is `ci`'s job, and
-# the darwin compile gate is the cross-build pair added to `ci`).
+# THE FILTER COVERS THE INSTALLER SCRIPTS AND THE PRODUCT SURFACE THE SMOKE ASSERTS.
+# Ours installs the PUBLISHED artifact, so the direct inputs are the scripts it
+# EXECUTES, the offline suites that pin their contracts, and this file. It also
+# follows the Go and panel sources (`cmd/**`, `internal/**`, `web/**`, `go.mod`,
+# `go.sum`): a change there can alter the panel/embed contract this smoke asserts, so
+# it must exercise the only e2e check of the published artifact (R3-003). Manual
+# `workflow_dispatch` and `release: published` events bypass the filter entirely, so
+# a published release is always smoked against its own tag (R3-002/R3-003).
 #
 # ARCH HONESTY: `macos-15` is arm64, so the macOS leg executes
 # `crm-ai-business_<VER>_darwin_arm64.tar.gz` and the Linux leg executes
@@ -59,22 +60,25 @@ on:
   pull_request:
   push:
     branches: [main]
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version to smoke (bare, e.g. 1.0.0); empty uses the resolved default"
+        required: false
+        default: ""
 
-# A superseded run is worth cancelling here: this workflow downloads a release and
-# provisions a macOS runner, and nothing it produces is a deployable artifact. The
-# release workflow is the opposite case and says so in its own file.
+# NEVER cancel an in-flight smoke (trap 75, backlog-sweep-2 S1): a cancelled run is
+# cancelled native evidence for that commit, and the macOS leg is scarce enough that
+# re-running it also costs queue time. GitHub keeps the newest pending run and lets
+# the running one finish, so no superseded run is killed mid-proof.
 concurrency:
   group: smoke-installer-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
-
-env:
-  # The RC pre-release that exercises the real GoReleaser contract without consuming
-  # 1.0.0 (owner decision recorded in odd/tasks/install-release.md, 2026-12-10).
-  SMOKE_VERSION: "1.0.0-rc.1"
 
 jobs:
   # The path filter only decides WHETHER the two installer jobs run; it never decides
@@ -86,17 +90,53 @@ jobs:
     timeout-minutes: 5
     outputs:
       installer: ${{ steps.filter.outputs.installer }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The five paths are the complete set of inputs this workflow consumes: the three
-      # scripts it executes (install.sh and uninstall.sh are the operator path,
-      # install-smoke.sh is the smoke itself), the offline suite that pins the
-      # installer's contract (a change there means the contract moved) and this file.
-      # Adding a path here that the smoke does not read would only spend runner time.
+      # Resolve the published version to smoke from the event, an explicit dispatch
+      # input, the repository variable SMOKE_VERSION when set, or the latest GitHub
+      # release; the RC fallback is only for a repo with no release at all yet.
+      # Publishing 1.0.0 therefore smokes 1.0.0, not the RC the old env pinned.
+      - name: Resolve smoke version
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REPO_VAR: ${{ vars.SMOKE_VERSION }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${RELEASE_TAG:-}"
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            version="${INPUT_VERSION}"
+          fi
+          if [ -z "${version}" ] && [ -n "${REPO_VAR:-}" ]; then
+            version="${REPO_VAR}"
+          fi
+          if [ -z "${version}" ]; then
+            version="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq .tagName 2>/dev/null || true)"
+          fi
+          if [ -z "${version}" ]; then
+            version="1.0.0-rc.1"
+          fi
+          version="${version#v}"
+          if [ -z "${version}" ]; then
+            echo "::error::could not resolve a release version to smoke"
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "resolved smoke version: ${version}"
+
+      # The paths are the inputs this workflow consumes: the scripts it executes
+      # (install.sh and uninstall.sh are the operator path, install-smoke.sh is the
+      # smoke itself), the offline suites that pin those contracts, this file, and the
+      # Go/panel sources whose embed/panel contract the smoke asserts (R3-003).
+      # `workflow_dispatch` and `release` have no diff base for paths-filter, so the
+      # step is skipped and the jobs run unconditionally for those events (R3-002).
       - name: Filter paths
         id: filter
+        if: github.event_name != 'workflow_dispatch' && github.event_name != 'release'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           filters: |
@@ -105,12 +145,18 @@ jobs:
               - 'scripts/uninstall.sh'
               - 'scripts/install-smoke.sh'
               - 'scripts/install_test.sh'
+              - 'scripts/uninstall_test.sh'
               - '.github/workflows/smoke-installer.yml'
+              - 'cmd/**'
+              - 'internal/**'
+              - 'web/**'
+              - 'go.mod'
+              - 'go.sum'
 
   install-linux:
     name: Installer smoke (Linux)
     needs: changes
-    if: needs.changes.outputs.installer == 'true'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'release' || needs.changes.outputs.installer == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -121,13 +167,15 @@ jobs:
       # and it has no skip path — a missing tool is a failure there, not a green run
       # with nothing proven. Exit 0 means the published release was installed, served a
       # real panel and was uninstalled clean.
-      - name: Installer smoke against the published v${{ env.SMOKE_VERSION }} release
-        run: bash scripts/install-smoke.sh --version "${SMOKE_VERSION}"
+      - name: Installer smoke against the published v${{ needs.changes.outputs.version }} release
+        env:
+          SMOKE_VERSION_RESOLVED: ${{ needs.changes.outputs.version }}
+        run: bash scripts/install-smoke.sh --version "$SMOKE_VERSION_RESOLVED"
 
   install-macos:
     name: Installer smoke (macOS)
     needs: changes
-    if: needs.changes.outputs.installer == 'true'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'release' || needs.changes.outputs.installer == 'true'
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -144,5 +192,7 @@ jobs:
       # Worth recording from the first real run: the checksummed asset this leg executes
       # is darwin/arm64 (see ARCH HONESTY above), and `bash` here is macOS 3.2 — the
       # script is written for it on purpose.
-      - name: Installer smoke against the published v${{ env.SMOKE_VERSION }} release
-        run: bash scripts/install-smoke.sh --version "${SMOKE_VERSION}"
+      - name: Installer smoke against the published v${{ needs.changes.outputs.version }} release
+        env:
+          SMOKE_VERSION_RESOLVED: ${{ needs.changes.outputs.version }}
+        run: bash scripts/install-smoke.sh --version "$SMOKE_VERSION_RESOLVED"

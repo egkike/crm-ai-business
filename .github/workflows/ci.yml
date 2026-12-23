@@ -43,7 +43,7 @@ jobs:
         run: |
           UNFORMATTED="$(gofmt -l .)"
           if [ -n "$UNFORMATTED" ]; then
-            echo "::error::archivos sin formato gofmt:" $UNFORMATTED
+            echo "::error::archivos sin formato gofmt:" "$UNFORMATTED"
             exit 1
           fi
 
@@ -157,3 +157,11 @@ jobs:
       # suite's darwin specifics are, and that gap is named instead of implied.
       - name: install.sh offline suite
         run: bash scripts/install_test.sh
+
+      # The uninstaller's contract, offline: the same sandboxed harness with the
+      # service managers stubbed pins the dry-run default, `--yes` footprint removal,
+      # the `--purge-data` / `--purge-skill` double gate driven through a real pty,
+      # and fail-closed MCP_DB_PATH handling (R3-006, review-1e8420c0e03d8abd).
+      # It ran in no workflow before S1; the smoke only touched its happy path.
+      - name: uninstall.sh offline suite
+        run: bash scripts/uninstall_test.sh

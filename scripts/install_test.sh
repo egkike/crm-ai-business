@@ -44,6 +44,13 @@ asset_name() {
 	printf 'crm-ai-business_%s_%s_%s.tar.gz\n' "${VERSION_UNDER_TEST}" "$1" "$2"
 }
 
+# The accepted download ceiling is a single constant in the installer; the tests
+# read it from there instead of repeating the literal, so the guard, --help and
+# the expectation cannot drift apart (R2-001, review-bbb4cb837e1ba1fb).
+max_download_timeout() {
+	sed -n 's/^readonly MAX_DOWNLOAD_TIMEOUT=\([0-9][0-9]*\).*$/\1/p' "$INSTALLER" | head -n 1
+}
+
 WORK=""
 STUBS=""
 FIXTURES=""
@@ -1013,6 +1020,24 @@ case_help_exits_zero() {
 	assert_path_absent "${SANDBOX}/home/.local/bin" || return 1
 }
 
+# R2-001 (review-bbb4cb837e1ba1fb) + R4-001: the ceiling comes from ONE constant
+# and --help states the arithmetic worst case at that ceiling, not only that a
+# retry multiplies the value.
+case_help_documents_the_download_ceiling_from_one_constant() {
+	local ceiling=""
+	ceiling="$(max_download_timeout)"
+	if [ -z "$ceiling" ]; then
+		fail_msg "expected scripts/install.sh to define readonly MAX_DOWNLOAD_TIMEOUT=<n>"
+		return 1
+	fi
+	run_install --help
+	assert_status_zero || return 1
+	assert_output_contains "range 1 to ${ceiling}" || return 1
+	assert_output_contains "4 days per file" || return 1
+	assert_output_contains "8 days per install" || return 1
+	assert_no_download || return 1
+}
+
 case_unknown_flag_aborts() {
 	run_install --no-such-flag
 	assert_status_nonzero || return 1
@@ -1225,6 +1250,14 @@ case_download_timeout_flag_is_honoured() {
 }
 
 case_invalid_download_timeout_aborts() {
+	local ceiling="" over=""
+	ceiling="$(max_download_timeout)"
+	if [ -z "$ceiling" ]; then
+		fail_msg "expected scripts/install.sh to define readonly MAX_DOWNLOAD_TIMEOUT=<n>"
+		return 1
+	fi
+	over=$((ceiling + 1))
+
 	run_install --version "$VERSION_UNDER_TEST" --download-timeout abc
 	assert_status_nonzero || return 1
 	assert_output_contains 'invalid --download-timeout' || return 1
@@ -1239,13 +1272,32 @@ case_invalid_download_timeout_aborts() {
 	# deciding, so before this guard the value was passed straight to `curl --max-time`.
 	run_install --version "$VERSION_UNDER_TEST" --download-timeout 99999999999999999999
 	assert_status_nonzero || return 1
-	assert_output_contains 'at most 86400 seconds' || return 1
+	assert_output_contains "at most ${ceiling} seconds" || return 1
 	assert_no_download || return 1
 
 	# Just past the ceiling, still inside the integer range: the numeric branch decides.
-	run_install --version "$VERSION_UNDER_TEST" --download-timeout 86401
+	run_install --version "$VERSION_UNDER_TEST" --download-timeout "$over"
 	assert_status_nonzero || return 1
-	assert_output_contains 'at most 86400 seconds' || return 1
+	assert_output_contains "at most ${ceiling} seconds" || return 1
+	assert_no_download || return 1
+
+	# R3-leading-zero-length-guard (review-bbb4cb837e1ba1fb): leading zeros must
+	# not turn an in-range value into a shape rejection with the wrong reason.
+	run_install --version "$VERSION_UNDER_TEST" --download-timeout 000010 --install-dir "${SANDBOX}/leading-zero-ok"
+	assert_status_zero || return 1
+	if ! grep -Eq -- '--max-time 10( |$)' "$CURL_ARGS_LOG"; then
+		fail_msg "expected --download-timeout 000010 to be normalised to --max-time 10; invocations:"
+		sed 's/^/      | /' "$CURL_ARGS_LOG" >&2
+		return 1
+	fi
+	assert_output_not_contains "at most ${ceiling} seconds" || return 1
+	: >"$CURL_LOG"
+
+	# All-zero spellings are zero seconds: reject them for the right reason.
+	run_install --version "$VERSION_UNDER_TEST" --download-timeout 000000
+	assert_status_nonzero || return 1
+	assert_output_contains 'must be greater than 0' || return 1
+	assert_output_not_contains 'at most' || return 1
 	assert_no_download || return 1
 }
 
@@ -1499,6 +1551,9 @@ case_service_installed() {
 	assert_service_log_contains 'systemctl --user daemon-reload' || return 1
 	assert_service_log_contains 'systemctl --user enable --now crm-ai-business.service' || return 1
 	assert_service_log_contains 'loginctl enable-linger' || return 1
+	# The smoke reverts linger only when this run actually enabled it (R4-004,
+	# review-1e8420c0e03d8abd): a successful enable leaves an explicit marker.
+	assert_output_contains 'linger enabled' || return 1
 	return 0
 }
 
@@ -2628,6 +2683,7 @@ main() {
 	run_case download_bounds_each_attempt case_download_bounds_each_attempt
 	run_case download_timeout_flag_is_honoured case_download_timeout_flag_is_honoured
 	run_case invalid_download_timeout_aborts case_invalid_download_timeout_aborts
+	run_case help_documents_the_download_ceiling_from_one_constant case_help_documents_the_download_ceiling_from_one_constant
 	run_case checksums_without_asset_line_aborts case_checksums_without_asset_line_aborts
 	run_case dry_run_writes_nothing case_dry_run_writes_nothing
 	run_case path_hint_with_trailing_slash case_path_hint_with_trailing_slash

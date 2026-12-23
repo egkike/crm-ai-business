@@ -35,7 +35,7 @@
 #      whole sandbox: if anything named after the product survives, the smoke is
 #      red.
 #
-# # The systemd/launchd question (why there is no stub here)
+# The systemd/launchd question (why there is no stub here)
 #
 # scripts/install_test.sh stubs `systemctl`/`loginctl`/`systemd-analyze`/`launchctl`
 # on purpose: it asserts what the installer ASKS FOR, and the only way to see the
@@ -64,7 +64,7 @@
 # by the installed binary", and the answer must not depend on whether a CI runner
 # happens to have a user session.
 #
-# # Sandbox, and why the environment file is seeded first
+# Sandbox, and why the environment file is seeded first
 #
 # Nothing outside a `mktemp -d` sandbox is touched, with ONE exception documented below
 # (`loginctl enable-linger`, which the installer runs and this script reverses): HOME, XDG_CONFIG_HOME,
@@ -76,10 +76,13 @@
 # which `install.sh` runs when it writes the unit: linger is a login-session policy,
 # not a product artifact, so the uninstaller keeps it on purpose (S13). The smoke
 # records whether the host already had linger enabled BEFORE installing, and in
-# cleanup it disables linger only when IT was the one that enabled it — a host that
-# already had it keeps it, because disabling somebody's pre-existing policy would
-# break their own services. Without that, this script would mutate the operator's
-# machine while claiming it touched nothing outside its temporary directory.
+# cleanup it disables linger only when THIS RUN was the one that enabled it — a host
+# that already had it keeps it, because disabling somebody's pre-existing policy would
+# break their own services, and a linger someone else enables during the run is not
+# this run's to reverse (R4-004). If the reversal fails, cleanup turns the run red
+# instead of reporting success over a host it left changed (R1-host-linger). Without
+# that, this script would mutate the operator's machine while claiming it touched
+# nothing outside its temporary directory.
 #
 # On macOS that is not enough on its own: launchd does NOT inherit
 # this shell's environment, and the agent's environment is baked from the
@@ -94,7 +97,7 @@
 # overwrites an existing env file, and it is what lets `--purge-data` delete a
 # database that genuinely lived inside the sandbox.
 #
-# # What this script never does
+# What this script never does
 #
 # It never skips, and it cannot go green without executing the criteria above:
 # `script` (the pty driver the uninstall gate needs) missing is a FAILURE, not a
@@ -104,6 +107,13 @@
 #
 # Usage: bash scripts/install-smoke.sh [--version <v>] [--keep] [--help]
 # Exit 0 only when every step above passed.
+#
+# Environment knobs for the pty gate (tuning only — the defaults are what CI proves):
+#   PTY_FEED_ATTEMPTS  budget ticks the pty is held open waiting for the uninstaller
+#                      gate (default 240; with the default 0.25s tick that is 60s)
+#   PTY_FEED_INTERVAL  seconds per tick (default 0.25; falls back to 1s with a visible
+#                      notice on hosts whose `sleep` lacks fractional seconds)
+# Both are validated up front and the effective budget is announced in the log.
 
 set -euo pipefail
 
@@ -128,13 +138,26 @@ readonly PANEL_PORT=3002
 # binary started by this script on a loaded runner; both are ceilings, not waits.
 readonly SERVICE_WAIT_TICKS=20
 readonly BINARY_WAIT_TICKS=60
+# How long a process we started may take to die after SIGTERM (0.1s ticks, 5s).
+readonly STOP_GRACE_TICKS=50
+# Default pty-gate wait budget: 240 ticks x 0.25s = 60s, generous for a slow runner
+# and still bounded (a hung gate fails by name before the job timeout).
+readonly DEFAULT_PTY_FEED_ATTEMPTS=240
+readonly DEFAULT_PTY_FEED_INTERVAL=0.25
 
 SMOKE_VERSION="${SMOKE_VERSION:-1.0.0-rc.1}"
 KEEP=0
 # Whether the host ALREADY had `loginctl enable-linger` before the installer ran. 0
-# means "the smoke may reverse it", 1 means "it is the operator's policy, leave it"
-# (and it is the default so an unset value can never disable somebody's linger).
-LINGER_WAS_ON=0
+# means "the run may reverse linger if IT enabled it", 1 means "it is the operator's
+# policy or was never measured, leave it". Safe default is 1 so an early failure can
+# never disable somebody's linger.
+LINGER_WAS_ON=1
+# Set to 1 only when THIS RUN's installer reported that it enabled linger (R4-004).
+LINGER_ENABLED_BY_RUN=0
+# pty-gate wait budget (validated and announced before the download).
+PTY_FEED_ATTEMPTS="${PTY_FEED_ATTEMPTS:-$DEFAULT_PTY_FEED_ATTEMPTS}"
+PTY_FEED_INTERVAL="${PTY_FEED_INTERVAL:-$DEFAULT_PTY_FEED_INTERVAL}"
+PTY_SCRIPT_PID=""
 
 PLATFORM_OS=""
 PLATFORM_ARCH=""
@@ -176,15 +199,21 @@ Options:
   --keep         keep the sandbox directory and print its path on exit (debugging)
   --help, -h     show this help and exit 0
 
-Requires: bash, curl, tar, a SHA256 tool (sha256sum, or shasum on macOS) and a
-usable \`script\` for the pty that answers the uninstaller's /dev/tty gate. A
+Requires: bash, curl, tar, mkfifo, a SHA256 tool (sha256sum, or shasum on macOS)
+and a usable \`script\` for the pty that answers the uninstaller's /dev/tty gate. A
 missing \`script\` is a FAILURE, not a skip: this smoke has no assertion it is
 allowed to skip.
 
+Environment:
+  PTY_FEED_ATTEMPTS  ticks the pty stays open for the uninstaller gate (default 240)
+  PTY_FEED_INTERVAL  seconds per tick (default 0.25; falls back to 1 when the host
+                     has no fractional sleep)
+
 The sandbox owns HOME, XDG_CONFIG_HOME, XDG_DATA_HOME and TMPDIR; nothing outside
 it is read or written, with ONE documented exception: the installer enables
-loginctl linger when it writes the unit, and this smoke disables it again when it
-was the one that enabled it (a host that already had linger keeps it). The panel is
+loginctl linger when it writes the unit, and this smoke disables it again when this
+run was the one that enabled it (a host that already had linger, or someone else's
+linger enabled during the run, keeps it). The panel is
 expected on 127.0.0.1:${PANEL_PORT} and the smoke fails if that port is already
 answering before it installs anything.
 EOF
@@ -259,7 +288,7 @@ detect_platform() {
 
 require_tools() {
 	local missing="" tool=""
-	for tool in curl tar mktemp script; do
+	for tool in curl tar mktemp mkfifo script; do
 		if ! command -v "$tool" >/dev/null 2>&1; then
 			missing="${missing} ${tool}"
 		fi
@@ -281,6 +310,52 @@ require_tools() {
 	fi
 }
 
+# validate_pty_feed_settings validates the tunable pty-gate budget up front and
+# announces the effective limit, so a bad knob is a named failure instead of a
+# silent single-write fallback (R3-1/R4-001/R4-002, review-d4ebd80f67d61efe).
+validate_pty_feed_settings() {
+	case "$PTY_FEED_ATTEMPTS" in
+	'' | *[!0-9]*)
+		fail "invalid PTY_FEED_ATTEMPTS: '${PTY_FEED_ATTEMPTS}' (expected a whole number of ticks, e.g. 240)"
+		;;
+	esac
+	if [ "$PTY_FEED_ATTEMPTS" -lt 1 ]; then
+		fail "invalid PTY_FEED_ATTEMPTS: '${PTY_FEED_ATTEMPTS}' (must be greater than 0)"
+	fi
+	case "$PTY_FEED_INTERVAL" in
+	'' | *[!0-9.]* | .* | *. | *.*.*)
+		fail "invalid PTY_FEED_INTERVAL: '${PTY_FEED_INTERVAL}' (expected seconds as a decimal number, e.g. 0.25)"
+		;;
+	esac
+	if ! awk -v v="$PTY_FEED_INTERVAL" 'BEGIN { exit !(v > 0) }'; then
+		fail "invalid PTY_FEED_INTERVAL: '${PTY_FEED_INTERVAL}' (must be greater than 0)"
+	fi
+	# A host whose sleep lacks fractional seconds must not silently drop to a
+	# single write: fall back to whole-second ticks and say so visibly. The probe
+	# is a tiny sleep, not the configured interval, so an integer or large tick
+	# costs nothing here.
+	case "$PTY_FEED_INTERVAL" in
+	*.*)
+		if ! sleep 0.01 2>/dev/null; then
+			info "pty feed: fractional sleep '${PTY_FEED_INTERVAL}' is unavailable on this host; using 1s ticks instead"
+			PTY_FEED_INTERVAL=1
+		fi
+		;;
+	esac
+	info "pty gate wait budget: ${PTY_FEED_ATTEMPTS} ticks x ${PTY_FEED_INTERVAL}s (tune with PTY_FEED_ATTEMPTS / PTY_FEED_INTERVAL)"
+}
+
+# record_linger_enabled_from_log inspects the installer log for the explicit
+# success marker of `loginctl enable-linger`, so cleanup reverses linger only
+# when THIS RUN enabled it (R4-004).
+record_linger_enabled_from_log() {
+	local log="$1"
+	if [ -f "$log" ] && grep -q 'install: linger enabled:' "$log" 2>/dev/null; then
+		LINGER_ENABLED_BY_RUN=1
+		info "this run enabled loginctl linger (the installer reported it); cleanup will reverse it when the host had none"
+	fi
+}
+
 sha256_verify() {
 	# $1 is a sha256sum-format file whose only line names the asset in the cwd.
 	local file="$1"
@@ -295,7 +370,15 @@ prepare_sandbox() {
 	# Recorded BEFORE anything runs: `install.sh` enables loginctl linger when it writes
 	# the unit, and the uninstaller keeps it (S13). That is the only host-level effect
 	# this run can cause, so the pre-state decides whether cleanup may reverse it.
-	if [ "$PLATFORM_OS" = "linux" ] && linger_is_on; then
+	# Explicitly record both outcomes (0 = absent, 1 = present) instead of relying on
+	# the safe default, which would otherwise stay 1 on a host that had none.
+	if [ "$PLATFORM_OS" = "linux" ]; then
+		if linger_is_on; then
+			LINGER_WAS_ON=1
+		else
+			LINGER_WAS_ON=0
+		fi
+	else
 		LINGER_WAS_ON=1
 	fi
 
@@ -358,38 +441,86 @@ linger_is_on() {
 	return 1
 }
 
+# stop_process_bounded sends SIGTERM to $1, waits at most STOP_GRACE_TICKS short
+# ticks, then escalates to SIGKILL and reaps it. Returns 1 only when the process
+# survives even SIGKILL; every wait in this script is bounded by it (R4-003).
+stop_process_bounded() {
+	local pid="$1" ticks=0 max_ticks="$STOP_GRACE_TICKS" tick="0.1"
+	if ! sleep 0.1 2>/dev/null; then
+		tick="1"
+		max_ticks=5
+	fi
+	kill -TERM "$pid" 2>/dev/null || true
+	while kill -0 "$pid" 2>/dev/null; do
+		if [ "$ticks" -ge "$max_ticks" ]; then
+			kill -KILL "$pid" 2>/dev/null || true
+			wait "$pid" 2>/dev/null || true
+			if kill -0 "$pid" 2>/dev/null; then
+				return 1
+			fi
+			return 0
+		fi
+		sleep "$tick" 2>/dev/null || sleep 1
+		ticks=$((ticks + 1))
+	done
+	wait "$pid" 2>/dev/null || true
+	return 0
+}
+
 cleanup() {
-	if [ -n "$SERVER_PID" ]; then
-		kill -TERM "$SERVER_PID" 2>/dev/null || true
-		wait "$SERVER_PID" 2>/dev/null || true
+	local status=$?
+	local restore_failed=0
+	trap - EXIT INT TERM
+
+	# Bounded waits: a child that ignored SIGTERM must not hang cleanup.
+	if [ -n "${SERVER_PID:-}" ]; then
+		if ! stop_process_bounded "$SERVER_PID"; then
+			info "warning: the process this smoke started (pid ${SERVER_PID}) survived SIGKILL"
+		fi
 		SERVER_PID=""
 	fi
-	# Safety net for a FAILED run: if the smoke stops before the uninstall, an agent the
-	# installer loaded would otherwise keep running against a sandbox that is about to be
-	# deleted. Best effort and silent: the uninstall path (and its own warnings) is the
-	# one that has to be proven, and this only prevents a leftover job on the host.
-	if [ "${PLATFORM_OS:-}" = "darwin" ] && [ -e "${PLIST_PATH:-}" ] && command -v launchctl >/dev/null 2>&1; then
+	if [ -n "${PTY_SCRIPT_PID:-}" ] && kill -0 "$PTY_SCRIPT_PID" 2>/dev/null; then
+		stop_process_bounded "$PTY_SCRIPT_PID" >/dev/null 2>&1 || true
+	fi
+	PTY_SCRIPT_PID=""
+	# Safety net for a FAILED run: if the smoke stops before the uninstall, an agent or
+	# service the installer loaded would otherwise keep running against a sandbox that
+	# is about to be deleted. Linux needs the systemd counterpart of the launchd
+	# bootout below, or the next run fails on the still-busy panel port (R4-001).
+	if [ "${PLATFORM_OS:-}" = "darwin" ] && [ -n "${PLIST_PATH:-}" ] && [ -e "${PLIST_PATH}" ] && command -v launchctl >/dev/null 2>&1; then
 		launchctl bootout "gui/$(id -u)/${LAUNCHD_LABEL}" >/dev/null 2>&1 || true
+	fi
+	if [ "${PLATFORM_OS:-}" = "linux" ] && [ -n "${UNIT_PATH:-}" ] && [ -e "$UNIT_PATH" ] && command -v systemctl >/dev/null 2>&1; then
+		systemctl --user disable --now "${UNIT_NAME}" >/dev/null 2>&1 || true
 	fi
 	# The host-level effect the sandbox cannot contain: the installer enabled linger so
 	# the unit could outlive the login session, and the uninstaller kept it on purpose.
 	# This run must not leave the operator's machine different from how it found it, so it
-	# is reversed ONLY when the host had none before (LINGER_WAS_ON=0). Best effort: a
-	# refusal is reported and the run keeps its real verdict.
-	if [ "${PLATFORM_OS:-}" = "linux" ] && [ "${LINGER_WAS_ON:-1}" = "0" ] && command -v loginctl >/dev/null 2>&1 && linger_is_on; then
+	# is reversed ONLY when the host had none before AND THIS RUN enabled it (R4-004).
+	# A refusal to restore is a FAILURE of the run (R1-host-linger): reporting success
+	# over a host left changed is worse than a red smoke.
+	if [ "${PLATFORM_OS:-}" = "linux" ] && [ "${LINGER_WAS_ON:-1}" = "0" ] && [ "${LINGER_ENABLED_BY_RUN:-0}" = "1" ] && command -v loginctl >/dev/null 2>&1 && linger_is_on; then
 		if loginctl disable-linger "$(id -un)" >/dev/null 2>&1; then
 			info "host restored: loginctl disable-linger (this run enabled it; the host had none)"
 		else
 			info "could not disable the linger this run enabled (loginctl refused): this host keeps it"
+			restore_failed=1
 		fi
 	fi
-	if [ -n "$SANDBOX" ] && [ -d "$SANDBOX" ]; then
+	if [ -n "${SANDBOX:-}" ] && [ -d "$SANDBOX" ]; then
 		if [ "$KEEP" -eq 1 ]; then
 			info "sandbox kept (--keep): ${SANDBOX}"
 		else
 			rm -rf "$SANDBOX" 2>/dev/null || true
 		fi
 	fi
+	if [ "$restore_failed" -eq 1 ]; then
+		printf 'FAIL - this run enabled loginctl linger and could not restore the host: loginctl disable-linger %s was refused\n' "$(id -un)" >&2
+		if [ "$status" -eq 0 ]; then
+			status=1
+		fi
+	fi
+	exit "$status"
 }
 
 # panel_answers prints the HTTP status the panel's login answers, or 000 when
@@ -409,13 +540,15 @@ assert_panel_port_is_free() {
 }
 
 verify_published_release() {
-	local dir="${WORK}/release" extract="${WORK}/release/extracted" digest_line="" extracted_binary=""
+	local dir="${WORK}/release" extract="${WORK}/release/extracted" digest_count="" extracted_binary=""
 
 	mkdir -p "$dir" "$extract" || fail "could not create ${dir}"
 	info "downloading the published release: ${ASSET_URL}"
-	curl -fsSL --connect-timeout 10 --max-time 600 -o "${dir}/${CHECKSUMS_NAME}" "$CHECKSUMS_URL" ||
+	# --retry covers a transient 5xx or cut connection from the release host; a
+	# transient is not an installer defect and must not redden the smoke (R4-002).
+	curl -fsSL --retry 3 --retry-delay 2 --retry-max-time 120 --connect-timeout 10 --max-time 600 -o "${dir}/${CHECKSUMS_NAME}" "$CHECKSUMS_URL" ||
 		fail "could not download ${CHECKSUMS_URL} — a published release without its checksums file is a broken release contract"
-	curl -fsSL --connect-timeout 10 --max-time 600 -o "${dir}/${ASSET_NAME}" "$ASSET_URL" ||
+	curl -fsSL --retry 3 --retry-delay 2 --retry-max-time 120 --connect-timeout 10 --max-time 600 -o "${dir}/${ASSET_NAME}" "$ASSET_URL" ||
 		fail "could not download ${ASSET_URL} — the release does not publish the asset the installer names for ${PLATFORM_OS}/${PLATFORM_ARCH}"
 	ok "downloaded ${ASSET_NAME} and ${CHECKSUMS_NAME}"
 
@@ -423,9 +556,9 @@ verify_published_release() {
 	# line for THIS asset, and its absence is a failure, never a skipped comparison.
 	awk -v want="${ASSET_NAME}" 'NF >= 2 { name = $2; sub(/^\*/, "", name); if (name == want) print }' \
 		"${dir}/${CHECKSUMS_NAME}" >"${dir}/asset.sha256"
-	digest_line="$(grep -c . "${dir}/asset.sha256" || true)"
-	if [ "$digest_line" != "1" ]; then
-		fail "${CHECKSUMS_NAME} carries ${digest_line} line(s) for ${ASSET_NAME}, expected exactly 1"
+	digest_count="$(grep -c . "${dir}/asset.sha256" || true)"
+	if [ "$digest_count" != "1" ]; then
+		fail "${CHECKSUMS_NAME} carries ${digest_count} line(s) for ${ASSET_NAME}, expected exactly 1"
 	fi
 	ok "checksums file names ${ASSET_NAME} exactly once"
 
@@ -472,9 +605,11 @@ install_release() {
 	# Hermes step would otherwise stop and ask on /dev/tty.
 	info "installing with scripts/install.sh (published artifact, default paths)"
 	if ! bash "$INSTALLER" --version "$SMOKE_VERSION" --skip-skill >"$log" 2>&1; then
+		record_linger_enabled_from_log "$log"
 		sed 's/^/      | /' "$log" >&2 || true
 		fail "scripts/install.sh failed to install ${SMOKE_VERSION}"
 	fi
+	record_linger_enabled_from_log "$log"
 	sed 's/^/      | /' "$log"
 
 	if [ ! -x "$TARGET" ]; then
@@ -551,12 +686,14 @@ start_the_installed_binary() {
 }
 
 stop_the_started_binary() {
-	if [ -z "$SERVER_PID" ]; then
+	local pid="$SERVER_PID"
+	if [ -z "$pid" ]; then
 		return 0
 	fi
-	kill -TERM "$SERVER_PID" 2>/dev/null || true
-	wait "$SERVER_PID" 2>/dev/null || true
 	SERVER_PID=""
+	if ! stop_process_bounded "$pid"; then
+		fail "the process this smoke started (pid ${pid}) did not stop after SIGTERM and SIGKILL"
+	fi
 	ok "the process this smoke started is stopped"
 }
 
@@ -639,7 +776,7 @@ script_style() {
 }
 
 uninstall_release() {
-	local style="" inner="" raw="" status="" log="${WORK}/uninstall.log"
+	local style="" inner="" status="" log="${WORK}/uninstall.log" pty_in="${WORK}/pty.in" ticks=0
 
 	# The purge gate reads /dev/tty and demands the literal "yes", so the answer is fed
 	# through a REAL pty: a pipe cannot satisfy it, and this smoke must not fake the
@@ -650,32 +787,45 @@ uninstall_release() {
 	fi
 
 	inner="bash '${UNINSTALLER}' --yes --purge-data; printf '__STATUS:%s\\n' \$?"
-	# Feeds the gate's answer and keeps the pipe OPEN until the reader exits.
+	# Keep the pty's input side OPEN, with ONE `yes`, until the reader exits.
 	#
 	# Why not a plain `printf 'yes\n' |`: BSD/macOS `script` closes the pty as soon as
 	# ITS stdin reaches EOF, and the uninstaller asks for the answer only after it has
 	# already unloaded the agent and inspected the files. Observed on macos-15
 	# (run 49143715099): the transcript echoed `^D^H^Hyes` and the uninstaller died with
 	# "the terminal closed without an answer", failing a run whose panel assertions had
-	# ALL passed. Repeating the write is what keeps the pty's input side alive; the loop
-	# ends on the reader's EPIPE, so it never waits longer than the uninstaller takes.
-	feed_the_gate_answer() {
-		local attempt=0 attempts="${PTY_FEED_ATTEMPTS:-60}"
-		while [ "$attempt" -lt "$attempts" ]; do
-			printf 'yes\n' 2>/dev/null || return 0
-			sleep 0.25 2>/dev/null || return 0
-			attempt=$((attempt + 1))
-		done
-	}
+	# ALL passed. Repeating the write kept it alive but echoed extra `yes` lines into
+	# the transcript (R4-003); a FIFO held open for the whole wait keeps the pty alive
+	# with a single answer, and a bounded wait turns a hung gate into a named failure
+	# (R4-003/R4-001, review-1e8420c0e03d8abd and review-d4ebd80f67d61efe).
+	rm -f "$pty_in" "$log"
+	mkfifo "$pty_in" || fail "could not create the pty input FIFO ${pty_in}"
 	if [ "$style" = "gnu" ]; then
-		raw="$(feed_the_gate_answer | script -q -e -c "$inner" /dev/null 2>&1)" || true
+		script -q -e -c "$inner" /dev/null <"$pty_in" >"$log" 2>&1 &
 	else
-		raw="$(feed_the_gate_answer | script -q /dev/null sh -c "$inner" 2>&1)" || true
+		script -q /dev/null sh -c "$inner" <"$pty_in" >"$log" 2>&1 &
 	fi
-	printf '%s\n' "$raw" >"$log"
+	PTY_SCRIPT_PID=$!
+	exec 3<>"$pty_in"
+	printf 'yes\n' >&3 || true
+	while kill -0 "$PTY_SCRIPT_PID" 2>/dev/null; do
+		if [ "$ticks" -ge "$PTY_FEED_ATTEMPTS" ]; then
+			sed 's/^/      | /' "$log" >&2 2>/dev/null || true
+			stop_process_bounded "$PTY_SCRIPT_PID" >/dev/null 2>&1 || true
+			exec 3>&-
+			PTY_SCRIPT_PID=""
+			fail "the uninstaller did not finish within the pty gate wait budget (${PTY_FEED_ATTEMPTS} ticks x ${PTY_FEED_INTERVAL}s; tune PTY_FEED_ATTEMPTS / PTY_FEED_INTERVAL): the /dev/tty gate never answered or the uninstaller hung"
+		fi
+		sleep "$PTY_FEED_INTERVAL" 2>/dev/null || sleep 1
+		ticks=$((ticks + 1))
+	done
+	exec 3>&-
+	wait "$PTY_SCRIPT_PID" 2>/dev/null || true
+	PTY_SCRIPT_PID=""
 	sed 's/^/      | /' "$log"
+	info "pty gate resolved after ${ticks} tick(s) within the ${PTY_FEED_ATTEMPTS}-tick budget"
 
-	status="$(printf '%s\n' "$raw" | tr -d '\r' | sed -n 's/^__STATUS:\([0-9][0-9]*\)$/\1/p' | tail -1)"
+	status="$(tr -d '\r' <"$log" | sed -n 's/^__STATUS:\([0-9][0-9]*\)$/\1/p' | tail -1)"
 	if [ -z "$status" ]; then
 		fail "the uninstaller run under a pty never reported its exit status"
 	fi
@@ -760,9 +910,12 @@ main() {
 	parse_args "$@"
 	detect_platform
 	require_tools
-	prepare_sandbox
+	# The trap is installed BEFORE prepare_sandbox: a fail between mktemp -d and the
+	# old trap installation left the sandbox and linger behind (R3-005).
 	trap cleanup EXIT
 	trap 'exit 130' INT TERM
+	validate_pty_feed_settings
+	prepare_sandbox
 
 	assert_panel_port_is_free
 	verify_published_release
