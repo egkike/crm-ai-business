@@ -23,7 +23,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-GUARD="${ROOT}/scripts/release-guard.sh"
+GUARD="${RELEASE_GUARD_UNDER_TEST:-${ROOT}/scripts/release-guard.sh}"
 
 CASES_PASSED=0
 CASES_FAILED=0
@@ -66,9 +66,27 @@ add_bundle() {
 	printf '/* %s */\n' "$1" >"${SANDBOX}/internal/webassets/webdist/_astro/design-layer.$1.css"
 }
 
+# add_dangling_bundle writes a stylesheet NAME whose target does not exist: the leftover
+# of a deleted or half-copied build. `-e` is false for it while the glob still lists it.
+add_dangling_bundle() {
+	ln -s "${SANDBOX}/internal/webassets/webdist/_astro/gone.$1.css" \
+		"${SANDBOX}/internal/webassets/webdist/_astro/design-layer.$1.css"
+}
+
 run_guard() {
+	# A guard that never launched is a HARNESS failure, not a red case (R2-004): a
+	# directory or missing path cannot be run by bash (126/127), and counting that as
+	# "the guard refused" would make a broken harness look like a caught defect.
+	if [ ! -f "${GUARD}" ] || [ ! -r "${GUARD}" ]; then
+		printf 'harness error: release guard not runnable at %s\n' "${GUARD}" >&2
+		exit 2
+	fi
 	GUARD_OUTPUT="$(bash "${GUARD}" "$@" 2>&1)"
 	GUARD_STATUS=$?
+	if [ "${GUARD_STATUS}" -eq 126 ] || [ "${GUARD_STATUS}" -eq 127 ]; then
+		printf 'harness error: release guard failed to launch (status %s): %s\n' "${GUARD_STATUS}" "${GUARD_OUTPUT}" >&2
+		exit 2
+	fi
 }
 
 # assert_red requires a non-zero status AND a message naming the cause: a guard that
@@ -175,6 +193,86 @@ case_assets_ignores_a_non_css_asset_in_astro() {
 
 # --- the interface ------------------------------------------------------------
 
+case_assets_refuses_a_dangling_stylesheet_symlink() {
+	# A dangling `*.css` symlink under _astro is a leftover of a previous bundle: it is
+	# listed by the glob but `[ -e ]` is false for it, so counting only existing files
+	# skips it and a fresh bundle next to it reads as the only one.
+	new_sandbox
+	add_bundle abc123
+	add_dangling_bundle stale999
+	run_guard assets --root "${SANDBOX}"
+	assert_red "assets refuses a dangling stylesheet symlink next to a fresh bundle" "dangling symlink"
+	drop_sandbox
+}
+
+case_assets_refuses_a_lone_dangling_stylesheet_symlink() {
+	# The other direction of the same rest: a dangling symlink as the ONLY match must not
+	# be read as "zero stylesheets, the panel was never copied in" — the cause is the
+	# broken entry, and the message has to name it.
+	new_sandbox
+	add_dangling_bundle stale999
+	run_guard assets --root "${SANDBOX}"
+	assert_red "assets refuses a lone dangling stylesheet symlink" "dangling symlink"
+	drop_sandbox
+}
+
+case_guard_names_the_release_workflow_step_it_mirrors() {
+	# R2-002: the remedy for an empty bundle lives on ONE side — the release workflow
+	# step that builds and copies the panel — and the guard names it instead of
+	# retyping the command. This case pins the reference so a renamed step cannot drift.
+	local step="web build (pnpm, frozen lockfile)" guard_text workflow_text
+
+	if [ ! -f "${ROOT}/.github/workflows/release.yml" ]; then
+		fail "the guard names the release workflow step it mirrors" "missing ${ROOT}/.github/workflows/release.yml"
+		return
+	fi
+	guard_text="$(cat "${GUARD}")"
+	workflow_text="$(cat "${ROOT}/.github/workflows/release.yml")"
+	case "${guard_text}" in
+	*"${step}"*) ;;
+	*)
+		fail "the guard names the release workflow step it mirrors" "the guard never names the workflow step '${step}', so the operator is sent to a copy of the command instead of the single source"
+		return
+		;;
+	esac
+	case "${workflow_text}" in
+	*"- name: ${step}"*)
+		pass "the guard names the release workflow step it mirrors"
+		;;
+	*)
+		fail "the guard names the release workflow step it mirrors" "release.yml has no step named '${step}', so the remedy the guard points at no longer exists"
+		;;
+	esac
+}
+
+case_harness_distinguishes_a_launch_failure_from_red() {
+	# R2-004: a guard that never launched is a HARNESS failure, not a red case. A
+	# directory is a path the interpreter cannot start (status 126) and a missing path is
+	# 127; neither may be counted as the guard refusing.
+	local sandbox="" output="" status=0
+
+	new_sandbox
+	sandbox="${SANDBOX}"
+	mkdir -p "${sandbox}/not-a-script"
+	output="$(RELEASE_GUARD_UNDER_TEST="${sandbox}/not-a-script" bash "${BASH_SOURCE[0]}" 2>&1)" || status=$?
+	if [ "${status}" -eq 0 ]; then
+		fail "the harness distinguishes a launch failure from red" "a guard that cannot be launched exited 0; output:
+${output}"
+		drop_sandbox
+		return
+	fi
+	case "${output}" in
+	*"harness error"*)
+		pass "the harness distinguishes a launch failure from red"
+		;;
+	*)
+		fail "the harness distinguishes a launch failure from red" "status ${status} was non-zero but the harness never said 'harness error'; output:
+${output}"
+		;;
+	esac
+	drop_sandbox
+}
+
 case_guard_rejects_an_unknown_check() {
 	new_sandbox
 	run_guard nonsense --root "${SANDBOX}"
@@ -197,17 +295,16 @@ case_guard_rejects_a_root_without_a_value() {
 }
 
 main() {
-	if [ ! -f "${GUARD}" ]; then
-		printf 'release guard not found: %s\n' "${GUARD}" >&2
-		exit 1
-	fi
-
 	case_assets_refuses_a_placeholder_only_tree
 	case_assets_refuses_two_bundles
 	case_assets_accepts_exactly_one_bundle
 	case_assets_names_the_bundle_it_accepts
 	case_assets_refuses_a_missing_webdist
 	case_assets_ignores_a_non_css_asset_in_astro
+	case_assets_refuses_a_dangling_stylesheet_symlink
+	case_assets_refuses_a_lone_dangling_stylesheet_symlink
+	case_guard_names_the_release_workflow_step_it_mirrors
+	case_harness_distinguishes_a_launch_failure_from_red
 	case_guard_rejects_an_unknown_check
 	case_guard_rejects_a_checkless_invocation
 	case_guard_rejects_a_root_without_a_value
