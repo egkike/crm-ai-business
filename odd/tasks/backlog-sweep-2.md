@@ -82,7 +82,7 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
 - **T2 · S3,S13** · con verificador (`Risk: item 5`) · **10 filas** de `review-846a09996cf0e84e`:
   R1-yaml-parser-fragility, R2-001, R2-002, R2-003, R2-004, R2-005, R3-extra-formats-uncompared,
   R3-guard-dangling-symlink, R3-installer-regex-indent, R3-tag-trigger-first-match. · commit: `fix(release): pagar los advisories del guard del release (S2)`
-- **T3 · S4,S13** · inline · **1 fila**: R3-mcp-double-counts (`internal/mcp` dobles). · commit: `—`
+- **T3 · S4,S13** · inline · **1 fila**: R3-mcp-double-counts (`internal/mcp` dobles). · commit: `fix(test): separate create and upsert counters in the MCP workflows double`
 - **T4 · S5,S13** · inline · **24 filas** de panel y reportes: R3-typename-unique-widened,
   R3-create-readback-unverified, R3-001/R3-002 (`review-2de1e4cc`), R3-003 (`review-41a73744`,
   índices candidatos a S7), R2-doc-1, R2-doc-2, panel-does-not-edit-catalog-durations,
@@ -166,3 +166,11 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   `bash` porque el test nuevo de `R2-004` re-ejecutaba el harness completo recursivamente antes
   de que el harness tuviera el override `RELEASE_GUARD_UNDER_TEST`; el parent terminó el trabajo
   inline y el override quedó implementado junto al `harness error`.
+- **L7** (2026-12-23, T3/S4 entregada — issue #281): paga `R3-mcp-double-counts` en
+  `internal/mcp/admin_test.go`: el doble `fakeAdminWorkflows` separa `creates` de `upserts`
+  (`UpsertConfig` incrementa sólo `upserts`, `CreateConfig` sólo `creates`, `writes()` devuelve
+  ambos), las tres aserciones de «ninguna escritura» miran los dos contadores, y
+  `TestAdminWorkflowsDoubleSeparatesCreatesFromUpserts` pina la separación. `go test ./internal/mcp/`
+  verde. Se registran los 6 advisories del verificador y del review de S2
+  (`review-0b577bdc19f712a6`) en el ledger: tras pagar T3 queda **`Abiertos 58`**, `Aceptados 57`,
+  `Cerrados 312 = 301 Fixed + 11 Obsolete`, `verify-backlog.sh` exit 0.
