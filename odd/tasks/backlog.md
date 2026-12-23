@@ -182,7 +182,7 @@
 > `Abiertos 49`, `Aceptados 55`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
 
 
-## Abiertos (53)
+## Abiertos (58)
 
 
 
@@ -196,7 +196,6 @@
 | R3-clients-message-fallback-removed | **Segundo barrido post-F6** — PRIMERO de la lista (decisión del owner 2026-12-09). Con un driver que reporte sólo `SQLITE_CONSTRAINT` sin código extendido, una colisión real de identificador degrada a error interno en vez del rechazo tipado. El driver fijado reporta códigos extendidos, así que es latente y fail-closed |
 
 | R3-create-readback-unverified | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). Tras un alta exitosa, la relectura de la config no está guardada contra un borrado concurrente del tipo: un create que responde «no encontrado» por el tipo que acaba de crear es una respuesta rara. La ventana ya existía en `Execute`. Fix anotado: tratar `found=false` de la relectura como el mismo caso que el historial perdido de `RecordSaleLink` |
-| R3-mcp-double-counts | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). El doble de `internal/mcp` conflaciona alta y upsert en un solo contador `upserts`; ningún test actual los distingue ahí, así que el riesgo es latente. Fix anotado: contadores separados como en los dobles de caso de uso y de web |
 | R3-001 (review-2de1e4cc9f8d048f) | `loyaltyBounds` reusa `weeklyBounds` y hereda su texto de rechazo, que nombra «la tendencia semanal» mientras sirve al reporte de fidelidad: si la ventana fuera inválida, el operador leería una frase sobre la pantalla equivocada. El caso de uso arma la ventana con constantes declaradas, así que el camino es **inalcanzable en producción** — defecto de cableado, no de comportamiento | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216) — L4 del barrido lo dejó con la superficie exacta ya medida (antes decía «L3 del barrido» sin decir qué archivo): el texto de rechazo de `weeklyBounds` heredado por `loyaltyBounds` se arregla en `internal/repository/loyalty.go:200-201` (su llamada, que es la que debe nombrar su pantalla) y **no** en `reports.go:425`, que no tiene caller que pueda pasar el sustantivo. Sin RED posible: nada pina ese texto en el camino de fidelidad y el camino es inalcanzable desde el wiring de producción |
 | R3-002 (review-2de1e4cc9f8d048f) | `ListTopConsumers` rechaza un límite no positivo con un error plano que el caso de uso envuelve como fallo interno (colapsa al 500 del panel). Es correcto para la constante interna de hoy (`usecase.LoyaltyTopLimit=10`, pineada en `loyalty_reports_test.go:392-397`), pero el contrato del adapter (`internal/domain/reports.go:283-287`) presenta el rechazo como regla de negocio: si un caller futuro pasara un límite propio, la negativa saldría como 500 genérico en vez de un rechazo redactado | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **L4 del barrido** — código con defecto real (dueño nombrado; antes decía «la unidad que haga configurable el límite») |
 | R3-003 (review-41a737441d4ac8aa) | El costo del barrido de inactividad **no está probado a la escala declarada**: son cinco fuentes en un `UNION ALL` sobre cuatro tablas, sin índices documentados para los joins `tickets.client_id` / `ticket_events.ticket_id`, y el dedupe hace `json_extract` sobre las filas del kind. Los ~25,2 ms medidos (2k clientes / 4k tickets / 8k eventos) son una medición, no una compuerta | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **La unidad que agregue índices o revise el techo de performance** (candidata: la migración 13, que ya reconstruye tablas) o **la que toque `internal/db/volume_test.go`**. Fix anotado: medir el barrido sobre 10k/100k en la sonda de techo y, si hace falta, un índice por `(client_id, ...)` que sostenga los dos joins |
@@ -260,6 +259,18 @@
 | R3-003 (review-704be6f34914f2fd) | **Segundo barrido post-F6** — advisory del review del delta fd del pty: las ramas gnu y bsd del pipeline son casi idénticas; factorizar el envoltorio común evita que diverjan | **Segundo barrido post-F6** (advisory del review del delta S1; el barrido lo paga o lo cierra con razón) |
 | R3-002 (review-704be6f34914f2fd) | **Segundo barrido post-F6** — advisory del review del delta fd del pty: el fix se apoya en la semántica de `exec` del subshell para que `cat` vea EOF al cerrar fd 3; ningún test del candidato pinea el no-hang | **Segundo barrido post-F6** (advisory del review del delta S1; el barrido lo paga o lo cierra con razón) |
 | R3-001 (review-704be6f34914f2fd) | **Segundo barrido post-F6** — advisory del review del delta fd del pty (2026-12-23): `PTY_SCRIPT_PID=$!` toma el PID del último subshell del pipeline; con `exec` en ambos lados hoy es el PID de `script`, pero en algunas shells el PID de job en background es el de la shell padre y el kill acotado apuntaría al job muerto mientras `script` sigue vivo | **Segundo barrido post-F6** (advisory del review del delta S1; el barrido lo paga o lo cierra con razón) |
+
+
+
+
+
+
+| R3-quoted-comment-refused-as-multiline (review-0b577bdc19f712a6) | **Segundo barrido post-F6** — `unsupportedValueForm` (`releasecontract.go:371`) reporta un scalar entrecomillado de una línea con ` # comment` como «multi-line quoted scalar» aunque el comentario del parser declara soportar comentarios finales; `splitRaw` sólo quita el comentario si el valor no empieza con comilla, así que `name_template: "..." # keep` se rechaza en la frontera | **Segundo barrido post-F6** (advisory del review de S2; el barrido lo paga o lo cierra con razón) |
+| R3-formats-count-spans-archive-blocks (review-0b577bdc19f712a6) | **Segundo barrido post-F6** — `parseGoreleaser` acumula `formats` de todos los bloques `archives` (`releasecontract.go:157`): dos entradas de archivo con un solo formato cada una se cuentan como 2 y se rechazan con un mensaje que no distingue dos formatos en una entrada de uno en dos entradas; aclarar el mensaje o documentar el subconjunto | **Segundo barrido post-F6** (advisory del review de S2; el barrido lo paga o lo cierra con razón) |
+| R2-tag-block-scalar-silent (review-0b577bdc19f712a6) | **Segundo barrido post-F6** — `tagsFromTriggerBlock` (`internal/releasecontract/releasecontract.go:488-520`) ignora en silencio un valor bajo una clave de evento que no es flow mapping (scalar/block scalar), mientras `parseGoreleaser` falla cerrado nombrando la forma; los dos parsers del archivo declaran fronteras distintas | **Segundo barrido post-F6** (advisory del review de S2; el barrido lo paga o lo cierra con razón) |
+| R2-splitkey-wrapper-dup (review-0b577bdc19f712a6) | **Segundo barrido post-F6** — `splitKey` quedó como wrapper fino usado sólo por `flowMappingTags` mientras el resto pasó a `splitRaw`; dos helpers de nombre parecido obligan a revisar cada llamada para saber qué semántica de comillas aplica | **Segundo barrido post-F6** (advisory del review de S2; el barrido lo paga o lo cierra con razón) |
+| R2-voice-unpinned (verificador S2, 2026-12-23) | **Segundo barrido post-F6** — R2-001 (voz única en inglés del pipeline de release) se verificó con un grep manual, sin pin automatizado; una aserción de «sin acentos / un solo idioma» en el guard del contrato haría la regla verificable | **Segundo barrido post-F6** (advisory del verificador de S2; el barrido lo paga o lo cierra con razón) |
+| R2-s2-harness-self-invocation (verificador S2, 2026-12-23) | **Segundo barrido post-F6** — el caso `case_harness_distinguishes_a_launch_failure_from_red` (`scripts/release-guard_test.sh:248`) re-ejecuta el suite completo (13 casos con sandboxes `mktemp`) dentro de un caso; además de ser el motivo del timeout de dos workers, multiplica el costo. Fix: invocar un runner mínimo truncado en vez del script entero | **Segundo barrido post-F6** (advisory del verificador de S2; el barrido lo paga o lo cierra con razón) |
 ## Aceptados (57)
 
 | ID | Hallazgo | Decisión |
@@ -326,9 +337,9 @@
 | R1-checksum-origin (review-1e8420c0e03d8abd) | El SHA256 se verifica contra un checksums bajado por el **mismo canal** que el asset: prueba integridad contra el publicador, no contra el compromiso de ese origen único | Decisión: aceptado por diseño (T11). Es una propiedad del **release** —GoReleaser publica y checksumea—, no del smoke; firmar los artefactos sería otra decisión de release |
 
 
-## Cerrados (311)
+## Cerrados (312)
 
-### Fixed (300)
+### Fixed (301)
 
 | ID | Evidencia |
 |---|---|
@@ -635,6 +646,8 @@
 | R3-guard-dangling-symlink (review-846a09996cf0e84e) | **Fixed (S2, 2026-12-23)** — `guard_assets` (`scripts/release-guard.sh:90-110`) detecta symlinks colgantes (`-L` y `! -e`), los cuenta y falla nombrando `dangling symlink` y el archivo; antes del chequeo de cero hojas. Casos `case_assets_refuses_a_dangling_stylesheet_symlink` (`release-guard_test.sh:196`) y `case_assets_refuses_a_lone_dangling_stylesheet_symlink` (`:208`), suite 13/13 |
 | R3-installer-regex-indent (review-846a09996cf0e84e) | **Fixed (S2, 2026-12-23)** — una sola regla para las cinco constantes del instalador: `installerConstantPattern` (`releasecontract.go:94`) acepta cualquier indentación, `readonly` opcional y valor entrecomillado; `TestCheckAcceptsEveryInstallerConstantShape` (`releasecontract_test.go:326`) mueve cada constante a columna 0 y vuelve a pasar |
 | R3-tag-trigger-first-match (review-846a09996cf0e84e) | **Fixed (S2, 2026-12-23)** — `parseTagTriggers` lee sólo el bloque `on:` de nivel superior con `tagsFromTriggerBlock` (`releasecontract.go:488`) y soporta flow mapping con `flowMappingTags` (`:544`); un `tags:` de otro paso se ignora. Tests `TestCheckIgnoresTagsOutsideTheTriggerBlock` (`releasecontract_test.go:365`) y `TestCheckReadsAFlowMappingTrigger` (`:381`) |
+| R3-mcp-double-counts | **Fixed (S3, 2026-12-23)** — el doble `fakeAdminWorkflows` (`internal/mcp/admin_test.go`) separa `creates` y `upserts`: `UpsertConfig` incrementa sólo `upserts`, `CreateConfig` sólo `creates`, y `writes()` devuelve ambos; las tres aserciones de «ninguna escritura» miran los dos contadores. Test nuevo `TestAdminWorkflowsDoubleSeparatesCreatesFromUpserts` pina la separación; `go test ./internal/mcp/` verde |
+
 ### Obsolete (11)
 
 | ID | Por qué ya no aplica |

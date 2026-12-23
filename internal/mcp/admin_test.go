@@ -55,6 +55,7 @@ type fakeAdminWorkflows struct {
 	mu      sync.Mutex
 	configs map[string]domain.WorkflowConfig
 	counts  map[string]map[string]int
+	creates int
 	upserts int
 }
 
@@ -90,6 +91,14 @@ func (f *fakeAdminWorkflows) UpsertConfig(_ context.Context, cfg domain.Workflow
 	return !existed, nil
 }
 
+// writes reports both write paths separately, the way the usecase and web
+// doubles keep them: create and upsert are distinct operations on this port.
+func (f *fakeAdminWorkflows) writes() (creates, upserts int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.creates, f.upserts
+}
+
 // CreateConfig is the create-only write the administration port demands
 // (domain.WorkflowConfigAdminStore): a name already held answers created=false and changes nothing,
 // the way the adapter's pure INSERT on the UNIQUE name does. No tool of this surface creates a type
@@ -102,7 +111,7 @@ func (f *fakeAdminWorkflows) CreateConfig(_ context.Context, cfg domain.Workflow
 		return false, nil
 	}
 	f.configs[cfg.TypeName] = cfg
-	f.upserts++
+	f.creates++
 	return true, nil
 }
 
@@ -411,8 +420,8 @@ func TestAdminToolMapIsRoleFiltered(t *testing.T) {
 	if got := response.dataCode(t); got != "role_not_allowed" {
 		t.Fatalf("data.code = %q, se esperaba role_not_allowed", got)
 	}
-	if fixture.workflows.upserts != 0 {
-		t.Fatalf("escrituras = %d, el rechazo no debe ejecutar la herramienta", fixture.workflows.upserts)
+	if creates, upserts := fixture.workflows.writes(); creates != 0 || upserts != 0 {
+		t.Fatalf("escrituras = %d creaciones + %d upserts, el rechazo no debe ejecutar la herramienta", creates, upserts)
 	}
 }
 
@@ -476,8 +485,8 @@ func TestInvalidConfigCrossesTheWireAsASemanticRejection(t *testing.T) {
 }`)
 	assertSemanticWire(t, response, usecase.CodeInvalidWorkflowTransition,
 		"el estado de destino 'no-existe' no existe en el workflow.")
-	if fixture.workflows.upserts != 0 {
-		t.Fatalf("escrituras = %d, la config inválida no debe guardarse", fixture.workflows.upserts)
+	if creates, upserts := fixture.workflows.writes(); creates != 0 || upserts != 0 {
+		t.Fatalf("escrituras = %d creaciones + %d upserts, la config inválida no debe guardarse", creates, upserts)
 	}
 }
 
@@ -691,9 +700,9 @@ func TestAdminDecodersEnforceSchemaBounds(t *testing.T) {
 	}
 
 	// No refusal reached the store.
-	if fixture.workflows.upserts != 0 || fixture.areas.deletes != 0 {
-		t.Fatalf("escrituras = %d, borrados = %d; los rechazos de argumentos no deben escribir",
-			fixture.workflows.upserts, fixture.areas.deletes)
+	if creates, upserts := fixture.workflows.writes(); creates != 0 || upserts != 0 || fixture.areas.deletes != 0 {
+		t.Fatalf("escrituras: creaciones = %d, upserts = %d, borrados = %d; los rechazos de argumentos no deben escribir",
+			creates, upserts, fixture.areas.deletes)
 	}
 }
 
@@ -753,5 +762,30 @@ func TestAdminToolsRefusePartialWiring(t *testing.T) {
 	}
 	if names := listTools(t, handler, ownerCaller); contains(names, saveWorkflowConfigTool) || contains(names, listAreasTool) {
 		t.Fatalf("tools/list = %v, no debe anunciar herramientas sin cablear", names)
+	}
+}
+
+// TestAdminWorkflowsDoubleSeparatesCreatesFromUpserts pins R3-mcp-double-counts:
+// CreateConfig and UpsertConfig are distinct writes on the admin port and the
+// double must not fold them into one counter. A regression that increments the
+// wrong field fails here instead of staying latent.
+func TestAdminWorkflowsDoubleSeparatesCreatesFromUpserts(t *testing.T) {
+	fake := newFakeAdminWorkflows()
+	cfg := domain.WorkflowConfig{TypeName: "postventa"}
+
+	created, err := fake.CreateConfig(context.Background(), cfg)
+	if err != nil || !created {
+		t.Fatalf("CreateConfig() = (%v, %v), se espera (true, nil)", created, err)
+	}
+	if creates, upserts := fake.writes(); creates != 1 || upserts != 0 {
+		t.Fatalf("tras CreateConfig: creates=%d upserts=%d, se espera 1/0", creates, upserts)
+	}
+
+	upserted, err := fake.UpsertConfig(context.Background(), cfg)
+	if err != nil || upserted {
+		t.Fatalf("UpsertConfig() de un tipo existente = (%v, %v), se espera (false, nil)", upserted, err)
+	}
+	if creates, upserts := fake.writes(); creates != 1 || upserts != 1 {
+		t.Fatalf("tras UpsertConfig: creates=%d upserts=%d, se espera 1/1", creates, upserts)
 	}
 }
