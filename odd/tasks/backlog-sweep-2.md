@@ -81,7 +81,7 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   `odd/tasks/install-release.md` (Log si pasa de fase). · commit: `fix(release): pagar los advisories del smoke y del instalador (S1)`
 - **T2 · S3,S13** · con verificador (`Risk: item 5`) · **10 filas** de `review-846a09996cf0e84e`:
   R1-yaml-parser-fragility, R2-001, R2-002, R2-003, R2-004, R2-005, R3-extra-formats-uncompared,
-  R3-guard-dangling-symlink, R3-installer-regex-indent, R3-tag-trigger-first-match. · commit: `—`
+  R3-guard-dangling-symlink, R3-installer-regex-indent, R3-tag-trigger-first-match. · commit: `fix(release): pagar los advisories del guard del release (S2)`
 - **T3 · S4,S13** · inline · **1 fila**: R3-mcp-double-counts (`internal/mcp` dobles). · commit: `—`
 - **T4 · S5,S13** · inline · **24 filas** de panel y reportes: R3-typename-unique-widened,
   R3-create-readback-unverified, R3-001/R3-002 (`review-2de1e4cc`), R3-003 (`review-41a73744`,
@@ -149,3 +149,20 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   subshell con `exec 3>&-` y `exec cat`/`exec script`, conservando `PTY_SCRIPT_PID` como el
   PID de `script`. Además se registran los 3 advisories del review `review-f4f08358a14281f0`
   (`Abiertos 60`).
+- **L6** (2026-12-23, T2/S3 entregada — issue #280): las 10 filas del guard del release
+  pagadas en el commit de la unidad: parser YAML con frontera declarada y rechazo nombrado,
+  formato único, constantes del instalador con una sola regla, `tags:` sólo del bloque `on:`
+  (bloque y flow mapping), constante única `checksumAlgorithm`, voz única en inglés, mensaje de
+  cero hojas que nombra el paso `web build (pnpm, frozen lockfile)` del workflow, symlinks
+  colgantes detectados por `release-guard.sh` y harness que distingue fallo de lanzamiento
+  (`harness error`) del rojo legítimo. Evidencia: `go test -race ./internal/releasecontract/...`
+  (13 tests), `bash scripts/release-guard_test.sh` **13/13**, `shellcheck` y `bash -n` limpios.
+  Se registran los 3 advisories del review `review-704be6f34914f2fd` (`Abiertos 60→63`, cerrados
+  al pagar S2: **`Abiertos 53`**, `Aceptados 57`, `Cerrados 311 = 300 Fixed + 11 Obsolete`,
+  `verify-backlog.sh` exit 0). **Corte de slice**: 707 líneas en el commit de la unidad (615 ins + 92 del; 6
+  archivos) por encima de la guía de ~400: la unidad paga 10 filas cohesivas del mismo subsistema
+  (guard del release + parser del contrato) con sus tests y su ledger. Se registra el corte en vez
+  de reescribir la historia. Nota de incidente: los dos workers de S2 agotaron timeout en
+  `bash` porque el test nuevo de `R2-004` re-ejecutaba el harness completo recursivamente antes
+  de que el harness tuviera el override `RELEASE_GUARD_UNDER_TEST`; el parent terminó el trabajo
+  inline y el override quedó implementado junto al `harness error`.

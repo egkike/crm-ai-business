@@ -19,6 +19,11 @@
 // Scope discipline: this package asserts the CONTRACT, never a policy. It does not
 // decide the names, the formats or the platforms — it reports when the three files
 // disagree about them, and names the field so the operator fixes the intended side.
+//
+// Voice: every operator-facing diagnostic here is English, the same voice as
+// `scripts/install.sh` (whose refusals are declared as English, parseable lines),
+// `scripts/release-guard.sh` and the release workflow step names. The whole release
+// pipeline reads as one voice so a failed release is not debugged in two languages.
 package releasecontract
 
 import (
@@ -32,6 +37,11 @@ import (
 // anything that is not 64 hexadecimal characters), so the checksum algorithm is part of
 // the contract and not an implementation detail of GoReleaser.
 const sha256HexLength = 64
+
+// checksumAlgorithm names the digest on the publisher's side; the installer side is
+// sha256HexLength. Both halves of the contract have a name, and every message derives
+// from them instead of retyping the literal.
+const checksumAlgorithm = "sha256"
 
 // installerConstants are the installer's half of the contract, read verbatim from
 // scripts/install.sh. The placeholders are kept RAW (`${PROG_NAME}_${VERSION}...`): the
@@ -63,16 +73,37 @@ type goreleaserConfig struct {
 	// counting an excluded platform as covered — the exact silent 404 this package
 	// exists to prevent — the check refuses and asks to be taught the exclusion.
 	ignoresPresent bool
+	// unsupported lists the values written in a YAML form outside the parser's
+	// documented subset (see parseGoreleaser). Check refuses them by name instead of
+	// comparing the fields they were supposed to fill.
+	unsupported []unsupportedForm
+}
+
+// unsupportedForm is one value the line-oriented reader does not understand: the key it
+// belongs to and the construct it uses.
+type unsupportedForm struct {
+	key  string
+	form string
+}
+
+// installerConstantPattern is the ONE rule every installer constant is read by: any
+// leading whitespace, an optional `readonly`, and the quoted value to end of line. The
+// constants are not all written the same way — `readonly PROG_NAME` at column 0 sits next
+// to assignments inside a function — and reading them by column would report a moved
+// definition as a missing template on a file that still agrees.
+func installerConstantPattern(name string) *regexp.Regexp {
+	return regexp.MustCompile(`(?m)^[ \t]*(?:readonly[ \t]+)?` + name + `="([^"]+)"$`)
 }
 
 var (
-	progNamePattern    = regexp.MustCompile(`(?m)^readonly PROG_NAME="([^"]+)"$`)
-	supportedPattern   = regexp.MustCompile(`(?m)^readonly SUPPORTED_PLATFORMS="([^"]+)"$`)
-	baseURLPattern     = regexp.MustCompile(`(?m)^readonly RELEASE_BASE_URL="([^"]+)"$`)
-	assetPattern       = regexp.MustCompile(`(?m)^[ \t]+ASSET_NAME="([^"]+)"$`)
-	checksumsPattern   = regexp.MustCompile(`(?m)^[ \t]+CHECKSUMS_NAME="([^"]+)"$`)
-	releaseURLPattern  = regexp.MustCompile(`(?m)^[ \t]+RELEASE_URL="([^"]+)"$`)
+	progNamePattern    = installerConstantPattern("PROG_NAME")
+	supportedPattern   = installerConstantPattern("SUPPORTED_PLATFORMS")
+	baseURLPattern     = installerConstantPattern("RELEASE_BASE_URL")
+	assetPattern       = installerConstantPattern("ASSET_NAME")
+	checksumsPattern   = installerConstantPattern("CHECKSUMS_NAME")
+	releaseURLPattern  = installerConstantPattern("RELEASE_URL")
 	downloadPathSuffix = "/releases/download"
+	blockScalarPattern = regexp.MustCompile(`^[|>][0-9+-]*$`)
 )
 
 // placeholders maps the installer's shell variables to the GoReleaser template fields
@@ -97,31 +128,45 @@ func Check(installerSh, goreleaserYAML, releaseWorkflowYAML string) []string {
 	installer := parseInstaller(installerSh)
 	publisher := parseGoreleaser(goreleaserYAML)
 
+	// 0. The parser's boundary. A value written in a form the reader does not accept
+	// fails closed HERE, before any field is compared: reporting it as a name
+	// divergence would send the operator hunting a rename that never happened.
+	if len(publisher.unsupported) > 0 {
+		for _, form := range publisher.unsupported {
+			add(".goreleaser.yml: %s uses %s, which is outside the YAML subset releasecontract reads (documented on parseGoreleaser): teach internal/releasecontract this form before publishing",
+				form.key, form.form)
+		}
+		return violations
+	}
+
 	// 1. The product name. The installer builds every artifact name from PROG_NAME and
 	// the archive ships a binary by that name at its root.
 	if publisher.projectName != installer.progName {
-		add(".goreleaser.yml: project_name es %q pero scripts/install.sh nombra los artefactos con PROG_NAME=%q",
+		add(".goreleaser.yml: project_name is %q but scripts/install.sh names its artifacts from PROG_NAME=%q",
 			publisher.projectName, installer.progName)
 	}
 
 	// 2. The extracted binary. install.sh runs "${INSTALL_DIR}/<binary>" after extracting,
 	// so a renamed binary is a release that installs nothing.
 	if publisher.binary != installer.progName {
-		add(".goreleaser.yml: builds.binary es %q pero scripts/install.sh ejecuta %q después de extraer",
+		add(".goreleaser.yml: builds.binary is %q but scripts/install.sh runs %q after extracting",
 			publisher.binary, installer.progName)
 	}
 
 	// 3. The archive: the installer's ASSET_NAME template versus the publisher's name
-	// template plus its format.
+	// template plus its format. EXACTLY ONE format is required: the installer builds a
+	// single asset name, so a config that also publishes a second format ships an
+	// artifact nothing installs while a formats[0]-only comparison stays green.
 	expectedAsset, err := deriveTemplate(installer.assetTemplate)
 	if err != nil {
 		add("scripts/install.sh: %v", err)
-	} else if len(publisher.formats) == 0 {
-		add(".goreleaser.yml: archives no declara formats; scripts/install.sh espera %q", expectedAsset)
+	} else if len(publisher.formats) != 1 {
+		add(".goreleaser.yml: archives declares %d formats %v but scripts/install.sh builds exactly one ASSET_NAME (%q); the contract requires exactly one archive format",
+			len(publisher.formats), publisher.formats, expectedAsset)
 	} else {
 		publishedAsset := publisher.archiveName + "." + publisher.formats[0]
 		if publishedAsset != expectedAsset {
-			add(".goreleaser.yml: el asset publicado sería %q (name_template %q con formats[0]=%q) pero scripts/install.sh construye ASSET_NAME=%q",
+			add(".goreleaser.yml: the published asset would be %q (name_template %q with formats[0]=%q) but scripts/install.sh builds ASSET_NAME=%q",
 				publishedAsset, publisher.archiveName, publisher.formats[0], expectedAsset)
 		}
 	}
@@ -131,7 +176,7 @@ func Check(installerSh, goreleaserYAML, releaseWorkflowYAML string) []string {
 	if err != nil {
 		add("scripts/install.sh: %v", err)
 	} else if publisher.checksumName != expectedChecksums {
-		add(".goreleaser.yml: checksum.name_template es %q pero scripts/install.sh construye CHECKSUMS_NAME=%q",
+		add(".goreleaser.yml: checksum.name_template is %q but scripts/install.sh builds CHECKSUMS_NAME=%q",
 			publisher.checksumName, expectedChecksums)
 	}
 
@@ -139,36 +184,36 @@ func Check(installerSh, goreleaserYAML, releaseWorkflowYAML string) []string {
 	// and refuses anything else. An ABSENT algorithm is reported on purpose rather than
 	// accepted as GoReleaser's default: the release states the algorithm the installer
 	// verifies instead of inheriting one silently.
-	if publisher.algorithm != "sha256" {
-		add(".goreleaser.yml: checksum.algorithm es %q pero scripts/install.sh verifica digest %d hexadecimales (sha256)",
-			publisher.algorithm, sha256HexLength)
+	if publisher.algorithm != checksumAlgorithm {
+		add(".goreleaser.yml: checksum.algorithm is %q but scripts/install.sh verifies a %d-hex-digit %s digest",
+			publisher.algorithm, sha256HexLength, checksumAlgorithm)
 	}
 
 	// 6. The platform matrix, as a set: the installer offers SUPPORTED_PLATFORMS and a
 	// release that omits one of them is a 404 the operator cannot diagnose.
 	if missing, extra := comparePlatforms(installer.supported, publisher.goos, publisher.goarch); len(missing) > 0 || len(extra) > 0 {
-		add(".goreleaser.yml: la matriz os/arch no coincide con SUPPORTED_PLATFORMS de scripts/install.sh: falta(n) %v, sobra(n) %v (matrix publicada: %v, soportada: %v)",
+		add(".goreleaser.yml: the os/arch matrix does not match SUPPORTED_PLATFORMS in scripts/install.sh: missing %v, extra %v (published matrix: %v, supported: %v)",
 			missing, extra, platformSet(publisher.goos, publisher.goarch), installer.supported)
 	}
 	if publisher.ignoresPresent {
-		add(".goreleaser.yml: builds declara `ignore`/`ignores`, que saca plataformas de la matriz publicada, pero scripts/install.sh sigue ofreciendo SUPPORTED_PLATFORMS completo y este contrato no resta exclusiones: enseñáselo a internal/releasecontract antes de publicar (un excluido cuenta como cubierto y el operador recibe un 404 que no puede diagnosticar)")
+		add(".goreleaser.yml: builds declares `ignore`/`ignores`, which removes platforms from the published matrix, while scripts/install.sh still offers the full SUPPORTED_PLATFORMS. This contract does not subtract exclusions, so an excluded platform would count as covered and the operator would get a 404 that cannot be diagnosed. Teach internal/releasecontract to subtract them before publishing")
 	}
 
 	// 7. The download path. The installer addresses releases/download/v<VERSION>/; a base
 	// URL pointing anywhere else (releases/latest, a mirror) publishes where nobody looks.
 	if !strings.HasSuffix(installer.releaseBaseURL, downloadPathSuffix) {
-		add("scripts/install.sh: RELEASE_BASE_URL (%q) no termina en %q, que es la ruta bajo la que publica el release",
+		add("scripts/install.sh: RELEASE_BASE_URL (%q) does not end in %q, the path the release publishes under",
 			installer.releaseBaseURL, downloadPathSuffix)
 	}
 
 	// 8. The tag prefix. The installer prefixes the version with `v` itself, so the
 	// workflow must trigger on tags that carry it.
 	if !strings.Contains(installer.releaseURL, "/v${VERSION}") {
-		add("scripts/install.sh: RELEASE_URL (%q) ya no antepone 'v' a la versión, pero el tag publicado sí lo lleva",
+		add("scripts/install.sh: RELEASE_URL (%q) no longer prefixes the version with 'v', but the published tag carries it",
 			installer.releaseURL)
 	}
 	if tags := parseTagTriggers(releaseWorkflowYAML); len(tags) == 0 {
-		add(".github/workflows/release.yml: no se pudo leer el patrón de tags que dispara el release; scripts/install.sh construye %q",
+		add(".github/workflows/release.yml: could not read the tags trigger pattern that starts the release; scripts/install.sh builds %q",
 			installer.releaseURL)
 	} else {
 		// EVERY trigger has to start with `v`: a release published by a tag the
@@ -176,7 +221,7 @@ func Check(installerSh, goreleaserYAML, releaseWorkflowYAML string) []string {
 		// exactly how that happens.
 		for _, tag := range tags {
 			if !strings.HasPrefix(tag, "v") {
-				add(".github/workflows/release.yml: el patrón de tags %q no empieza con 'v', pero scripts/install.sh construye %q (la ruta releases/download/v<VERSION>/ sólo existe para un tag con 'v')",
+				add(".github/workflows/release.yml: the tags trigger %q does not start with 'v', but scripts/install.sh builds %q (the releases/download/v<VERSION>/ path only exists for a tag carrying 'v')",
 					tag, installer.releaseURL)
 			}
 		}
@@ -199,9 +244,27 @@ func parseInstaller(source string) installerConstants {
 	}
 }
 
-// parseGoreleaser reads the flat parts of the config the contract depends on. It tracks
-// the enclosing top-level block (`builds`, `archives`, `checksum`) because `name_template`
-// and friends appear under more than one of them.
+// parseGoreleaser reads the flat parts of the config the contract depends on, tracking
+// the enclosing top-level block (`builds`, `archives`, `checksum`) because
+// `name_template` and friends appear under more than one of them.
+//
+// The parser reads a NAMED SUBSET of YAML — the file is small, flat and owned by this
+// repository, and a parser dependency to check a filename contract would cost more than
+// it buys:
+//
+//   - top-level scalar keys, and keys inside one of the three tracked blocks at ANY
+//     indentation (a key's column is never part of the contract);
+//   - block sequences (`- item` lines) under `formats`, `goos` and `goarch`, and the
+//     flow-sequence form of those keys (`formats: [tar.gz]`);
+//   - single-line scalars, quoted or not, with an optional trailing ` # comment`, and
+//     quoted keys (`"algorithm": "sha256"`);
+//   - mapping list items, skipped by shape (`- id: crm-ai-business`) and the dash-only
+//     item whose body sits on the following lines (`-`).
+//
+// Anything outside that subset — a block scalar (`|`, `>`), a flow mapping (`{...}`), an
+// anchor or alias, a quoted scalar spanning lines — is NOT guessed at: it is recorded in
+// `unsupported` and Check refuses it as a parser-boundary failure, so the operator is
+// never sent hunting a rename that did not happen.
 func parseGoreleaser(source string) goreleaserConfig {
 	var config goreleaserConfig
 	block, listKey := "", ""
@@ -216,23 +279,31 @@ func parseGoreleaser(source string) goreleaserConfig {
 
 		if indent == 0 {
 			block, listKey = "", ""
-			key, value, ok := splitKey(trimmed)
+			key, rawValue, ok := splitRaw(trimmed)
 			if !ok {
 				continue
 			}
-			if value == "" {
+			if rawValue == "" {
 				block = key
 				continue
 			}
 			if key == "project_name" {
-				config.projectName = value
+				config.projectName = unquote(rawValue)
 			}
 			continue
 		}
 
-		if strings.HasPrefix(trimmed, "- ") {
-			item := unquote(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
-			if item == "" || strings.Contains(item, ":") {
+		if strings.HasPrefix(trimmed, "- ") || trimmed == "-" {
+			item := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
+			if item == "" {
+				continue
+			}
+			if form := unsupportedValueForm(item); form != "" {
+				config.unsupported = append(config.unsupported, unsupportedForm{key: listKey, form: form})
+				continue
+			}
+			item = unquote(item)
+			if strings.Contains(item, ":") {
 				continue
 			}
 			switch {
@@ -246,10 +317,15 @@ func parseGoreleaser(source string) goreleaserConfig {
 			continue
 		}
 
-		key, value, ok := splitKey(trimmed)
+		key, rawValue, ok := splitRaw(trimmed)
 		if !ok {
 			continue
 		}
+		if form := unsupportedValueForm(rawValue); form != "" {
+			config.unsupported = append(config.unsupported, unsupportedForm{key: key, form: form})
+			continue
+		}
+		value := unquote(rawValue)
 		// Any scalar key ends the list context: a list item belongs to the LAST key
 		// that opened a list, and reading it otherwise makes the parse depend on the
 		// order of unrelated keys (`env` moving below `goos` would make CGO_ENABLED=0
@@ -289,12 +365,36 @@ func parseGoreleaser(source string) goreleaserConfig {
 	return config
 }
 
+// unsupportedValueForm names the YAML construct when a value is written in a shape the
+// line-oriented reader does not accept, and returns "" for every shape it does read.
+// This is what makes the parser's boundary explicit instead of implied.
+func unsupportedValueForm(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	switch raw[0] {
+	case '{':
+		return "a flow mapping"
+	case '&', '*':
+		return "an anchor or alias"
+	case '|', '>':
+		if blockScalarPattern.MatchString(raw) {
+			return "a block scalar"
+		}
+	case '"', '\'':
+		if len(raw) < 2 || raw[len(raw)-1] != raw[0] {
+			return "a multi-line quoted scalar"
+		}
+	}
+	return ""
+}
+
 // deriveTemplate turns the installer's shell template into the GoReleaser template it
 // must equal. An unmapped placeholder is an error rather than a shrug: it means one side
 // learned a naming part the other never produces.
 func deriveTemplate(shellTemplate string) (string, error) {
 	if shellTemplate == "" {
-		return "", fmt.Errorf("no se encontró la plantilla del nombre del artefacto (ASSET_NAME/CHECKSUMS_NAME)")
+		return "", fmt.Errorf("could not find the artifact name template (ASSET_NAME/CHECKSUMS_NAME)")
 	}
 	derived := shellTemplate
 	for _, placeholder := range placeholders {
@@ -303,10 +403,10 @@ func deriveTemplate(shellTemplate string) (string, error) {
 	if start := strings.Index(derived, "${"); start >= 0 {
 		end := strings.Index(derived[start:], "}")
 		if end < 0 {
-			return "", fmt.Errorf("la plantilla %q tiene un placeholder sin cerrar", shellTemplate)
+			return "", fmt.Errorf("the template %q has an unclosed placeholder", shellTemplate)
 		}
 		name := derived[start : start+end+1]
-		return "", fmt.Errorf("la plantilla %q usa el placeholder %s, que no tiene equivalente en las plantillas de .goreleaser.yml: decile a internal/releasecontract cómo se llama ese campo antes de publicar",
+		return "", fmt.Errorf("the template %q uses the placeholder %s, which has no counterpart in the .goreleaser.yml templates: teach internal/releasecontract that field's name before publishing",
 			shellTemplate, name)
 	}
 	return derived, nil
@@ -352,24 +452,74 @@ func platformSet(goos, goarch []string) []string {
 	return set
 }
 
-// tagTrigger reads the tag patterns that start a release, supporting the two shapes a
-// workflow legitimately uses — the inline list (`tags: ["v*"]`) and the block list
-// (`tags:` with `- v*` lines). Comment lines are dropped first: a commented-out trigger is
-// not a trigger, and reading one would report a violation about a workflow nobody wrote.
+// parseTagTriggers reads the tag patterns that start a release, and ONLY from the
+// workflow's top-level `on:` trigger block: a `tags:` key anywhere else in the document
+// (a docker metadata step, a label bag) is not a trigger and reading one would report a
+// valid workflow as broken. The trigger is accepted in every shape a workflow
+// legitimately uses — the inline list (`tags: ["v*"]`), the block list (`tags:` with
+// `- v*` lines) and a flow mapping (`on: {push: {tags: [v*]}}` or
+// `push: {tags: [v*]}`). Comment lines are dropped first: a commented-out trigger is not
+// a trigger.
 func parseTagTriggers(workflow string) []string {
-	var tags []string
 	lines := strings.Split(workflow, "\n")
 	for index := 0; index < len(lines); index++ {
-		line := strings.TrimSpace(lines[index])
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := strings.TrimRight(lines[index], " \t\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || indentOf(line) != 0 {
 			continue
 		}
-		key, value, ok := splitKey(line)
+		key, rawValue, ok := splitRaw(trimmed)
+		if !ok || key != "on" {
+			continue
+		}
+		if rawValue != "" {
+			return flowMappingTags(rawValue)
+		}
+		return tagsFromTriggerBlock(lines[index+1:])
+	}
+	return nil
+}
+
+// tagsFromTriggerBlock walks the body of the `on:` block. A key at the shallowest
+// indentation of the block is an event (`push:`, `workflow_run:`); the trigger keys
+// (branches, tags, paths) are its direct children, at ONE indentation deeper — anything
+// nested deeper belongs to something else and is ignored. An event value that is a flow
+// mapping (`push: {tags: [v*]}`) is read in place.
+func tagsFromTriggerBlock(lines []string) []string {
+	var tags []string
+	eventIndent, keyIndent := -1, -1
+
+	for index := 0; index < len(lines); index++ {
+		line := strings.TrimRight(lines[index], " \t\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := indentOf(line)
+		if indent == 0 {
+			// The next top-level key ends the `on:` block.
+			break
+		}
+		if eventIndent < 0 || indent <= eventIndent {
+			eventIndent, keyIndent = indent, -1
+			if _, rawValue, ok := splitRaw(trimmed); ok {
+				tags = append(tags, flowMappingTags(rawValue)...)
+			}
+			continue
+		}
+		if keyIndent < 0 {
+			keyIndent = indent
+		}
+		if indent != keyIndent {
+			continue
+		}
+		key, rawValue, ok := splitRaw(trimmed)
 		if !ok || key != "tags" {
 			continue
 		}
-		if value != "" {
-			return append(tags, sequence(value)...)
+		if rawValue != "" {
+			tags = append(tags, sequence(unquote(rawValue))...)
+			continue
 		}
 		for inner := index + 1; inner < len(lines); inner++ {
 			item := strings.TrimSpace(lines[inner])
@@ -379,11 +529,71 @@ func parseTagTriggers(workflow string) []string {
 			if !strings.HasPrefix(item, "-") {
 				break
 			}
-			tags = append(tags, unquote(strings.TrimSpace(strings.TrimPrefix(item, "-"))))
+			if value := unquote(strings.TrimSpace(strings.TrimPrefix(item, "-"))); value != "" {
+				tags = append(tags, value)
+			}
+			index = inner
 		}
-		return tags
 	}
 	return tags
+}
+
+// flowMappingTags reads the tag patterns out of a flow mapping (`{push: {tags: [v*]}}`),
+// descending into nested mappings because the event level (`push:`) wraps the trigger
+// keys. A scalar value carries no tags and answers nil.
+func flowMappingTags(value string) []string {
+	trimmed := strings.TrimSpace(value)
+	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+		return nil
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(trimmed, "{"), "}")
+	for _, entry := range splitTopLevel(body, ',') {
+		key, entryValue, ok := splitKey(strings.TrimSpace(entry))
+		if !ok {
+			continue
+		}
+		if key == "tags" {
+			return sequence(entryValue)
+		}
+		if nested := flowMappingTags(entryValue); len(nested) > 0 {
+			return nested
+		}
+	}
+	return nil
+}
+
+// splitTopLevel splits a flow collection on a separator that is not inside a quoted
+// string or a nested bracket, so `{push: {tags: [v*]}}` keeps its nesting intact.
+func splitTopLevel(body string, separator byte) []string {
+	var parts []string
+	depth := 0
+	var quote byte
+	start := 0
+	for index := 0; index < len(body); index++ {
+		char := body[index]
+		if quote != 0 {
+			if char == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch char {
+		case '"', '\'':
+			quote = char
+		case '{', '[':
+			depth++
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if char == separator && depth == 0 {
+				parts = append(parts, body[start:index])
+				start = index + 1
+			}
+		}
+	}
+	return append(parts, body[start:])
 }
 
 // sequence reads one scalar or an inline sequence (`[tar.gz]`, `["v*", "x"]`) and
@@ -404,23 +614,34 @@ func sequence(value string) []string {
 	return items
 }
 
-// splitKey splits "key: value" at the FIRST colon, because template values contain
-// colons of their own (`{{ .Version }}`) and quotation marks. A trailing ` # comment` on
-// an unquoted value is dropped: `algorithm: sha256 # pinned` declares sha256, and reading
-// the comment as part of the value would report a divergence nobody wrote.
-func splitKey(line string) (key, value string, ok bool) {
+// splitRaw splits "key: value" at the FIRST colon, because template values contain
+// colons of their own (`{{ .Version }}`) and quotation marks. A quoted key is unquoted
+// here; the value stays RAW so the caller can tell a readable scalar from a construct
+// outside the parser's subset. A trailing ` # comment` on an unquoted value is dropped:
+// `algorithm: sha256 # pinned` declares sha256, and reading the comment as part of the
+// value would report a divergence nobody wrote.
+func splitRaw(line string) (key, rawValue string, ok bool) {
 	index := strings.Index(line, ":")
 	if index <= 0 {
 		return "", "", false
 	}
-	key = strings.TrimSpace(line[:index])
-	value = strings.TrimSpace(line[index+1:])
-	if value != "" && value[0] != '"' && value[0] != '\'' {
-		if cut := strings.Index(value, " #"); cut >= 0 {
-			value = strings.TrimSpace(value[:cut])
+	key = unquote(strings.TrimSpace(line[:index]))
+	rawValue = strings.TrimSpace(line[index+1:])
+	if rawValue != "" && rawValue[0] != '"' && rawValue[0] != '\'' {
+		if cut := strings.Index(rawValue, " #"); cut >= 0 {
+			rawValue = strings.TrimSpace(rawValue[:cut])
 		}
 	}
-	return key, unquote(value), true
+	return key, rawValue, true
+}
+
+// splitKey splits and unquotes a scalar value.
+func splitKey(line string) (key, value string, ok bool) {
+	key, rawValue, ok := splitRaw(line)
+	if !ok {
+		return "", "", false
+	}
+	return key, unquote(rawValue), true
 }
 
 // unquote strips the surrounding quotes GoReleaser and shell allow, and nothing else.
@@ -431,6 +652,11 @@ func unquote(value string) string {
 		}
 	}
 	return value
+}
+
+// indentOf counts the leading spaces and tabs of a line.
+func indentOf(line string) int {
+	return len(line) - len(strings.TrimLeft(line, " \t"))
 }
 
 // firstGroup returns the first capture of a pattern, or the empty string.

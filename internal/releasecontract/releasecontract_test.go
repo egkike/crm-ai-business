@@ -15,7 +15,7 @@ func repoFile(t *testing.T, name string) string {
 	path := filepath.Join("..", "..", name)
 	content, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("no se pudo leer %s: %v (el guard del contrato de release necesita el árbol completo)", path, err)
+		t.Fatalf("could not read %s: %v (the release contract check needs the whole tree)", path, err)
 	}
 	return string(content)
 }
@@ -33,7 +33,7 @@ func TestReleaseContractHoldsInThisRepository(t *testing.T) {
 
 	violations := Check(installer, goreleaser, workflow)
 	if len(violations) != 0 {
-		t.Fatalf("el contrato de nombres del release no se cumple (%d divergencia(s)):\n  %s",
+		t.Fatalf("the release name contract is broken (%d divergence(s)):\n  %s",
 			len(violations), strings.Join(violations, "\n  "))
 	}
 }
@@ -138,11 +138,11 @@ func TestCheckDetectsDrift(t *testing.T) {
 			}
 			violations := Check(input(test.installer, installer), input(test.goreleaser, goreleaser), input(test.workflow, workflow))
 			if len(violations) != 1 {
-				t.Fatalf("se esperaba exactamente 1 divergencia, se obtuvieron %d:\n  %s",
+				t.Fatalf("expected exactly 1 divergence, got %d:\n  %s",
 					len(violations), strings.Join(violations, "\n  "))
 			}
 			if !strings.Contains(violations[0], test.wantNaming) {
-				t.Fatalf("la divergencia no nombra %q, que es lo que el operador necesita leer para arreglarla:\n  %s",
+				t.Fatalf("the divergence does not name %q, which is what the operator needs to read to fix it:\n  %s",
 					test.wantNaming, violations[0])
 			}
 		})
@@ -161,7 +161,7 @@ func TestCheckReportsEveryDriftAtOnce(t *testing.T) {
 
 	violations := Check(installer, goreleaser, workflow)
 	if len(violations) < 2 {
-		t.Fatalf("se esperaban al menos 2 divergencias (project_name y algorithm), se obtuvieron %d:\n  %s",
+		t.Fatalf("expected at least 2 divergences (project_name and algorithm), got %d:\n  %s",
 			len(violations), strings.Join(violations, "\n  "))
 	}
 }
@@ -181,7 +181,7 @@ func TestCheckDoesNotDependOnKeyOrder(t *testing.T) {
 	reordered = replaceOnce(t, reordered, "    goarch:\n", envBlock+"    goarch:\n")
 
 	if violations := Check(installer, reordered, workflow); len(violations) != 0 {
-		t.Fatalf("reordenar un bloque que no es la matriz no puede romper el contrato (%d divergencia(s)):\n  %s",
+		t.Fatalf("reordering a block that is not the matrix cannot break the contract (%d divergence(s)):\n  %s",
 			len(violations), strings.Join(violations, "\n  "))
 	}
 }
@@ -220,10 +220,122 @@ func TestCheckAcceptsTheOtherValidYAMLShapes(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			if violations := Check(installer, test.goreleaser, test.workflow); len(violations) != 0 {
-				t.Fatalf("una forma válida de YAML no puede leerse como divergencia (%d):\n  %s",
+				t.Fatalf("a valid YAML shape cannot be read as a divergence (%d):\n  %s",
 					len(violations), strings.Join(violations, "\n  "))
 			}
 		})
+	}
+}
+
+// TestCheckAcceptsTheDocumentedParserShapes pins R1-yaml-parser-fragility in the
+// ACCEPT direction: the shapes parseGoreleaser's doc comment declares readable must
+// stay readable, so a refactor of the config cannot be read as a rename. Quoted keys
+// and values, a quoted list item, deeper indentation inside a list item and a dash-only
+// list item with its body on the next line are all ordinary YAML a maintainer writes
+// without thinking about this parser.
+func TestCheckAcceptsTheDocumentedParserShapes(t *testing.T) {
+	installer := repoFile(t, filepath.Join("scripts", "install.sh"))
+	workflow := repoFile(t, filepath.Join(".github", "workflows", "release.yml"))
+	goreleaser := repoFile(t, ".goreleaser.yml")
+
+	tests := []struct {
+		name       string
+		goreleaser string
+	}{
+		{
+			name: "a quoted scalar value and a quoted key",
+			goreleaser: func() string {
+				g := replaceOnce(t, goreleaser, "project_name: crm-ai-business", `"project_name": "crm-ai-business"`)
+				return replaceOnce(t, g, "  algorithm: sha256", `  "algorithm": "sha256"`)
+			}(),
+		},
+		{
+			name:       "a quoted list item",
+			goreleaser: replaceOnce(t, goreleaser, "      - tar.gz", `      - "tar.gz"`),
+		},
+		{
+			name:       "deeper indentation inside a list item",
+			goreleaser: replaceOnce(t, goreleaser, "    goos:\n      - linux\n      - darwin\n", "      goos:\n          - linux\n          - darwin\n"),
+		},
+		{
+			name:       "a dash-only list item with its body on the next line",
+			goreleaser: replaceOnce(t, goreleaser, "  - id: crm-ai-business\n", "  -\n    id: crm-ai-business\n"),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if violations := Check(installer, test.goreleaser, workflow); len(violations) != 0 {
+				t.Fatalf("a documented YAML shape cannot be read as a divergence (%d):\n  %s",
+					len(violations), strings.Join(violations, "\n  "))
+			}
+		})
+	}
+}
+
+// TestCheckRefusesAYAMLFormOutsideItsBoundary pins R2-003: the parser reads a
+// documented subset of YAML, and a value outside it must fail CLOSED with a message
+// that says so. Reporting it as a name divergence would send the operator hunting a
+// rename that never happened — the one failure mode a boundary must not have.
+func TestCheckRefusesAYAMLFormOutsideItsBoundary(t *testing.T) {
+	installer := repoFile(t, filepath.Join("scripts", "install.sh"))
+	workflow := repoFile(t, filepath.Join(".github", "workflows", "release.yml"))
+
+	blockScalar := replaceOnce(t, repoFile(t, ".goreleaser.yml"),
+		"    name_template: \"{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}\"\n",
+		"    name_template: >-\n      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}\n")
+
+	violations := Check(installer, blockScalar, workflow)
+	if len(violations) != 1 {
+		t.Fatalf("expected exactly 1 violation for the block scalar, got %d:\n  %s",
+			len(violations), strings.Join(violations, "\n  "))
+	}
+	if !strings.Contains(violations[0], "block scalar") {
+		t.Fatalf("the violation has to name the construct outside the parser's boundary:\n  %s", violations[0])
+	}
+	if !strings.Contains(violations[0], "outside the YAML subset") {
+		t.Fatalf("the violation has to say the failure is the parser's boundary, not a rename:\n  %s", violations[0])
+	}
+}
+
+// TestCheckRequiresExactlyOneArchiveFormat pins R3-extra-formats-uncompared: the
+// installer builds ONE asset name from one extension, so a config that declares
+// tar.gz AND zip publishes an artifact nothing installs while the check compares only
+// formats[0]. The contract demands exactly one format instead of silently reading the
+// first of several.
+func TestCheckRequiresExactlyOneArchiveFormat(t *testing.T) {
+	installer := repoFile(t, filepath.Join("scripts", "install.sh"))
+	workflow := repoFile(t, filepath.Join(".github", "workflows", "release.yml"))
+	twoFormats := replaceOnce(t, repoFile(t, ".goreleaser.yml"),
+		"      - tar.gz\n", "      - tar.gz\n      - zip\n")
+
+	violations := Check(installer, twoFormats, workflow)
+	if len(violations) != 1 {
+		t.Fatalf("expected exactly 1 divergence for the two archive formats, got %d:\n  %s",
+			len(violations), strings.Join(violations, "\n  "))
+	}
+	if !strings.Contains(violations[0], "formats") || !strings.Contains(violations[0], "zip") {
+		t.Fatalf("the divergence has to name formats and the extra format:\n  %s", violations[0])
+	}
+}
+
+// TestCheckAcceptsEveryInstallerConstantShape pins R3-installer-regex-indent: all the
+// installer constants are read by ONE rule — any column, with or without `readonly` —
+// so moving a definition to column 0 is not reported as a missing template on a file
+// that still agrees.
+func TestCheckAcceptsEveryInstallerConstantShape(t *testing.T) {
+	workflow := repoFile(t, filepath.Join(".github", "workflows", "release.yml"))
+	goreleaser := repoFile(t, ".goreleaser.yml")
+	installer := repoFile(t, filepath.Join("scripts", "install.sh"))
+
+	moved := replaceOnce(t, installer, "\tASSET_NAME=", "ASSET_NAME=")
+	moved = replaceOnce(t, moved, "\tCHECKSUMS_NAME=", "  CHECKSUMS_NAME=")
+	moved = replaceOnce(t, moved, "\tRELEASE_URL=", "RELEASE_URL=")
+	moved = replaceOnce(t, moved, "readonly PROG_NAME=", "\tPROG_NAME=")
+
+	if violations := Check(moved, goreleaser, workflow); len(violations) != 0 {
+		t.Fatalf("the column of an installer constant cannot break the contract (%d divergence(s)):\n  %s",
+			len(violations), strings.Join(violations, "\n  "))
 	}
 }
 
@@ -238,11 +350,64 @@ func TestCheckRequiresEveryTriggerToCarryV(t *testing.T) {
 
 	violations := Check(installer, goreleaser, workflow)
 	if len(violations) != 1 {
-		t.Fatalf("se esperaba exactamente 1 divergencia por el segundo patrón, se obtuvieron %d:\n  %s",
+		t.Fatalf("expected exactly 1 divergence for the second pattern, got %d:\n  %s",
 			len(violations), strings.Join(violations, "\n  "))
 	}
 	if !strings.Contains(violations[0], "release-*") {
-		t.Fatalf("la divergencia tiene que nombrar el patrón que sobra:\n  %s", violations[0])
+		t.Fatalf("the divergence has to name the pattern that does not belong:\n  %s", violations[0])
+	}
+}
+
+// TestCheckIgnoresTagsOutsideTheTriggerBlock pins R3-tag-trigger-first-match: only a
+// `tags:` key INSIDE the workflow's `on:` trigger block decides when a release starts.
+// A `tags:` key from another block appearing earlier in the file (a docker metadata
+// step, for instance) is not a trigger and must not be reported as one.
+func TestCheckIgnoresTagsOutsideTheTriggerBlock(t *testing.T) {
+	installer := repoFile(t, filepath.Join("scripts", "install.sh"))
+	goreleaser := repoFile(t, ".goreleaser.yml")
+	workflow := replaceOnce(t, repoFile(t, filepath.Join(".github", "workflows", "release.yml")),
+		"on:\n  push:\n    tags: [\"v*\"]\n",
+		"x-docker-metadata:\n  tags: [\"type=ref,event=tag\"]\n\non:\n  push:\n    tags: [\"v*\"]\n")
+
+	if violations := Check(installer, goreleaser, workflow); len(violations) != 0 {
+		t.Fatalf("a tags: key outside the on: block cannot be read as the release trigger (%d divergence(s)):\n  %s",
+			len(violations), strings.Join(violations, "\n  "))
+	}
+}
+
+// TestCheckReadsAFlowMappingTrigger pins the other half of R3-tag-trigger-first-match:
+// the flow-mapping form of a trigger is valid YAML and must be read, not reported as an
+// unreadable workflow.
+func TestCheckReadsAFlowMappingTrigger(t *testing.T) {
+	installer := repoFile(t, filepath.Join("scripts", "install.sh"))
+	goreleaser := repoFile(t, ".goreleaser.yml")
+	workflow := repoFile(t, filepath.Join(".github", "workflows", "release.yml"))
+
+	tests := []struct {
+		name     string
+		workflow string
+	}{
+		{
+			name: "flow mapping as the on value",
+			workflow: replaceOnce(t, workflow,
+				"on:\n  push:\n    tags: [\"v*\"]\n",
+				"on: {push: {tags: [\"v*\"]}}\n"),
+		},
+		{
+			name: "flow mapping as the event value",
+			workflow: replaceOnce(t, workflow,
+				"on:\n  push:\n    tags: [\"v*\"]\n",
+				"on:\n  push: {tags: [\"v*\"]}\n"),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if violations := Check(installer, goreleaser, test.workflow); len(violations) != 0 {
+				t.Fatalf("a flow-mapping trigger is valid YAML and cannot be read as a divergence (%d):\n  %s",
+					len(violations), strings.Join(violations, "\n  "))
+			}
+		})
 	}
 }
 
@@ -258,11 +423,11 @@ func TestCheckRefusesAnIgnoreItCannotSubtract(t *testing.T) {
 
 	violations := Check(installer, ignoring, workflow)
 	if len(violations) != 1 {
-		t.Fatalf("se esperaba exactamente 1 divergencia por el ignore, se obtuvieron %d:\n  %s",
+		t.Fatalf("expected exactly 1 divergence for the ignore, got %d:\n  %s",
 			len(violations), strings.Join(violations, "\n  "))
 	}
 	if !strings.Contains(violations[0], "ignore") {
-		t.Fatalf("la divergencia tiene que nombrar la clave `ignore`, que no sabe restar:\n  %s", violations[0])
+		t.Fatalf("the divergence has to name the `ignore` key it cannot subtract:\n  %s", violations[0])
 	}
 }
 
@@ -271,7 +436,7 @@ func TestCheckRefusesAnIgnoreItCannotSubtract(t *testing.T) {
 func replaceOnce(t *testing.T, source, old, replacement string) string {
 	t.Helper()
 	if !strings.Contains(source, old) {
-		t.Fatalf("el fixture no contiene %q: el archivo real cambió y este caso ya no prueba nada", old)
+		t.Fatalf("the fixture does not contain %q: the real file changed and this case no longer proves anything", old)
 	}
 	return strings.Replace(source, old, replacement, 1)
 }

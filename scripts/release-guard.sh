@@ -85,20 +85,32 @@ fi
 # guard_assets applies the release criterion to one tree.
 guard_assets() {
 	local webdist="${ROOT}/internal/webassets/webdist"
-	local path bundle="" count=0
+	local path bundle="" count=0 dangling=0 dangling_path=""
 
 	[ -d "${webdist}" ] || die "assets: ${webdist} does not exist; the embedded tree is missing, so the panel cannot ship"
 
 	# A glob that matches nothing stays literal, so its existence is probed rather than
 	# counted: `_astro/*.css` with no build must read as zero, never as one stray name.
+	# A DANGLING symlink is listed by the glob while `[ -e ]` is false for it; ignoring
+	# it would hide a stale leftover next to a fresh bundle (or report zero on a tree
+	# whose only entry is broken), so it is counted and named as its own cause.
 	for path in "${webdist}/_astro/"*.css; do
+		if [ -L "${path}" ] && [ ! -e "${path}" ]; then
+			dangling=$((dangling + 1))
+			[ -n "${dangling_path}" ] || dangling_path="${path}"
+			continue
+		fi
 		[ -e "${path}" ] || continue
 		count=$((count + 1))
 		[ -n "${bundle}" ] || bundle="${path}"
 	done
 
+	if [ "${dangling}" -gt 0 ]; then
+		die "assets: dangling symlink under ${webdist}/_astro — ${dangling_path##*/} points to a target that does not exist (leftover of an interrupted or previous build); remove it and rebuild the panel via the 'web build (pnpm, frozen lockfile)' step in .github/workflows/release.yml"
+	fi
+
 	if [ "${count}" -eq 0 ]; then
-		die "assets: no stylesheet under ${webdist}/_astro — the panel bundle was never copied in, and //go:embed all:webdist would embed only .gitkeep: this release would ship a binary WITHOUT styles while every other check stays green. Build the panel first: pnpm --dir web build && find internal/webassets/webdist -mindepth 1 ! -name .gitkeep -delete && cp -r web/dist/. internal/webassets/webdist/"
+		die "assets: no stylesheet under ${webdist}/_astro — the panel bundle was never copied in, and //go:embed all:webdist would embed only .gitkeep: this release would ship a binary WITHOUT styles while every other check stays green. Run the 'web build (pnpm, frozen lockfile)' step in .github/workflows/release.yml (or the equivalent local build and copy into internal/webassets/webdist) before releasing"
 	fi
 
 	if [ "${count}" -gt 1 ]; then
