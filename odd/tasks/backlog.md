@@ -182,7 +182,7 @@
 > `Abiertos 49`, `Aceptados 55`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
 
 
-## Abiertos (58)
+## Abiertos (56)
 
 
 
@@ -199,13 +199,10 @@
 | R3-001 (review-2de1e4cc9f8d048f) | `loyaltyBounds` reusa `weeklyBounds` y hereda su texto de rechazo, que nombra «la tendencia semanal» mientras sirve al reporte de fidelidad: si la ventana fuera inválida, el operador leería una frase sobre la pantalla equivocada. El caso de uso arma la ventana con constantes declaradas, así que el camino es **inalcanzable en producción** — defecto de cableado, no de comportamiento | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216) — L4 del barrido lo dejó con la superficie exacta ya medida (antes decía «L3 del barrido» sin decir qué archivo): el texto de rechazo de `weeklyBounds` heredado por `loyaltyBounds` se arregla en `internal/repository/loyalty.go:200-201` (su llamada, que es la que debe nombrar su pantalla) y **no** en `reports.go:425`, que no tiene caller que pueda pasar el sustantivo. Sin RED posible: nada pina ese texto en el camino de fidelidad y el camino es inalcanzable desde el wiring de producción |
 | R3-002 (review-2de1e4cc9f8d048f) | `ListTopConsumers` rechaza un límite no positivo con un error plano que el caso de uso envuelve como fallo interno (colapsa al 500 del panel). Es correcto para la constante interna de hoy (`usecase.LoyaltyTopLimit=10`, pineada en `loyalty_reports_test.go:392-397`), pero el contrato del adapter (`internal/domain/reports.go:283-287`) presenta el rechazo como regla de negocio: si un caller futuro pasara un límite propio, la negativa saldría como 500 genérico en vez de un rechazo redactado | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **L4 del barrido** — código con defecto real (dueño nombrado; antes decía «la unidad que haga configurable el límite») |
 | R3-003 (review-41a737441d4ac8aa) | El costo del barrido de inactividad **no está probado a la escala declarada**: son cinco fuentes en un `UNION ALL` sobre cuatro tablas, sin índices documentados para los joins `tickets.client_id` / `ticket_events.ticket_id`, y el dedupe hace `json_extract` sobre las filas del kind. Los ~25,2 ms medidos (2k clientes / 4k tickets / 8k eventos) son una medición, no una compuerta | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **La unidad que agregue índices o revise el techo de performance** (candidata: la migración 13, que ya reconstruye tablas) o **la que toque `internal/db/volume_test.go`**. Fix anotado: medir el barrido sobre 10k/100k en la sonda de techo y, si hace falta, un índice por `(client_id, ...)` que sostenga los dos joins |
-| R2-doc-1 (review-0557389bb137c6d9) | El candidato que corrigió la documentación falsa de F4 documentó en `panel-is-go-templates-not-astro` que la frase «Astro embebido» vive en `README.md`, `AGENTS.md` y `docs/PRD.md` y que corregir un solo archivo crearía una contradicción nueva — y aun así editó `README.md` y `AGENTS.md` sin unificarla. No es un defecto de código: es la contradicción que la propia fila describe, entregada a sabiendas y registrada | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **La unidad que unifique la frase en los tres archivos** (la misma dueña de `panel-is-go-templates-not-astro`): decidir el término y aplicarlo en README + AGENTS + PRD en un solo cambio |
 
-| R2-doc-2 (review-0557389bb137c6d9) | La fila «Embedded UI» del mapa de capas (`AGENTS.md:103`) sigue describiendo `go:embed` como «`web/dist`», cuando el embed real es `all:webdist` —una copia del dist— y del dist viajan sólo los estilos: la redacción puede inducir el mismo malentendido que `panel-is-go-templates-not-astro` advierte | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **La unidad que unifique el fraseo del panel** (misma dueña): corregir la fila del mapa junto con la frase de los otros archivos, en el mismo cambio |
 
 | panel-does-not-edit-catalog-durations (T9, corrida del DoD) | La demo de F3 prometía que «cuando llegue F4, el formulario del panel escribe las mismas columnas» de duración por clase de cita (`service_min`/`onsite_min`/`delivery_min`). **F4 llegó y no lo hizo**: ninguno de esos tres campos aparece en `internal/web` —ni en plantillas ni en handlers— así que siguen sembrándose por SQL con el DDL canónico, mientras el panel edita otras columnas del catálogo | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **La unidad que abra el catálogo a las duraciones**: campo en `/settings/catalogo`, validación en el caso de uso y su test de rechazo. Hoy el único camino es SQL, y la corrección documental de T9 sólo dejó de prometer lo que no existe |
 
-| panel-is-go-templates-not-astro (T9, auditoría documental) | `README.md`, `AGENTS.md` y `docs/PRD.md` describen el panel como «Astro embebido (`go:embed`)». Lo que `go:embed` lleva es la **capa de estilos** generada por `pnpm --dir web build` (`internal/webassets/embed.go` → `//go:embed all:webdist`, con sólo `_astro/*.css` en el dist); el HTML lo renderizan **plantillas Go** (`internal/web/templates/*.html`). Un lector deduce lo contrario: que el panel es una app Astro | **Segundo barrido post-F6** (decisión del owner 2026-12-09; fase nombrada, política S1 de #216). **La unidad que toque el PRD o la documentación de arquitectura**: unificar la frase en los tres archivos —el canon dice lo mismo, así que corregir uno solo crearía una contradicción nueva— y decidir el término («panel con estilos Astro embebidos» vs «panel server-rendered con assets embebidos») |
 
 
 
@@ -271,6 +268,8 @@
 | R2-splitkey-wrapper-dup (review-0b577bdc19f712a6) | **Segundo barrido post-F6** — `splitKey` quedó como wrapper fino usado sólo por `flowMappingTags` mientras el resto pasó a `splitRaw`; dos helpers de nombre parecido obligan a revisar cada llamada para saber qué semántica de comillas aplica | **Segundo barrido post-F6** (advisory del review de S2; el barrido lo paga o lo cierra con razón) |
 | R2-voice-unpinned (verificador S2, 2026-12-23) | **Segundo barrido post-F6** — R2-001 (voz única en inglés del pipeline de release) se verificó con un grep manual, sin pin automatizado; una aserción de «sin acentos / un solo idioma» en el guard del contrato haría la regla verificable | **Segundo barrido post-F6** (advisory del verificador de S2; el barrido lo paga o lo cierra con razón) |
 | R2-s2-harness-self-invocation (verificador S2, 2026-12-23) | **Segundo barrido post-F6** — el caso `case_harness_distinguishes_a_launch_failure_from_red` (`scripts/release-guard_test.sh:248`) re-ejecuta el suite completo (13 casos con sandboxes `mktemp`) dentro de un caso; además de ser el motivo del timeout de dos workers, multiplica el costo. Fix: invocar un runner mínimo truncado en vez del script entero | **Segundo barrido post-F6** (advisory del verificador de S2; el barrido lo paga o lo cierra con razón) |
+
+| R3-1 (review-72808effd2893bb0) | **Segundo barrido post-F6** — advisory del review de S3 (2026-12-23): `TestAdminWorkflowsDoubleSeparatesCreatesFromUpserts` sólo ejercita la contabilidad del doble y pina el fake, no comportamiento observable de producción; la deuda de fondo es que ningún tool crea tipos todavía, así que no hay llamador real de `CreateConfig` que probar | **Segundo barrido post-F6** (advisory del review de S3; el barrido lo paga o lo cierra con razón) |
 ## Aceptados (57)
 
 | ID | Hallazgo | Decisión |
@@ -337,9 +336,9 @@
 | R1-checksum-origin (review-1e8420c0e03d8abd) | El SHA256 se verifica contra un checksums bajado por el **mismo canal** que el asset: prueba integridad contra el publicador, no contra el compromiso de ese origen único | Decisión: aceptado por diseño (T11). Es una propiedad del **release** —GoReleaser publica y checksumea—, no del smoke; firmar los artefactos sería otra decisión de release |
 
 
-## Cerrados (312)
+## Cerrados (315)
 
-### Fixed (301)
+### Fixed (304)
 
 | ID | Evidencia |
 |---|---|
@@ -648,6 +647,9 @@
 | R3-tag-trigger-first-match (review-846a09996cf0e84e) | **Fixed (S2, 2026-12-23)** — `parseTagTriggers` lee sólo el bloque `on:` de nivel superior con `tagsFromTriggerBlock` (`releasecontract.go:488`) y soporta flow mapping con `flowMappingTags` (`:544`); un `tags:` de otro paso se ignora. Tests `TestCheckIgnoresTagsOutsideTheTriggerBlock` (`releasecontract_test.go:365`) y `TestCheckReadsAFlowMappingTrigger` (`:381`) |
 | R3-mcp-double-counts | **Fixed (S3, 2026-12-23)** — el doble `fakeAdminWorkflows` (`internal/mcp/admin_test.go`) separa `creates` y `upserts`: `UpsertConfig` incrementa sólo `upserts`, `CreateConfig` sólo `creates`, y `writes()` devuelve ambos; las tres aserciones de «ninguna escritura» miran los dos contadores. Test nuevo `TestAdminWorkflowsDoubleSeparatesCreatesFromUpserts` pina la separación; `go test ./internal/mcp/` verde |
 
+| R2-doc-1 (review-0557389bb137c6d9) | **Fixed (T4a, 2026-12-23)** — fraseo unificado en los tres archivos que la fila nombra: `README.md` (líneas 45, 63, 79), `AGENTS.md` (Internal Panel, Code Organization y fila `Embedded UI` del mapa de capas) y `docs/PRD.md` (50, 132, 213, 233, 728, 838, 901) describen el panel como server-rendered con plantillas Go y la capa de estilos Astro/Tailwind embebida (`//go:embed all:webdist`) |
+| R2-doc-2 (review-0557389bb137c6d9) | **Fixed (T4a, 2026-12-23)** — la fila `Embedded UI` de `AGENTS.md:103` nombra el embed real `//go:embed all:webdist` (copia de `web/dist`) y aclara que el HTML lo renderizan las plantillas Go de `internal/web` |
+| panel-is-go-templates-not-astro (T9, auditoría documental) | **Fixed (T4a, 2026-12-23)** — término canónico adoptado en los tres archivos: «panel server-rendered con plantillas Go (`internal/web`) y capa de estilos Astro+Tailwind embebida (`//go:embed all:webdist`)»; ninguna mención a «Astro embebido» como app queda en README/AGENTS/PRD (verificado por grep) |
 ### Obsolete (11)
 
 | ID | Por qué ya no aplica |
