@@ -182,7 +182,7 @@
 > `Abiertos 49`, `Aceptados 55`, `Cerrados 268 = 257 Fixed + 11 Obsolete`.
 
 
-## Abiertos (57)
+## Abiertos (60)
 
 
 
@@ -261,6 +261,9 @@
 | R3-001 (review-bef151cd4de1f372) | **Segundo barrido post-F6** — advisory no bloqueante del review de S1: `record_linger_enabled_from_log` busca el literal `install: linger enabled:`, pero el `info()` del instalador emite otro prefijo; verificar el literal real y pinearlo con el test offline (hoy sólo afirma el substring `linger enabled`) | **Segundo barrido post-F6** (advisory del review de S1; el barrido lo paga o lo cierra con razón) |
 | R3-002 (review-bef151cd4de1f372) | **Segundo barrido post-F6** — advisory no bloqueante del review de S1: el harness FIFO de `uninstall_test.sh` acota el pty a 200×0,05 s (10 s) / 15×1 s (15 s) sin perillas ni dump del transcript antes del kill; un runner lento puede matar un uninstaller sano | **Segundo barrido post-F6** (advisory del review de S1; el barrido lo paga o lo cierra con razón) |
 | R3-003 (review-bef151cd4de1f372) | **Segundo barrido post-F6** — advisory no bloqueante del review de S1: el presupuesto del pty del smoke (60 s, perillas documentadas y dump del transcript al agotarse) está bien cubierto; sólo se nota que el harness de `uninstall_test.sh` carece de dump equivalente | **Segundo barrido post-F6** (advisory del review de S1; el barrido lo paga o lo cierra con razón) |
+| R3-001 (review-f4f08358a14281f0) | **Segundo barrido post-F6** — advisory del review del delta del pty (2026-12-23): en el camino de timeout/early return de `uninstall_release` el `cat` del pipeline podía quedar vivo y fd 3 no se cerraba visiblemente; el fix posterior cierra fd 3 en los hijos y en el camino de error, queda pendiente un test que lo pinee | **Segundo barrido post-F6** (advisory del review del delta S1; el barrido lo paga o lo cierra con razón) |
+| R3-002 (review-f4f08358a14281f0) | **Segundo barrido post-F6** — advisory del review del delta del pty: `PTY_SCRIPT_PID=$!` depende de que `script` sea el último elemento del pipeline; dejarlo comentado o con una aserción evita que un reordenamiento futuro rompa el kill acotado | **Segundo barrido post-F6** (advisory del review del delta S1; el barrido lo paga o lo cierra con razón) |
+| R4-001 (review-f4f08358a14281f0) | **Segundo barrido post-F6** — advisory del review del delta del pty: `PTY_SCRIPT_PID` en un pipeline en background debe ser el `script` (hoy se ejecuta con `exec` en subshell), para que el camino de kill/cleanup no deje `script`, `cat` ni el uninstaller vivos | **Segundo barrido post-F6** (advisory del review del delta S1; el barrido lo paga o lo cierra con razón) |
 ## Aceptados (57)
 
 | ID | Hallazgo | Decisión |

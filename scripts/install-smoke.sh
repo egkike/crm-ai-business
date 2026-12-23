@@ -806,11 +806,14 @@ uninstall_release() {
 	# (smoke-installer run 51403820675 on macos-15). `cat` keeps the pipe open
 	# while fd 3 keeps the FIFO open, so ONE `yes` reaches the pty and the pty
 	# never sees EOF until this function closes fd 3.
+	# fd 3 stays ONLY in this shell: the pipeline children must close it or
+	# `cat` would keep the FIFO open forever and `wait` on the job would hang
+	# (seen on Linux in smoke-installer run 51408050135).
 	exec 3<>"$pty_in"
 	if [ "$style" = "gnu" ]; then
-		cat <"$pty_in" | script -q -e -c "$inner" /dev/null >"$log" 2>&1 &
+		( exec 3>&-; exec cat <"$pty_in" ) | ( exec 3>&-; exec script -q -e -c "$inner" /dev/null >"$log" 2>&1 ) &
 	else
-		cat <"$pty_in" | script -q /dev/null sh -c "$inner" >"$log" 2>&1 &
+		( exec 3>&-; exec cat <"$pty_in" ) | ( exec 3>&-; exec script -q /dev/null sh -c "$inner" >"$log" 2>&1 ) &
 	fi
 	PTY_SCRIPT_PID=$!
 	printf 'yes\n' >&3 || true

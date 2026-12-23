@@ -142,3 +142,10 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   script ...` con fd 3 manteniendo el FIFO abierto y una sola respuesta `yes`. Se registran los 4
   advisories no bloqueantes del review `review-bef151cd4de1f372` en el ledger (`Abiertos 57`);
   el delta del fix es candidato aparte sobre el mismo PR #279.
+- **L5** (2026-12-23, S1 — fix del hang de Linux en el gate pty): la corrida
+  `smoke-installer` 51408050135 en Linux quedó colgada en `wait` tras el gate pty: el `cat` y
+  el `script` del pipeline heredaban fd 3 (O_RDWR sobre el FIFO), así que `cat` nunca veía EOF
+  y el job no terminaba (timeout de 20 min). Fix: los dos lados del pipeline corren en
+  subshell con `exec 3>&-` y `exec cat`/`exec script`, conservando `PTY_SCRIPT_PID` como el
+  PID de `script`. Además se registran los 3 advisories del review `review-f4f08358a14281f0`
+  (`Abiertos 60`).
