@@ -195,12 +195,12 @@ type stubStanding struct {
 	reads    []string
 }
 
-func (s *stubStanding) AccountEligibility(_ context.Context, accountID string) (dto.AccountEligibility, error) {
+func (s *stubStanding) AccountStanding(_ context.Context, accountID string) (domain.AccountStanding, error) {
 	s.reads = append(s.reads, accountID)
 	if s.err != nil {
-		return dto.AccountEligibility{}, s.err
+		return domain.AccountStanding{}, s.err
 	}
-	return s.standing, nil
+	return domain.AccountStanding{Exists: s.standing.Exists, Role: s.standing.Role, Enabled: s.standing.Enabled}, nil
 }
 
 // stubAssigneeNames is the board's narrow name read: it answers the names it was scripted with for

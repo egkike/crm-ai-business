@@ -155,12 +155,13 @@ type (
 		Execute(ctx context.Context, caller auth.Caller, cmd dto.AssignCommand) (dto.TicketAssignmentResult, error)
 	}
 
-	// AccountStanding answers the panel's identity question about the account a session belongs
-	// to: does the row exist, is it active, and which role does it carry. *repository.TicketsRepo
-	// satisfies it with the read the assignment precondition already uses, and the panel needs
-	// exactly those three facts to build the caller of a session.
-	AccountStanding interface {
-		AccountEligibility(ctx context.Context, accountID string) (dto.AccountEligibility, error)
+	// AccountStandingReader answers the panel's identity question about the account a session
+	// belongs to: does the row exist, is it active, and which role does it carry. It is the narrow
+	// read owned by the accounts adapter (domain.AccountStandingReader), no longer borrowed from the
+	// assignment precondition's read, and the panel needs exactly those three facts to build the
+	// caller of a session.
+	AccountStandingReader interface {
+		AccountStanding(ctx context.Context, accountID string) (domain.AccountStanding, error)
 	}
 
 	// AreaDirectory answers the board's area list: the filter's options and the name of the area
@@ -173,10 +174,10 @@ type (
 	// so the board and the ticket detail show a person instead of an account UUID.
 	//
 	// It is NOT the team listing and it does not resolve the CALLER: BoardDependencies.Accounts answers
-	// the identity of a session (existence, role, active flag) and stays as it is. This port is
-	// domain.AccountNameReader — the narrow read that answers names for the ids it is given and cannot
-	// be used to enumerate the team, which matters because the board is read by staff too, while
-	// RF16's team listing is Owner and Admin only.
+	// the identity of a session (existence, role, active flag) through the accounts adapter's own
+	// narrow standing read. This port is domain.AccountNameReader — the narrow read that answers names
+	// for the ids it is given and cannot be used to enumerate the team, which matters because the board
+	// is read by staff too, while RF16's team listing is Owner and Admin only.
 	AssigneeNameDirectory interface {
 		AccountDisplayNames(ctx context.Context, accountIDs []string) (map[string]string, error)
 	}
@@ -199,7 +200,7 @@ type BoardDependencies struct {
 
 	// Accounts resolves the caller of an authenticated session (the session carries the account
 	// id, never a role: the role is always read from the database).
-	Accounts AccountStanding
+	Accounts AccountStandingReader
 
 	// Areas renders the area filter and the area column.
 	Areas AreaDirectory
@@ -809,7 +810,7 @@ func (h *Handler) panelCaller(ctx context.Context, session sessionState) (auth.C
 		return auth.Caller{}, false, nil
 	}
 
-	standing, err := h.deps.Board.Accounts.AccountEligibility(ctx, accountID)
+	standing, err := h.deps.Board.Accounts.AccountStanding(ctx, accountID)
 	if err != nil {
 		return auth.Caller{}, false, err
 	}
@@ -838,9 +839,24 @@ func (h *Handler) panelCaller(ctx context.Context, session sessionState) (auth.C
 // to mean the SAME thing for both cases, because a different code for the invisible one would turn
 // the status into an existence oracle, which is exactly what B2's indistinguishability forbids.
 // The body is identical too, so nothing but the status distinguishes them from each other, and the
-// status distinguishes neither. A broken store is the only 500.
+// status distinguishes neither. A broken store is the only 500, and the area read runs first so an
+// area-store failure answers that same 500 for every id instead of an oracle (R1-detail-visibility-window-500).
 func (h *Handler) renderTicket(w http.ResponseWriter, r *http.Request, caller auth.Caller, ticketID string) {
 	filters := boardFiltersFromQuery(r.URL.Query())
+
+	// The area read comes BEFORE the detail so an area-store failure cannot become an
+	// existence/visibility oracle (backlog R1-detail-visibility-window-500): reading the
+	// detail first made a visible ticket answer 500 while an invisible or missing id took
+	// the early 404 before touching the areas read. Now every id answers the same 500 (same
+	// status, same body) while the areas store is failing, and the detail is not consulted.
+	areas, err := h.deps.Board.Areas.ListAreas(r.Context())
+	if err != nil {
+		// The area column is a NAME: a page that rendered a UUID (or "sin área") because the read
+		// failed would be showing a different ticket.
+		log.Printf("panel: no se pudieron leer las áreas del ticket %q: %v", ticketID, err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
 
 	detail, err := h.deps.Board.Detail.Execute(r.Context(), caller, ticketID)
 	if err != nil {
@@ -856,15 +872,6 @@ func (h *Handler) renderTicket(w http.ResponseWriter, r *http.Request, caller au
 		// id" and "no id at all" — the second one unreachable through this route, whose wildcard
 		// names a non-empty segment. Both mean the same thing here: there is no document to show.
 		h.renderTicketPage(w, r, &ticketView{Filters: filters, Notice: semantic.Message()}, http.StatusNotFound)
-		return
-	}
-
-	areas, err := h.deps.Board.Areas.ListAreas(r.Context())
-	if err != nil {
-		// The area column is a NAME: a page that rendered a UUID (or "sin área") because the read
-		// failed would be showing a different ticket.
-		log.Printf("panel: no se pudieron leer las áreas del ticket %q: %v", ticketID, err)
-		h.renderError(w, http.StatusInternalServerError, msgInternal)
 		return
 	}
 

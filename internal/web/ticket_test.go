@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -333,6 +334,76 @@ func TestTicketDetailOfABrokenStoreAnswers500(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), sentence) {
 		t.Fatalf("el 500 repite la sentencia de un ticket inexistente; el cuerpo es\n%s", rec.Body.String())
+	}
+}
+
+// visibilityDetailStub answers one visible ticket and the use case's not-found rejection for every
+// other id. It models the case where the detail can tell visibility apart while the AREA store is
+// in a failure window: reading the detail first would make the visible id answer 500 and the
+// invisible/missing ids answer 404, turning the status into an existence oracle.
+type visibilityDetailStub struct {
+	visibleID string
+	sentence  string
+	called    []string
+}
+
+func (s *visibilityDetailStub) Execute(_ context.Context, _ auth.Caller, ticketID string) (dto.BoardTicketDetail, error) {
+	s.called = append(s.called, ticketID)
+	if ticketID == s.visibleID {
+		return offeredDetail(oneTicket(ticketID, "nuevo", "")), nil
+	}
+	return dto.BoardTicketDetail{}, rejection(s.sentence)
+}
+
+// TestTicketDetailAreaStoreFailureIsNotAVisibilityOracle pins backlog row
+// R1-detail-visibility-window-500: during an area-store failure the detail MUST NOT distinguish a
+// visible ticket from an invisible or nonexistent one — all three ids answer the same 500 and the
+// same body, and the detail is not even consulted. Normal rendering with readable areas is pinned
+// separately by TestTicketDetailRendersTheFactsAndTheServerOfferedTransitions.
+func TestTicketDetailAreaStoreFailureIsNotAVisibilityOracle(t *testing.T) {
+	const (
+		visible   = "11111111-1111-4111-8111-111111111111"
+		invisible = "22222222-2222-4222-8222-222222222222"
+		missing   = "33333333-3333-4333-8333-333333333333"
+		sentence  = "no existe un ticket con ese identificador."
+	)
+
+	board := panelBoardFakes()
+	board.Areas = &stubAreas{err: errStubStore}
+	detail := &visibilityDetailStub{visibleID: visible, sentence: sentence}
+	board.Detail = detail
+	panel := buildBoardPanel(t, signedIn(t), board)
+
+	type answer struct {
+		code int
+		body string
+	}
+	answers := map[string]answer{}
+	for _, tc := range []struct{ name, ticket string }{
+		{name: "visible", ticket: visible},
+		{name: "invisible", ticket: invisible},
+		{name: "inexistente", ticket: missing},
+	} {
+		rec := get(panel, "/tickets/"+tc.ticket, "127.0.0.1:3002", boardCookies())
+		body := rec.Body.String()
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("GET /tickets/%s con el almacén de áreas roto = %d, se espera 500 indistinto para todos los ids", tc.ticket, rec.Code)
+		}
+		for _, unwanted := range []string{tc.ticket, sentence} {
+			if strings.Contains(body, unwanted) {
+				t.Fatalf("el 500 del detalle (%s) contiene %q y revela identidad o visibilidad; el cuerpo es\n%s", tc.name, unwanted, body)
+			}
+		}
+		answers[tc.name] = answer{code: rec.Code, body: body}
+	}
+
+	if len(detail.called) != 0 {
+		t.Fatalf("el detalle se leyó durante la falla del almacén de áreas: %v", detail.called)
+	}
+	for _, name := range []string{"invisible", "inexistente"} {
+		if answers[name] != answers["visible"] {
+			t.Fatalf("la respuesta de %s difiere de la del ticket visible:\nvisible: %+v\n%s: %+v", name, answers["visible"], name, answers[name])
+		}
 	}
 }
 
