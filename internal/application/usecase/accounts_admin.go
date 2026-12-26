@@ -77,19 +77,25 @@ func requireTeamWriter(caller auth.Caller) error {
 type AccountsAdmin struct {
 	accounts domain.InternalAccountStore
 	writer   domain.InternalAccountWriteStore
+	profiles domain.BookingProfileStore
 }
 
-// NewAccountsAdmin wires the use case. Both ports are fail-closed: without the read there is nothing
-// to list, and without the write the screen would promise a form that could only fail — neither is
-// degraded into a false answer ("no hay cuentas" / "no se puede guardar").
-func NewAccountsAdmin(accounts domain.InternalAccountStore, writer domain.InternalAccountWriteStore) (*AccountsAdmin, error) {
+// NewAccountsAdmin wires the use case. Every port is fail-closed: without the read there is nothing
+// to list, without the write the screen would promise a form that could only fail, and without the
+// class durations the buffer guard could not measure a value against the shortest real class — none
+// is degraded into a false answer ("no hay cuentas" / "no se puede guardar" / a ceiling the
+// business did not configure).
+func NewAccountsAdmin(accounts domain.InternalAccountStore, writer domain.InternalAccountWriteStore, profiles domain.BookingProfileStore) (*AccountsAdmin, error) {
 	if accounts == nil {
 		return nil, errors.New("cuentas del equipo: se requiere el listado de cuentas internas")
 	}
 	if writer == nil {
 		return nil, errors.New("cuentas del equipo: se requiere la escritura de cuentas internas")
 	}
-	return &AccountsAdmin{accounts: accounts, writer: writer}, nil
+	if profiles == nil {
+		return nil, errors.New("cuentas del equipo: se requiere un BookingProfileStore para medir el buffer contra la clase más corta")
+	}
+	return &AccountsAdmin{accounts: accounts, writer: writer, profiles: profiles}, nil
 }
 
 // List returns the internal accounts of the business, in the read's own order.
@@ -142,7 +148,7 @@ func (uc *AccountsAdmin) Create(ctx context.Context, caller auth.Caller, in dto.
 	if err != nil {
 		return dto.InternalAccountRecord{}, err
 	}
-	if err := validateAccountBuffer(in.BufferMinutes); err != nil {
+	if err := uc.validateAccountBuffer(ctx, in.BufferMinutes); err != nil {
 		return dto.InternalAccountRecord{}, err
 	}
 
@@ -209,7 +215,7 @@ func (uc *AccountsAdmin) Update(ctx context.Context, caller auth.Caller, in dto.
 	if err != nil {
 		return err
 	}
-	if err := validateAccountBuffer(in.BufferMinutes); err != nil {
+	if err := uc.validateAccountBuffer(ctx, in.BufferMinutes); err != nil {
 		return err
 	}
 
@@ -240,13 +246,20 @@ func (uc *AccountsAdmin) Update(ctx context.Context, caller auth.Caller, in dto.
 //
 // domain.ValidateBufferMin is the rule the schedule save already uses, and it is reused instead of a
 // second range check: a buffer inflates every appointment on both ends, so the value that matters is
-// whether a day can still hold one appointment. The shortest duration is passed as 0 — "no class
-// configured yet" is exactly what this use case knows: the staff screen configures a person's gap,
-// not the business's appointment classes, and 0 keeps the guard conservative instead of inventing a
-// duration the profile does not state.
-func validateAccountBuffer(minutes *int) error {
+// whether a day can still hold an appointment of the SHORTEST configured class. The class durations
+// are read from the business profile the same way ScheduleAdmin reads them (shortestConfiguredDuration),
+// so the two surfaces that configure a buffer answer the same ceiling; a profile with no class
+// configured still passes 0 and keeps the conservative one-minute-class guard.
+//
+// A store failure is NOT a semantic rejection: the account is not written and the panel shows its
+// generic internal answer, never a business sentence invented for a broken read.
+func (uc *AccountsAdmin) validateAccountBuffer(ctx context.Context, minutes *int) error {
 	if minutes == nil {
 		return nil
 	}
-	return domain.ValidateBufferMin(*minutes, 0)
+	classMinutes, err := uc.profiles.LoadKindMinutes(ctx)
+	if err != nil {
+		return fmt.Errorf("cuentas del equipo: leer las duraciones configuradas: %w", err)
+	}
+	return domain.ValidateBufferMin(*minutes, shortestConfiguredDuration(classMinutes))
 }

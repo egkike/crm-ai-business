@@ -1549,6 +1549,64 @@ func TestWorkflowsEditorRefusesAnUnknownAction(t *testing.T) {
 	}
 }
 
+// TestWorkflowsEditorRefusesARowOnAnActionThatDoesNotUseIt pins the row contract's other half
+// (backlog row R3-003 of review-dba424551b9930f6): a `fila` is meaningful only for the two removals,
+// so a save or an add that carries one is a malformed submission — answered with the panel's own
+// Spanish sentence (200), executing and reading NOTHING, never silently ignoring the row it was sent.
+func TestWorkflowsEditorRefusesARowOnAnActionThatDoesNotUseIt(t *testing.T) {
+	const wantSentence = "la acción no usa un número de fila: un envío con fila sólo vale para quitar un estado o una transición."
+
+	for _, action := range []string{
+		actionSaveWorkflow,
+		actionAddWorkflowState,
+		actionAddWorkflowTransition,
+	} {
+		t.Run(action, func(t *testing.T) {
+			workflow, types, config, save := scriptedWorkflow()
+			panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+			form := workflowSaveForm()
+			form.Set(formWorkflowAction, action)
+			form.Set(formWorkflowRow, "1")
+
+			rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST accion=%s + fila=1 = %d, se espera 200 con la sentencia del panel", action, rec.Code)
+			}
+			if !strings.Contains(rec.Body.String(), html.EscapeString(wantSentence)) {
+				t.Fatalf("el documento no dice %q; el cuerpo es\n%s", wantSentence, rec.Body.String())
+			}
+			if len(save.inputs) != 0 || len(save.written) != 0 {
+				t.Fatalf("un envío con fila llegó al guardado: inputs=%v written=%v", save.inputs, save.written)
+			}
+			if types.calls != 0 || len(config.types) != 0 {
+				t.Fatalf("un envío con fila leyó casos de uso: tipos=%d config=%v", types.calls, config.types)
+			}
+		})
+	}
+
+	t.Run("el número en el propio valor de la acción tampoco se ignora", func(t *testing.T) {
+		workflow, types, _, save := scriptedWorkflow()
+		panel := buildWorkflowPanel(t, workflow, auth.RoleOwner)
+
+		form := workflowSaveForm()
+		form.Set(formWorkflowAction, actionSaveWorkflow+":1")
+
+		rec := post(panel, pathWorkflows, "127.0.0.1:3002", boardCookies(), form)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST accion=%s:1 = %d, se espera 200 con la sentencia del panel", actionSaveWorkflow, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), html.EscapeString(wantSentence)) {
+			t.Fatalf("el documento no dice %q; el cuerpo es\n%s", wantSentence, rec.Body.String())
+		}
+		if len(save.inputs) != 0 || len(save.written) != 0 || types.calls != 0 {
+			t.Fatalf("un envío guardar:1 alcanzó casos de uso: save=%v tipos=%d", save.inputs, types.calls)
+		}
+	})
+}
+
 // TestWorkflowsEditorRendersTheAdminTheReadOnlyTablesAfterAPost pins that rendering is not
 // authorizing: the admin is admitted to the document, so every row control answers them with the
 // read-only tables of the rows they submitted — never the Owner's form, whose save the use case

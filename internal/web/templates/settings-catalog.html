@@ -154,6 +154,50 @@
         <button type="submit" name="accion" value="guardar" class="button-primary">Guardar el ítem</button>
       </form>
     </section>
+
+    <!-- Duraciones por clase de cita (RF10): los minutos que dura un turno cuando el ítem no declara su
+         propia duración. Cada campo vacío deja esa clase como está (no la borra); el rango 1..1440 y la
+         regla de que solo el Owner escribe son del caso de uso, no del formulario. Sin JS. -->
+    <section class="catalog-durations-section" aria-labelledby="catalog-durations-title">
+      <h2 class="board-section-title" id="catalog-durations-title">Duraciones por clase de cita</h2>
+      <p class="card-meta">Cuánto dura cada clase de turno cuando el ítem no declara su propia duración. Un campo vacío deja esa clase como está; los minutos van entre 1 y 1440.</p>
+
+      {{if .Catalog.CanEditDurations}}
+      <form method="post" action="/settings/catalogo" class="board-form">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="q" value="{{.Catalog.Query}}">
+        <div class="catalog-form-grid">
+          <div class="field">
+            <label for="catalog-service-min">Servicio presencial</label>
+            <input id="catalog-service-min" name="service_min" type="text" inputmode="numeric"
+                   value="{{.Catalog.Durations.ServiceMin}}" autocomplete="off" spellcheck="false">
+            <span class="help">Minutos de una cita en el local. Dejalo vacío si no querés declarar esta clase.</span>
+          </div>
+          <div class="field">
+            <label for="catalog-onsite-min">Asistencia a domicilio</label>
+            <input id="catalog-onsite-min" name="onsite_min" type="text" inputmode="numeric"
+                   value="{{.Catalog.Durations.OnsiteMin}}" autocomplete="off" spellcheck="false">
+            <span class="help">Minutos de una asistencia técnica en el domicilio del cliente. Dejalo vacío si no querés declarar esta clase.</span>
+          </div>
+          <div class="field">
+            <label for="catalog-delivery-min">Delivery</label>
+            <input id="catalog-delivery-min" name="delivery_min" type="text" inputmode="numeric"
+                   value="{{.Catalog.Durations.DeliveryMin}}" autocomplete="off" spellcheck="false">
+            <span class="help">Minutos de una entrega a domicilio. Dejalo vacío si no querés declarar esta clase.</span>
+          </div>
+        </div>
+
+        <button type="submit" name="accion" value="guardar_duraciones" class="button-primary">Guardar las duraciones</button>
+      </form>
+      {{else}}
+      <p class="card-meta">Solo el Owner configura las duraciones por clase: con tu rol podés leerlas.</p>
+      <dl class="profile-readonly">
+        <dt>Servicio presencial</dt><dd>{{if .Catalog.Durations.ServiceMin}}{{.Catalog.Durations.ServiceMin}} min{{else}}sin configurar{{end}}</dd>
+        <dt>Asistencia a domicilio</dt><dd>{{if .Catalog.Durations.OnsiteMin}}{{.Catalog.Durations.OnsiteMin}} min{{else}}sin configurar{{end}}</dd>
+        <dt>Delivery</dt><dd>{{if .Catalog.Durations.DeliveryMin}}{{.Catalog.Durations.DeliveryMin}} min{{else}}sin configurar{{end}}</dd>
+      </dl>
+      {{end}}
+    </section>
   </main>
 </body>
 </html>

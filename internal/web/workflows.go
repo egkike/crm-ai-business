@@ -139,6 +139,11 @@ const (
 	msgWorkflowTransitionFieldsMisaligned = "no pudimos leer la tabla de transiciones: a alguna fila le falta un campo. volvé a cargarla y guardá de nuevo."
 	msgWorkflowDeadlineInvalid            = "el deadline de un estado tiene que ser un número entero de horas, sin negativos."
 
+	// msgWorkflowRowNotApplicable is the refusal of a `fila` sent with an action that does not use
+	// one: the row is meaningful only for the two removals, and ignoring it silently made the same
+	// submission mean two different things (backlog row R3-003 of review-dba424551b9930f6).
+	msgWorkflowRowNotApplicable = "la acción no usa un número de fila: un envío con fila sólo vale para quitar un estado o una transición."
+
 	// The two caps are the DOMAIN's (MaxWorkflowStates, MaxWorkflowTransitions) and are
 	// formatted into the sentence: the figure has one owner, and a literal here would drift the
 	// day the domain raises it.
@@ -654,7 +659,11 @@ func (h *Handler) handleSaveWorkflow(w http.ResponseWriter, r *http.Request, ses
 		return
 	}
 
-	action, row := workflowFormAction(r.PostForm)
+	action, row, ok := workflowFormAction(r.PostForm)
+	if !ok {
+		h.showWorkflowSentence(w, r, caller, msgWorkflowRowNotApplicable)
+		return
+	}
 	switch action {
 	case actionSaveWorkflow:
 		h.saveWorkflowConfiguration(w, r, caller)
@@ -903,18 +912,25 @@ func (h *Handler) showWorkflowSubmission(w http.ResponseWriter, r *http.Request,
 // A submit button carries exactly ONE name/value pair, so a rendered "quitar" cannot send
 // `accion=quitar_estado` AND `fila=3` at once: the row rides inside the one value the button does
 // send (`accion=quitar_estado:3`). Both shapes are read — the pair across two fields is the
-// contract, and a hand-written body still sends it that way — and only a removal reads a row: a
-// save or an add that carries one is answered as the action it names.
-func workflowFormAction(form url.Values) (string, string) {
-	action, row, _ := strings.Cut(strings.TrimSpace(form.Get(formWorkflowAction)), ":")
+// contract, and a hand-written body still sends it that way — and only a removal reads a row.
+//
+// A save or an add that carries a row (either shape) is NOT silently treated as the action it names:
+// the row is refused (ok=false) and the handler answers the panel's sentence without reading or
+// writing anything, because ignoring it made one contract mean two things (R3-003).
+func workflowFormAction(form url.Values) (action, row string, ok bool) {
+	action, row, _ = strings.Cut(strings.TrimSpace(form.Get(formWorkflowAction)), ":")
 	action = strings.TrimSpace(action)
-	if action != actionRemoveWorkflowState && action != actionRemoveWorkflowTransition {
-		return action, ""
+	row = strings.TrimSpace(row)
+	if action == actionRemoveWorkflowState || action == actionRemoveWorkflowTransition {
+		if row == "" {
+			row = strings.TrimSpace(form.Get(formWorkflowRow))
+		}
+		return action, row, true
 	}
-	if row = strings.TrimSpace(row); row == "" {
-		row = strings.TrimSpace(form.Get(formWorkflowRow))
+	if row != "" || strings.TrimSpace(form.Get(formWorkflowRow)) != "" {
+		return action, "", false
 	}
-	return action, row
+	return action, "", true
 }
 
 // workflowFormIsCreate reads the marker of the editor's NEW type form (S6). Any non-empty value
