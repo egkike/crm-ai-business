@@ -32,6 +32,30 @@ import (
 //     (a scan and an insert separated by a round trip can both observe "no alert
 //     yet").
 
+// # Costo del barrido a la escala declarada (backlog row R3-003, review-41a737441d4ac8aa)
+//
+// Medido el 2026-12-26 sobre la sonda de techo (internal/db/volume_test.go: 10k clientes, 100k
+// tickets con sus 100k eventos): el barrido responde en ~445 ms crudos, 431 ms normalizados
+// contra la máquina de referencia, contra el presupuesto declarado de 200 ms. La fila tenía una
+// medición a 2k/4k/8k (~25,2 ms) que no era una compuerta; a la escala declarada NO entra en el
+// techo sin índice, y un índice es una migración: este adaptador no crea esquema y su dueño es
+// Migración 13 (T7).
+//
+// Lo que cuesta: las dos ramas de `tickets` (created_at y updated_at) lo recorren entero dos
+// veces, la rama de `ticket_events` resuelve client_id con 100k búsquedas por clave primaria en
+// `tickets` y el GROUP BY agrupa ~300k filas. Índices candidatos para T7 (ninguno existe hoy):
+//
+//   - `tickets (client_id, updated_at)` y `tickets (client_id, created_at)`: los dos MAX por
+//     client_id se resuelven con recorridos de índice cubiertos, sin leer la tabla;
+//   - `ticket_events (ticket_id, created_at)`: los instantes de evento quedan cubiertos por
+//     ticket;
+//   - `tickets (id, client_id)`: lookup por id cubierto si el planner conduce la rama de eventos
+//     desde `ticket_events`.
+//
+// Hasta que Migración 13 los cree, el barrido sigue documentado sin compuerta propia; el probe
+// «barrido de inactividad» de internal/db/volume_test.go se activa con los índices en la misma
+// unidad que los cree y con el mismo presupuesto de 200 ms.
+
 const (
 	// selectInactiveClients is the sweep's scan, in ONE prepared statement: no
 	// caller value ever reaches the SQL text (the cutoff travels as '?'), and the

@@ -88,6 +88,18 @@
           {{end}}
         </tbody>
       </table>
+
+      <!-- B4 aplicado a las áreas (R4-001 de review-af9acf0e24312ecb): el documento lee y rinde UNA
+           página de tamaño fijo, dice la página y el total, y ofrece el enlace de ida y vuelta. Una
+           página más allá del final rinde vacía con su enlace de vuelta, nunca un error. -->
+      <p class="board-meta">
+        {{if eq .Areas.Total 1}}1 área{{else}}{{.Areas.Total}} áreas{{end}}
+        · página {{.Areas.Page}}{{if gt .Areas.PageCount 1}} de {{.Areas.PageCount}}{{end}}
+      </p>
+      <nav class="board-pagination" aria-label="Paginación de las áreas">
+        {{if .Areas.PrevURL}}<a href="{{.Areas.PrevURL}}">← Página anterior</a>{{end}}
+        {{if .Areas.NextURL}}<a href="{{.Areas.NextURL}}">Página siguiente →</a>{{end}}
+      </nav>
     </section>
 
     {{if .Areas.CanEdit}}

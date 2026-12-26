@@ -157,8 +157,13 @@ type (
 
 	// AreaLister is RF7's read of the areas: each one with its staff membership, ordered by name.
 	// *usecase.AreaAdmin satisfies it.
+	//
+	// ListPage is the bounded read the areas DOCUMENT consumes (backlog row R4-001 of
+	// review-af9acf0e24312ecb): one page of records plus the pageless total, so the size of the
+	// catalogue cannot grow the read nor the response without bound.
 	AreaLister interface {
 		List(ctx context.Context, caller auth.Caller) (dto.AreaListResult, error)
+		ListPage(ctx context.Context, caller auth.Caller, limit, offset int) (usecase.AreaPage, error)
 	}
 
 	// AreaCreator is RF7's "el Owner crea áreas". Its idempotence by name and its validation are the
@@ -1008,6 +1013,11 @@ func catalogItemLocation(search, id string) string {
 // catalog's and the editor's are, because a refusal must be a Spanish document with its `Allow`.
 const pathSettingsAreas = "/settings/areas"
 
+// areasPageSize is the document's fixed page size, the board's rule (backlog row R4-001 of
+// review-af9acf0e24312ecb): a page size a request could choose is a way to pull the whole areas
+// catalogue into one response, so it is a constant of the transport and never a parameter.
+const areasPageSize = 25
+
 // The hidden field that makes the route a dispatcher — the panel's one name for it, shared with the
 // catalog screen and the workflow editor — and the four actions of this screen.
 const (
@@ -1039,8 +1049,17 @@ const (
 // areasView is everything the areas document renders. It is built by the handler and read by the
 // template, and it carries no container and no use case.
 type areasView struct {
-	// Rows are the areas the read answered, in the read's own order (by name).
+	// Rows are the areas the CURRENT PAGE answered, in the read's own order (by name).
 	Rows []areaRow
+
+	// Page, PageCount and Total are the pagination the document states (the board's line
+	// «página X de Y»): the page it rendered, how many pages the catalogue has and the PAGELESS
+	// total of areas. PrevURL and NextURL are empty when there is no page on that side.
+	Page      int
+	PageCount int
+	Total     int
+	PrevURL   string
+	NextURL   string
 
 	// CanEdit reports that the page renders the Owner's forms. It authorizes NOTHING: it is how the
 	// document is drawn, and every write is refused by the use case in its own sentence.
@@ -1126,9 +1145,13 @@ func (h *Handler) handleSettingsAreas(w http.ResponseWriter, r *http.Request, se
 	h.showAreas(w, r, caller, areasView{}, "")
 }
 
-// showAreas reads the list and renders the document. Every path that answers the page comes through
+// showAreas reads the page and renders the document. Every path that answers the page comes through
 // here — the GET, a refused action and a confirmation that could not be parked — so the list a person
 // sees is always the store's, never an echo of the submission.
+//
+// The read is BOUNDED (backlog row R4-001 of review-af9acf0e24312ecb): one page of a fixed size
+// plus the pageless total, the board's rule. The page is a view and not an input to validate —
+// anything the URL cannot name is the first page, capped so page*areasPageSize stays exact.
 //
 // alert is the sentence THIS request produced: the use case's rejection, the confirmation of a delete
 // it could not park, or the refusal of a submission that named no action. It is never set by the GET,
@@ -1138,7 +1161,11 @@ func (h *Handler) showAreas(w http.ResponseWriter, r *http.Request, caller auth.
 	// admin gets the same list without them, the shape the workflow editor uses for CannotEdit.
 	view.CanEdit = caller.Role == auth.RoleOwner
 
-	result, err := h.deps.Settings.AreaList.List(r.Context(), caller)
+	page := boardPage(r.URL.Query().Get(queryPage))
+	view.Page = page
+	view.PageCount = 1
+
+	result, err := h.deps.Settings.AreaList.ListPage(r.Context(), caller, areasPageSize, (page-1)*areasPageSize)
 	if err != nil {
 		var semantic *domain.SemanticError
 		if !errors.As(err, &semantic) {
@@ -1151,9 +1178,28 @@ func (h *Handler) showAreas(w http.ResponseWriter, r *http.Request, caller auth.
 		view.Notice = semantic.Message()
 	} else {
 		view.Rows = areaRowsOf(result.Areas)
+		view.Total = result.Total
+		if result.Total > 0 {
+			view.PageCount = (result.Total + areasPageSize - 1) / areasPageSize
+		}
+		if page > 1 {
+			view.PrevURL = areasPageURL(page - 1)
+		}
+		if result.Total > page*areasPageSize {
+			view.NextURL = areasPageURL(page + 1)
+		}
 	}
 
 	h.renderAreasPage(w, r, &view, alert)
+}
+
+// areasPageURL is the document one page away: the first page is the bare route and every other page
+// travels as the board's `page` query key.
+func areasPageURL(page int) string {
+	if page <= 1 {
+		return pathSettingsAreas
+	}
+	return pathSettingsAreas + "?" + queryPage + "=" + strconv.Itoa(page)
 }
 
 // renderAreasPage writes the document: the flash of a previous load and the sentence of this one, both

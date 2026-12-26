@@ -336,8 +336,19 @@ func (r *WorkflowConfigRepo) CreateConfig(ctx context.Context, cfg domain.Workfl
 	if _, err := tx.ExecContext(ctx, insertTicketTypeConfig,
 		typeID, cfg.TypeName, nullText(cfg.DefaultAreaID), nullText(cfg.InitialState),
 	); err != nil {
+		// 2067 is SQLITE_CONSTRAINT_UNIQUE, and it is a REFUSAL only while the name is the
+		// constraint that answered it: the code is shared by every UNIQUE of the table, so
+		// the name is confirmed to be taken inside this same transaction (backlog row
+		// R3-typename-unique-widened). A 2067 with the name still free is another index
+		// answering — an internal failure, never a false «el tipo ya existe».
 		if typeNameConflict(err) {
-			return false, nil
+			taken, lookupErr := typeNameTaken(ctx, tx, cfg.TypeName)
+			if lookupErr != nil {
+				return false, lookupErr
+			}
+			if taken {
+				return false, nil
+			}
 		}
 		return false, fmt.Errorf("repositorio del workflow: crear el tipo %q: %w", cfg.TypeName, err)
 	}
@@ -352,18 +363,37 @@ func (r *WorkflowConfigRepo) CreateConfig(ctx context.Context, cfg domain.Workfl
 	return true, nil
 }
 
-// typeNameConflict reports whether err is the uniqueness collision of ticket_types.name, the one
-// conflict the pure INSERT of a new type can carry a business meaning for.
+// typeNameConflict reports whether err carries the uniqueness result code, the only conflict class
+// the pure INSERT of a new type can carry a business meaning for.
 //
 // It reads the driver's extended result code, never its text (backlog row R3-error-text-coupling):
-// SQLITE_CONSTRAINT_UNIQUE (2067) is the name column's own UNIQUE and is the only constraint of this
-// INSERT that can answer it. A collision of the generated id does NOT reach here — the driver reports
-// SQLITE_CONSTRAINT_PRIMARYKEY (1555) for a primary key, which is why it stays an internal error
-// instead of becoming a refusal. The phrase the driver wraps that code in is its own and may be
-// reformulated; nothing here depends on it.
+// SQLITE_CONSTRAINT_UNIQUE (2067). The code alone does NOT name the constraint — every UNIQUE the
+// table carries answers the same 2067 — so the caller confirms the name is actually taken
+// (typeNameTaken) before treating it as the refusal; a collision of the generated id does NOT reach
+// here either, since the driver reports SQLITE_CONSTRAINT_PRIMARYKEY (1555) for a primary key. The
+// phrase the driver wraps that code in is its own and may be reformulated; nothing here depends on it.
 func typeNameConflict(err error) bool {
 	code, ok := sqliteResultCode(err)
 	return ok && code == sqliteConstraintUnique
+}
+
+// selectTicketTypePresence is the confirmation read of the create-only barrier: it reports whether a
+// row already carries the name whose INSERT just hit the uniqueness code.
+const selectTicketTypePresence = `SELECT 1 FROM ticket_types WHERE name = ? LIMIT 1`
+
+// typeNameTaken reports whether ticket_types already carries name, inside the transaction whose
+// INSERT failed. It is what turns the shared 2067 code into the ONE business answer the create-only
+// write owns: the name is taken.
+func typeNameTaken(ctx context.Context, tx *sql.Tx, name string) (bool, error) {
+	var one int
+	err := tx.QueryRowContext(ctx, selectTicketTypePresence, name).Scan(&one)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("repositorio del workflow: confirmar la colisión de nombre %q: %w", name, err)
+	}
+	return true, nil
 }
 
 // writeConfig writes the type-level half of a config and then replaces its states

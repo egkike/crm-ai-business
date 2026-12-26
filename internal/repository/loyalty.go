@@ -14,9 +14,10 @@ import (
 // ranking of consumption — both carrying the TWO measures decision L7 declares, tickets
 // (contact) and bookings (actual use of the service).
 //
-// It decides nothing. The window is the trend's (loyaltyBounds reuses weeklyBounds, so the
-// Monday rule, the zone requirement and the ceiling have ONE implementation in this package),
-// the counts are COUNT(*) over the two tables, and the order is the port's
+// It decides nothing. The window is the trend's (loyaltyBounds shares activityWindowBounds with
+// weeklyBounds, so the Monday rule, the zone requirement and the ceiling have ONE implementation in
+// this package, while the rejection names this screen — R3-001 of review-2de1e4cc9f8d048f), the
+// counts are COUNT(*) over the two tables, and the order is the port's
 // (domain.LoyaltyStore: bookings descending, then tickets descending, then client id).
 //
 // # What the two statements say, and why they say it
@@ -145,9 +146,13 @@ func (r *LoyaltyRepo) ListRecurringClients(ctx context.Context, query domain.Wee
 func (r *LoyaltyRepo) ListTopConsumers(ctx context.Context, query domain.WeeklyActivityQuery, limit int) ([]domain.ClientActivity, error) {
 	// The ceiling is checked before the window: a non-positive limit is not a request this
 	// method can honour, and an unbounded read of every client of the business is not a
-	// ranking (the same rule the other limited reads of this package apply).
+	// ranking (the same rule the other limited reads of this package apply). The refusal is
+	// the port's business rejection — a *domain.SemanticError (backlog row R3-002 of
+	// review-2de1e4cc9f8d048f) — so it crosses the use case bare instead of collapsing into a
+	// generic 500 at the panel.
 	if limit < 1 {
-		return nil, fmt.Errorf("repositorio de fidelización: el ranking requiere un límite mayor que cero, recibió %d", limit)
+		return nil, domain.NewSemanticError(domain.CodeInvalidReportLimit, fmt.Sprintf(
+			"el ranking de consumo requiere un límite mayor que cero; se recibió %d.", limit))
 	}
 	opening, closing, err := loyaltyBounds(query)
 	if err != nil {
@@ -187,18 +192,19 @@ func (r *LoyaltyRepo) listClientActivity(ctx context.Context, statement string, 
 // loyaltyBounds validates the window and returns its two edges as the canonical instant text
 // the columns hold: the inclusive opening and the EXCLUSIVE closing.
 //
-// The validation is weeklyBounds' — the trend's — and not a second copy of it, because the
-// window is the same one: a local Monday, no silent UTC default, and the declared ceiling
-// (domain.MaxReportWeeks) that stops a caller from asking for an unbounded bucket list. The
-// rejection therefore carries the trend's wording ("la tendencia semanal…"), which is honest
-// about where the rule lives: the loyalty report derives its own window, so an invalid one is
-// a wiring defect of the application layer, never a value a person typed.
+// The validation is shared with the trend through activityWindowBounds — a local Monday, no
+// silent UTC default, and the declared ceiling (domain.MaxReportWeeks) — but the rejection is
+// phrased for THIS screen (backlog row R3-001 of review-2de1e4cc9f8d048f): a reader of the
+// loyalty report must never receive a sentence about «la tendencia semanal». The path is
+// unreachable from the production wiring, which is why the adapter-level suite pins the
+// wording. The loyalty report derives its own window, so an invalid one is a wiring defect of
+// the application layer, never a value a person typed.
 //
-// The closing edge is the boundary AFTER the last week (weeklyBounds answers Weeks+1 of them),
-// which is what makes the interval half-open: a booking that starts exactly at the closing
-// Monday belongs to the NEXT window, exactly as the trend's last bar does.
+// The closing edge is the boundary AFTER the last week (Weeks+1 of them), which is what makes
+// the interval half-open: a booking that starts exactly at the closing Monday belongs to the
+// NEXT window, exactly as the trend's last bar does.
 func loyaltyBounds(query domain.WeeklyActivityQuery) (opening, closing string, err error) {
-	bounds, err := weeklyBounds(query)
+	bounds, err := activityWindowBounds(query, "repositorio de fidelización", "el reporte de fidelización")
 	if err != nil {
 		return "", "", err
 	}

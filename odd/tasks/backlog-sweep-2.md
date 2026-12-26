@@ -107,7 +107,7 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   R3-001 (`review-8e517be1`), dashboard-zone-read-semantic-passthrough,
   ceiling-normalization-masks-raw, ceiling-calibration-costs-scans,
   ceiling-plan-assertion-brittle, board-page-join-must-not-drop, reports-empty-area-name-collides,
-  closed-series-ignores-null-closed-at, R3-003 (`review-2a037ca5`). · commits parciales: `docs(panel): unify panel wording across README, AGENTS and PRD (T4a)` (T4a: R2-doc-1, R2-doc-2, panel-is-go-templates-not-astro); `fix(panel): editar duraciones por clase, validar enlace y buffer, y rechazar fila sobrante (T4b)` (T4b: las 4 filas de panel/catálogo y validaciones); `fix(panel): eliminar el oráculo de visibilidad y mover la identidad del panel al adaptador de cuentas (T4c)` (T4c: R1-detail-visibility-window-500, R3-board-assignee-shows-uuid, R3-003 review-2a037ca5)
+  closed-series-ignores-null-closed-at, R3-003 (`review-2a037ca5`). · commits parciales: `docs(panel): unify panel wording across README, AGENTS and PRD (T4a)` (T4a: R2-doc-1, R2-doc-2, panel-is-go-templates-not-astro); `fix(panel): editar duraciones por clase, validar enlace y buffer, y rechazar fila sobrante (T4b)` (T4b: las 4 filas de panel/catálogo y validaciones); `fix(panel): eliminar el oráculo de visibilidad y mover la identidad del panel al adaptador de cuentas (T4c)` (T4c: R1-detail-visibility-window-500, R3-board-assignee-shows-uuid, R3-003 review-2a037ca5); `fix(reports): pagar reportes, tipos, lecturas y tests; re-dueñar R3-003 a Migración 13 (T4d)` (T4d: 8 filas pagadas; R3-003 re-dueñada a Migración 13)
   · **T4 se ejecuta en subtareas** por áreas disjuntas (decisión registrada en L8):
   T4a docs de fraseo (3 filas) · T4b panel/catálogo y validaciones · T4c board/detalle y
   confirmación de transición · T4d reportes/tipos/lecturas y tests · T4e techo/invariantes
@@ -118,8 +118,14 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
 - **T6 · S7,S13** · inline · **4 filas** de clientes/merge: R3-clients-message-fallback-removed,
   clients-merge-existence-probe, merge-closes-only-absorbed-duplicate-alerts,
   merge-concurrency-guard-unproven. · commit: `—`
-- **T7 · S8,S13** · verificador propio (`Risk: item 1`) · **3 filas** de Migración 13:
+- **T7 · S8,S13** · verificador propio (`Risk: item 1`) · **4 filas** de Migración 13:
   t6-profile-bounds-not-in-schema, display-name-cap-not-in-schema, reports-type-name-collision
+  y `R3-003 (review-41a737441d4ac8aa)` (re-dueñada por T4d: barrido de inactividad a ~445,6 ms
+  crudos / 431,2 ms normalizados contra el presupuesto de 200 ms; índices candidatos documentados
+  en `internal/repository/inactivity.go`: `tickets (client_id, updated_at)`,
+  `tickets (client_id, created_at)`, `ticket_events (ticket_id, created_at)`, `tickets (id, client_id)`;
+  añadir el probe «barrido de inactividad» en `internal/db/volume_test.go` (no existe hoy) como
+  compuerta con el mismo presupuesto)
   (más los índices candidatos que T4/T8 identifiquen, si aplica). · commit: `—`
 - **T8 · S9,S13** · sesión de decisiones con el owner · **5 filas**:
   merge-does-not-carry-the-client-address, RF16-canales-no-columns, password-reset-flow-missing,
@@ -249,3 +255,29 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   inserciones + 28 eliminaciones (243 líneas, por debajo de la guía de ~400). Ledger:
   **`Abiertos 50`**, `Aceptados 58`, `Cerrados 322 = 311 Fixed + 11 Obsolete`, `verify-backlog.sh`
   exit 0 y self-test 16/16; los advisories del review de T4c van en la unidad siguiente (regla 11).
+- **L11** (2026-12-26, T4d entregada parcialmente — issue #290): se pagan 8 de las 9 filas de
+  T4d: clasificación 2067 confirmando nombre tomado en la misma tx (`CreateConfig`/`typeNameTaken`,
+  `internal/repository/workflow.go:321,387`; test `workflow_test.go:453`), relectura perdida de
+  create vuelta rechazo semántico `CodeUnknownTicketType` (`workflow_admin.go:200`;
+  `workflow_test.go:401`), texto de fidelización propio vía `activityWindowBounds`
+  (`reports.go:499`/`loyalty.go:206`; `loyalty_test.go:345`), límite no positivo de
+  `ListTopConsumers` como `CodeInvalidReportLimit` (`loyalty.go:146`/`domain/reports.go:69`;
+  `loyalty_test.go:316`), paginación fija de áreas (`areasPageSize=25`, `AreaPageReader`,
+  `AreasRepo.ListAreasPage`/`CountAreas`, `AreaAdmin.ListPage`; tests `areas_test.go:132,184`,
+  `settings_test.go:1447,1522`), flake `SQLITE_BUSY` de `TakeTicket` con reintento acotado por
+  código (`tickets_test.go:1931,1973`), etiqueta «área sin nombre» en `countOverdueTickets`
+  (`reports.go:139,280`; `reports_test.go:240`) y serie de cerrados derivada del último evento
+  `transicion` para terminales sin `closed_at` (`reports.go:187`; `reports_test.go:459`).
+  **R3-003 (review-41a737441d4ac8aa)** no se paga en T4d: medido a escala declarada da ~445,6 ms
+  crudos / 431,2 ms normalizados contra el presupuesto de 200 ms y NO entra sin índice; se
+  **re-dueña a `Migración 13`** (S13: S7 absorbe los índices candidatos de S4), con índices
+  candidatos documentados en `inactivity.go` y el probe a añadir por T7 en `volume_test.go` (no existe hoy).
+  Riesgo residual registrado: el tablero de 26 semanas quedó en 182,4 ms normalizados (margen
+  ~17,6 ms vs 200 ms); si CI aprieta, la palanca es un índice de T7 o revisar la derivación,
+  nunca ampliar el presupuesto. Evidencia: `go test -race -count=1 ./...` verde, probe de techo
+  verde (`TestScaleCeiling` 182,4 ms normalizado). **Corte de slice**: 18 archivos de código/tests
+  + 2 docs (1195 inserciones + 74 eliminaciones de código); un commit para las 8 filas cohesivas
+  de reportes/tipos/lecturas/tests. Ledger: **`Abiertos 42`**, `Aceptados 58`,
+  `Cerrados 330 = 319 Fixed + 11 Obsolete`, `verify-backlog.sh` exit 0 y self-test 16/16. El
+  worker devolvió `partial` por la novena fila fuera de su superficie; el parent la re-dueñó con
+  evidencia (no es bloqueante y sigue dentro del barrido antes de T9/S9).

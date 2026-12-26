@@ -61,6 +61,13 @@ const WeekDateLayout = "2006-01-02"
 // adapter to build an unbounded bucket list.
 const MaxReportWeeks = 520
 
+// CodeInvalidReportLimit rejects a bounded report read whose limit is not a positive number
+// (backlog row R3-002 of review-2de1e4cc9f8d048f). The rejection is a BUSINESS answer of the
+// report surface, not a store failure: the port presents it as a rule of the ranking, so it
+// travels as a *domain.SemanticError with this code and its Spanish sentence crosses the
+// application layer bare instead of collapsing into a generic 500 at the panel.
+const CodeInvalidReportLimit ErrorCode = "invalid_report_limit"
+
 // CountedGroup is one bucket of a dashboard aggregate: the label the panel renders
 // and how many tickets fall in it. Concrete and closed on purpose — a map would
 // lose the order the screen needs and force every caller to sort.
@@ -71,6 +78,12 @@ type CountedGroup struct {
 	// schema keeps `tickets.area_id` NULL for a ticket in no queue, and dropping
 	// those tickets from the area table would make it disagree with the type table
 	// on the same screen. The panel renders the empty label as "sin área".
+	//
+	// A row of `areas` whose name is blank — impossible through the canonical schema,
+	// possible in a hand-written or restored file — is NOT folded into that empty
+	// label (backlog row reports-empty-area-name-collides): it is reported under its
+	// own label ("área sin nombre") so the empty name stays exclusive to the ticket in
+	// no queue.
 	Name string
 
 	// Count is how many tickets the group holds. It is never negative, and a group
@@ -115,8 +128,13 @@ type WeeklyActivity struct {
 	Created int
 
 	// Closed is how many tickets reached a terminal state of their type's config
-	// inside the week — the instant `tickets.closed_at` was stamped, which a
-	// transition never clears.
+	// inside the week. The instant is `tickets.closed_at` — the stamp a terminal
+	// transition writes and never clears — and, for a ticket that is terminal by its
+	// configuration but carries no stamp (the F1 rows migration 5 converted, or anything
+	// closed outside that transition), the instant of its last 'transicion' event
+	// (backlog row closed-series-ignores-null-closed-at). A terminal row with no history
+	// at all has no instant to attribute and is not counted; a non-terminal ticket is
+	// never counted as closed.
 	Closed int
 }
 
@@ -280,9 +298,9 @@ type LoyaltyStore interface {
 	// threshold stays the recurrence read's: the ranking answers "who consumed most", not "who
 	// came back".
 	//
-	// limit is a ceiling and not a suggestion: a non-positive limit is a rejection (an unbounded
-	// read of every client of the business is not a ranking), and a limit above the population
-	// answers the whole list.
+	// limit is a ceiling and not a suggestion: a non-positive limit is a *domain.SemanticError with
+	// code CodeInvalidReportLimit (backlog row R3-002), and a limit above the population answers the
+	// whole list.
 	ListTopConsumers(ctx context.Context, query WeeklyActivityQuery, limit int) ([]ClientActivity, error)
 }
 

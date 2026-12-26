@@ -488,8 +488,11 @@ func TestLoyaltyReportsCollapseAStoreFailure(t *testing.T) {
 	}
 
 	// The other direction: a semantic refusal of the adapter is not wrapped into an internal one.
+	// The limit rejection of ListTopConsumers is that shape (domain.CodeInvalidReportLimit, backlog
+	// row R3-002 of review-2de1e4cc9f8d048f): a business refusal with its own code and sentence,
+	// never the generic internal failure the panel would collapse into a 500.
 	fixture = newLoyaltyFixture(t, loyaltyNow, &days)
-	fixture.store.rankingErr = domain.NewSemanticError("invalid_ranking", "el ranking necesita un límite mayor que cero.")
+	fixture.store.rankingErr = domain.NewSemanticError(domain.CodeInvalidReportLimit, "el ranking de consumo requiere un límite mayor que cero; se recibió 0.")
 
 	if _, err := fixture.uc.Execute(context.Background(), loyaltyOwner()); err == nil {
 		t.Fatal("Execute() con el ranking rechazado no devolvió error")
@@ -498,7 +501,10 @@ func TestLoyaltyReportsCollapseAStoreFailure(t *testing.T) {
 		if !errors.As(err, &semantic) {
 			t.Fatalf("Execute() devolvió %T (%v), se esperaba el error semántico del adaptador", err, err)
 		}
-		if semantic.Message() != "el ranking necesita un límite mayor que cero." {
+		if semantic.Code() != domain.CodeInvalidReportLimit {
+			t.Fatalf("Execute() code = %q, se esperaba %q", semantic.Code(), domain.CodeInvalidReportLimit)
+		}
+		if semantic.Message() != "el ranking de consumo requiere un límite mayor que cero; se recibió 0." {
 			t.Fatalf("Execute() = %q, se esperaba la sentencia del adaptador", semantic.Message())
 		}
 	}

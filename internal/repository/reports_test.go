@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egkike/crm-ai-business/internal/application/dto"
 	"github.com/egkike/crm-ai-business/internal/db"
 	"github.com/egkike/crm-ai-business/internal/domain"
 	"github.com/egkike/crm-ai-business/internal/repository"
@@ -64,6 +65,18 @@ func seedReportTicket(t *testing.T, handle *sql.DB, clientID string, row reportT
 		createdAt, createdAt,
 	); err != nil {
 		t.Fatalf("sembrar el ticket %s: %v", row.id, err)
+	}
+}
+
+// seedReportEvent inserts one history row directly, so a trend test can build the
+// audit anchor of a closure without going through the write under test.
+func seedReportEvent(t *testing.T, handle *sql.DB, ticketID, kind, payload, createdAt string) {
+	t.Helper()
+	if _, err := handle.Exec(
+		`INSERT INTO ticket_events (ticket_id, actor, kind, payload, created_at) VALUES (?, 'system', ?, ?, ?)`,
+		ticketID, kind, payload, createdAt,
+	); err != nil {
+		t.Fatalf("sembrar el evento %s del ticket %s: %v", kind, ticketID, err)
 	}
 }
 
@@ -216,6 +229,74 @@ func totalGroups(groups []domain.CountedGroup) int {
 	return total
 }
 
+// TestReportsOverdueByAreaNeverFoldsAnUnnamedAreaIntoNoArea pins backlog row
+// reports-empty-area-name-collides (review-30e591f742cb2204 R3-003): the EMPTY label is the
+// «sin área» bucket and only it. The canonical schema's CHECK (length(name) BETWEEN 1 AND 50)
+// rejects a blank area name, so the row is planted with the check disabled on one connection —
+// the shape a restored dump or a legacy file could carry — and the read must still keep its
+// identity: it neither merges with the no-area bucket nor disappears from the totals. The
+// unnamed area is labelled «área sin nombre» (the same idiom the loyalty report uses for an
+// unnamed client) and the folded tables keep adding up to the same set.
+func TestReportsOverdueByAreaNeverFoldsAnUnnamedAreaIntoNoArea(t *testing.T) {
+	handle := openDB(t)
+	seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+	seedReportArea(t, handle, uuid(90), "Soporte")
+	repo := newReportsOf(t, handle)
+
+	ctx := context.Background()
+	unnamedArea := uuid(91)
+	conn, err := handle.Conn(ctx)
+	if err != nil {
+		t.Fatalf("tomar una conexión para sembrar el área sin nombre: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `PRAGMA ignore_check_constraints = ON`); err != nil {
+		t.Fatalf("desactivar el CHECK para sembrar la fila: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO areas (id, name) VALUES (?, ?)`, unnamedArea, ""); err != nil {
+		t.Fatalf("sembrar el área sin nombre: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `PRAGMA ignore_check_constraints = OFF`); err != nil {
+		t.Fatalf("restaurar el CHECK tras sembrar: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("devolver la conexión al pool: %v", err)
+	}
+	if got := queryScalar(t, handle, `SELECT COUNT(*) FROM areas WHERE id = ? AND name = ''`, unnamedArea); got != "1" {
+		t.Fatalf("el área sin nombre no quedó sembrada (count=%s)", got)
+	}
+
+	past := "2026-01-01T00:00:00.000Z"
+	seed := func(id, areaID string) {
+		seedReportTicket(t, handle, uuid(1), reportTicket{
+			id: id, typeID: db.TicketTypeConsultaID, state: "nuevo", areaID: areaID, deadlineAt: past,
+		})
+	}
+	for i := 0; i < 3; i++ {
+		seed(uuid(840+i), uuid(90)) // Soporte
+	}
+	for i := 0; i < 2; i++ {
+		seed(uuid(850+i), unnamedArea) // área con nombre vacío
+	}
+	seed(uuid(860), "") // sin área (area_id NULL)
+
+	counts, err := repo.CountOverdueTickets(ctx, "2026-06-01T00:00:00.000Z")
+	if err != nil {
+		t.Fatalf("CountOverdueTickets() error inesperado: %v", err)
+	}
+
+	if want := []string{"consulta=6"}; !reflect.DeepEqual(groupPairs(counts.ByType), want) {
+		t.Fatalf("vencidos por tipo = %v, se esperaba %v", groupPairs(counts.ByType), want)
+	}
+	// El área sin nombre es su propio bucket y NO se funde con «sin área»: si se fundiera,
+	// quedaría un único bucket '' con 3 y la etiqueta vacía dejaría de ser exclusiva del caso sin área.
+	if want := []string{"Soporte=3", "área sin nombre=2", "=1"}; !reflect.DeepEqual(groupPairs(counts.ByArea), want) {
+		t.Fatalf("vencidos por área = %v, se esperaba %v", groupPairs(counts.ByArea), want)
+	}
+	if typeTotal, areaTotal := totalGroups(counts.ByType), totalGroups(counts.ByArea); typeTotal != areaTotal || areaTotal != 6 {
+		t.Fatalf("las dos tablas suman %d por tipo y %d por área, se esperaban 6 en ambas", typeTotal, areaTotal)
+	}
+}
+
 // TestWeeklyActivityCutsTheWeekInTheBusinessTimezone is the contract of this
 // slice. The instants are stored in UTC, but the business lives in another zone:
 // a ticket created Sunday 22:00 in Buenos Aires is Monday 01:00 UTC, so bucketing
@@ -362,6 +443,125 @@ func TestReportsWeeklyActivitySkipsANonCanonicalInstant(t *testing.T) {
 	if got := weekCells(weeks); !reflect.DeepEqual(got, want) {
 		t.Fatalf("tendencia semanal = %v, se esperaba %v", got, want)
 	}
+}
+
+// TestWeeklyActivityClosedSeriesCountsTerminalTicketsWithoutClosedAt pins backlog row
+// closed-series-ignores-null-closed-at (T8 S1): the closed series read `tickets.closed_at` alone, so a
+// ticket that IS terminal by configuration but carries no stamp — the F1 rows migration 5 converted,
+// or anything closed outside the transition that stamps it — was absent from the trend while the
+// state counts already reported it as not open. A week could show fewer closed tickets than the
+// state counts imply.
+//
+// The adapter now derives the missing instant from the ticket's own history: the last 'transicion'
+// event, which is the moment it entered the state it sits in. The stamp still wins when it exists,
+// an open ticket's transition is never read as a closure, and a terminal row with no history at all
+// has no instant to attribute and is skipped (documented, never guessed).
+func TestWeeklyActivityClosedSeriesCountsTerminalTicketsWithoutClosedAt(t *testing.T) {
+	ctx := context.Background()
+	loc, err := time.LoadLocation(businessZone)
+	if err != nil {
+		t.Fatalf("cargar la zona %s: %v", businessZone, err)
+	}
+	from := time.Date(2026, time.March, 2, 0, 0, 0, 0, loc)
+	query := domain.WeeklyActivityQuery{From: from, Weeks: 3, Location: loc}
+
+	t.Run("la fila terminal sin sello aparece con el instante de su última transición", func(t *testing.T) {
+		handle := openDB(t)
+		seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+		repo := newReportsOf(t, handle)
+
+		// Terminal en su config, SIN closed_at; su historial guarda el instante en que entró al estado final.
+		seedReportTicket(t, handle, uuid(1), reportTicket{
+			id: uuid(870), typeID: db.TicketTypeConsultaID, state: "resuelto",
+			createdAt: localInstant(loc, 2026, time.February, 25, 9, 0),
+		})
+		seedReportEvent(t, handle, uuid(870), dto.TicketEventKindTransition, `{"from":"atendido","to":"resuelto"}`,
+			localInstant(loc, 2026, time.March, 4, 12, 0))
+		// Terminal CON sello: el sello sigue ganando sobre cualquier evento.
+		seedReportTicket(t, handle, uuid(1), reportTicket{
+			id: uuid(871), typeID: db.TicketTypeConsultaID, state: "resuelto",
+			createdAt: localInstant(loc, 2026, time.February, 25, 9, 0),
+			closedAt:  localInstant(loc, 2026, time.March, 10, 9, 0),
+		})
+		// Abierto con una transición dentro de la ventana: NO es un cierre.
+		seedReportTicket(t, handle, uuid(1), reportTicket{
+			id: uuid(872), typeID: db.TicketTypeConsultaID, state: "nuevo",
+			createdAt: localInstant(loc, 2026, time.March, 2, 10, 0),
+		})
+		seedReportEvent(t, handle, uuid(872), dto.TicketEventKindTransition, `{"from":"nuevo","to":"atendido"}`,
+			localInstant(loc, 2026, time.March, 3, 10, 0))
+		// Terminal sin sello y sin historial: no hay instante que atribuir y no se inventa.
+		seedReportTicket(t, handle, uuid(1), reportTicket{
+			id: uuid(873), typeID: db.TicketTypeConsultaID, state: "resuelto",
+			createdAt: localInstant(loc, 2026, time.March, 2, 11, 0),
+		})
+		// Terminal sin sello cuyo último evento cae FUERA de la ventana.
+		seedReportTicket(t, handle, uuid(1), reportTicket{
+			id: uuid(874), typeID: db.TicketTypeConsultaID, state: "resuelto",
+			createdAt: localInstant(loc, 2026, time.February, 1, 9, 0),
+		})
+		seedReportEvent(t, handle, uuid(874), dto.TicketEventKindTransition, `{"from":"atendido","to":"resuelto"}`,
+			localInstant(loc, 2026, time.February, 10, 9, 0))
+
+		weeks, err := repo.WeeklyTicketActivity(ctx, query)
+		if err != nil {
+			t.Fatalf("WeeklyTicketActivity() error inesperado: %v", err)
+		}
+		// Semana del 2026-03-02: creados 872 y 873 (2), cerrado 870 (1).
+		// Semana del 2026-03-09: cerrado 871 por su sello (1).
+		want := []string{"2026-03-02 2/1", "2026-03-09 0/1"}
+		if got := weekCells(weeks); !reflect.DeepEqual(got, want) {
+			t.Fatalf("tendencia semanal = %v, se esperaba %v", got, want)
+		}
+	})
+
+	t.Run("la serie de cerrados suma lo mismo que los conteos de estado", func(t *testing.T) {
+		handle := openDB(t)
+		seedClient(t, handle, client{id: uuid(1), phone: "+5491100000001", name: "Cliente ****0001"})
+		repo := newReportsOf(t, handle)
+
+		// Cinco tickets: dos cerrados con sello, dos cerrados sin sello con su transición en la
+		// ventana y uno abierto. La serie de cerrados debe sumar los cuatro cerrados, que es
+		// exactamente lo que los conteos de estado reportan como no abiertos.
+		for i, row := range []reportTicket{
+			{id: uuid(880), state: "resuelto", closedAt: localInstant(loc, 2026, time.March, 3, 9, 0)},
+			{id: uuid(881), state: "resuelto", closedAt: localInstant(loc, 2026, time.March, 4, 9, 0)},
+			{id: uuid(882), state: "resuelto"},
+			{id: uuid(883), state: "resuelto"},
+			{id: uuid(884), state: "nuevo"},
+		} {
+			row.typeID = db.TicketTypeConsultaID
+			row.createdAt = localInstant(loc, 2026, time.March, 2, 10+i, 0)
+			seedReportTicket(t, handle, uuid(1), row)
+		}
+		for i, id := range []string{uuid(882), uuid(883)} {
+			seedReportEvent(t, handle, id, dto.TicketEventKindTransition, `{"from":"atendido","to":"resuelto"}`,
+				localInstant(loc, 2026, time.March, 5+i, 9, 0))
+		}
+
+		weeks, err := repo.WeeklyTicketActivity(ctx, query)
+		if err != nil {
+			t.Fatalf("WeeklyTicketActivity() error inesperado: %v", err)
+		}
+		closed := 0
+		for _, week := range weeks {
+			closed += week.Closed
+		}
+
+		openGroups, err := repo.CountOpenTicketsByType(ctx)
+		if err != nil {
+			t.Fatalf("CountOpenTicketsByType() error inesperado: %v", err)
+		}
+		open := totalGroups(openGroups)
+		const seeded = 5
+		if open != 1 {
+			t.Fatalf("tickets abiertos = %d, se esperaba 1 (el estado 'nuevo')", open)
+		}
+		if closed != seeded-open {
+			t.Fatalf("la serie de cerrados suma %d; los conteos de estado implican %d cerrados (%d sembrados - %d abiertos)",
+				closed, seeded-open, seeded, open)
+		}
+	})
 }
 
 // TestWeeklyActivityIsEmptyWithoutTickets pins the empty answer: no ticket in the

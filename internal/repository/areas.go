@@ -37,6 +37,16 @@ WHERE id = ?`
 	// of after every capitalised name.
 	listAreas = `SELECT ` + areaColumns + ` FROM areas ORDER BY name COLLATE NOCASE, id`
 
+	// listAreasPage is listAreas bounded to one page (backlog row R4-001 of
+	// review-af9acf0e24312ecb): the same projection and the same total order with id as the
+	// tiebreaker, so walking the pages cannot lose or repeat a row. LIMIT and OFFSET
+	// travel bound (two '?'), never interpolated.
+	listAreasPage = `SELECT ` + areaColumns + ` FROM areas ORDER BY name COLLATE NOCASE, id LIMIT ? OFFSET ?`
+
+	// countAreas is the PAGELESS total of the same set the pages walk (the board's header
+	// rule): it answers for a page far past the end, where the page read returns nothing.
+	countAreas = `SELECT COUNT(*) FROM areas`
+
 	// listAreasByAccount is the read behind RF8's staff visibility rule: the areas
 	// whose unassigned tickets a staff member may see.
 	listAreasByAccount = `
@@ -104,6 +114,11 @@ type AreasRepo struct {
 	db *sql.DB
 }
 
+// The bounded read the panel's areas document consumes is the optional companion port
+// (backlog row R4-001 of review-af9acf0e24312ecb); the assertion makes a drifted signature a
+// build failure where the adapter is declared.
+var _ domain.AreaPageReader = (*AreasRepo)(nil)
+
 // NewAreasRepo wires the adapter to its database handle. A nil handle is a
 // fail-closed configuration error.
 func NewAreasRepo(handle *sql.DB) (*AreasRepo, error) {
@@ -153,6 +168,38 @@ func (r *AreasRepo) ListAreas(ctx context.Context) ([]domain.Area, error) {
 	defer func() { _ = rows.Close() }()
 
 	return scanAreas(rows)
+}
+
+// ListAreasPage returns one page of the areas ordered by name (case-insensitive) and id.
+//
+// limit is a ceiling and not a suggestion — a non-positive limit or a negative offset is a
+// rejection (the rule the other bounded reads of this package apply) — and nothing is written
+// by either: this is a read, and a rejected one touches no row.
+func (r *AreasRepo) ListAreasPage(ctx context.Context, limit, offset int) ([]domain.Area, error) {
+	if limit < 1 {
+		return nil, errors.New("repositorio de áreas: la página requiere un límite positivo")
+	}
+	if offset < 0 {
+		return nil, errors.New("repositorio de áreas: la página requiere un desplazamiento no negativo")
+	}
+
+	rows, err := r.db.QueryContext(ctx, listAreasPage, limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("repositorio de áreas: listar la página: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	return scanAreas(rows)
+}
+
+// CountAreas returns how many area rows exist, PAGELESS: the total the document counts so the
+// page count is not the page's size.
+func (r *AreasRepo) CountAreas(ctx context.Context) (int, error) {
+	var total int
+	if err := r.db.QueryRowContext(ctx, countAreas).Scan(&total); err != nil {
+		return 0, fmt.Errorf("repositorio de áreas: contar: %w", err)
+	}
+	return total, nil
 }
 
 // AssignStaff makes accountID a member of areaID. It is idempotent: the pair is

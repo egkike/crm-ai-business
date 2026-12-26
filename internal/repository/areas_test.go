@@ -3,6 +3,7 @@ package repository_test
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -122,6 +123,102 @@ func TestAreasCRUD(t *testing.T) {
 			t.Fatal("CreateArea() con nombre vacío debía fallar")
 		}
 	})
+}
+
+// TestAreasPageReadCoversTheWholeCatalogueOnce pins backlog row R4-001
+// (review-af9acf0e24312ecb): the bounded read the panel's areas document consumes — one page plus a
+// PAGELESS total — walks every area exactly once, in the order the whole-catalogue read answers, and
+// a page past the end answers an empty slice instead of an error or a repeated row.
+func TestAreasPageReadCoversTheWholeCatalogueOnce(t *testing.T) {
+	handle := openDB(t)
+	repo := newAreasOf(t, handle)
+	ctx := context.Background()
+
+	const seeded = 7
+	for i := 0; i < seeded; i++ {
+		name := fmt.Sprintf("área %02d", i)
+		if err := repo.CreateArea(ctx, domain.Area{ID: uuid(700 + i), Name: name}); err != nil {
+			t.Fatalf("CreateArea(%q) error inesperado: %v", name, err)
+		}
+	}
+
+	all, err := repo.ListAreas(ctx)
+	if err != nil {
+		t.Fatalf("ListAreas() error inesperado: %v", err)
+	}
+	total, err := repo.CountAreas(ctx)
+	if err != nil {
+		t.Fatalf("CountAreas() error inesperado: %v", err)
+	}
+	if total != len(all) {
+		t.Fatalf("CountAreas() = %d, se esperaban las %d áreas del listado", total, len(all))
+	}
+
+	const pageSize = 3
+	seen := make([]string, 0, total)
+	for offset := 0; offset < total; offset += pageSize {
+		page, err := repo.ListAreasPage(ctx, pageSize, offset)
+		if err != nil {
+			t.Fatalf("ListAreasPage(%d, %d) error inesperado: %v", pageSize, offset, err)
+		}
+		seen = append(seen, areaNames(page)...)
+	}
+	if !reflect.DeepEqual(seen, areaNames(all)) {
+		t.Fatalf("páginas recorridas = %v, se esperaba el catálogo completo sin pérdidas ni duplicados %v",
+			seen, areaNames(all))
+	}
+
+	// Una página más allá del final es vacía, nunca un error ni una fila repetida.
+	past, err := repo.ListAreasPage(ctx, pageSize, total)
+	if err != nil {
+		t.Fatalf("ListAreasPage() más allá del final error inesperado: %v", err)
+	}
+	if len(past) != 0 {
+		t.Fatalf("ListAreasPage() más allá del final trajo %v, se esperaba vacío", areaNames(past))
+	}
+}
+
+// TestAreasPageReadRejectsInvalidBoundsWithoutWriting pins the rejection half of the bounded read:
+// a non-positive limit or a negative offset is refused, and the refusal writes nothing — the areas
+// table is the same before and after.
+func TestAreasPageReadRejectsInvalidBoundsWithoutWriting(t *testing.T) {
+	handle := openDB(t)
+	repo := newAreasOf(t, handle)
+	ctx := context.Background()
+
+	before, err := repo.ListAreas(ctx)
+	if err != nil {
+		t.Fatalf("ListAreas() error inesperado: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		limit  int
+		offset int
+	}{
+		{name: "límite cero", limit: 0, offset: 0},
+		{name: "límite negativo", limit: -1, offset: 0},
+		{name: "desplazamiento negativo", limit: 5, offset: -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			page, err := repo.ListAreasPage(ctx, tc.limit, tc.offset)
+			if err == nil {
+				t.Fatalf("ListAreasPage(%d, %d) = %v, se esperaba un rechazo", tc.limit, tc.offset, areaNames(page))
+			}
+			if len(page) != 0 {
+				t.Fatalf("ListAreasPage(%d, %d) devolvió filas junto al rechazo: %v", tc.limit, tc.offset, areaNames(page))
+			}
+		})
+	}
+
+	after, err := repo.ListAreas(ctx)
+	if err != nil {
+		t.Fatalf("ListAreas() tras los rechazos error inesperado: %v", err)
+	}
+	if !reflect.DeepEqual(areaNames(after), areaNames(before)) {
+		t.Fatalf("los rechazos cambiaron las áreas: antes %v, después %v", areaNames(before), areaNames(after))
+	}
 }
 
 // TestAreaStaffMembership pins the N:M membership of RF7 and the read behind the
