@@ -107,7 +107,7 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   R3-001 (`review-8e517be1`), dashboard-zone-read-semantic-passthrough,
   ceiling-normalization-masks-raw, ceiling-calibration-costs-scans,
   ceiling-plan-assertion-brittle, board-page-join-must-not-drop, reports-empty-area-name-collides,
-  closed-series-ignores-null-closed-at, R3-003 (`review-2a037ca5`). · commits parciales: `docs(panel): unify panel wording across README, AGENTS and PRD (T4a)` (T4a: R2-doc-1, R2-doc-2, panel-is-go-templates-not-astro); `fix(panel): editar duraciones por clase, validar enlace y buffer, y rechazar fila sobrante (T4b)` (T4b: las 4 filas de panel/catálogo y validaciones); `fix(panel): eliminar el oráculo de visibilidad y mover la identidad del panel al adaptador de cuentas (T4c)` (T4c: R1-detail-visibility-window-500, R3-board-assignee-shows-uuid, R3-003 review-2a037ca5); `fix(reports): pagar reportes, tipos, lecturas y tests; re-dueñar R3-003 a Migración 13 (T4d)` (T4d: 8 filas pagadas; R3-003 re-dueñada a Migración 13)
+  closed-series-ignores-null-closed-at, R3-003 (`review-2a037ca5`). · commits parciales: `docs(panel): unify panel wording across README, AGENTS and PRD (T4a)` (T4a: R2-doc-1, R2-doc-2, panel-is-go-templates-not-astro); `fix(panel): editar duraciones por clase, validar enlace y buffer, y rechazar fila sobrante (T4b)` (T4b: las 4 filas de panel/catálogo y validaciones); `fix(panel): eliminar el oráculo de visibilidad y mover la identidad del panel al adaptador de cuentas (T4c)` (T4c: R1-detail-visibility-window-500, R3-board-assignee-shows-uuid, R3-003 review-2a037ca5); `fix(reports): pagar reportes, tipos, lecturas y tests; re-dueñar R3-003 a Migración 13 (T4d)` (T4d: 8 filas pagadas; R3-003 re-dueñada a Migración 13); `docs(backlog): cerrar filas condicionales de T4e y registrar advisories de T4d (T4e)` (T4e: 5 filas condicionales cerradas Obsolete con razón)
   · **T4 se ejecuta en subtareas** por áreas disjuntas (decisión registrada en L8):
   T4a docs de fraseo (3 filas) · T4b panel/catálogo y validaciones · T4c board/detalle y
   confirmación de transición · T4d reportes/tipos/lecturas y tests · T4e techo/invariantes
@@ -281,3 +281,27 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   `Cerrados 330 = 319 Fixed + 11 Obsolete`, `verify-backlog.sh` exit 0 y self-test 16/16. El
   worker devolvió `partial` por la novena fila fuera de su superficie; el parent la re-dueñó con
   evidencia (no es bloqueante y sigue dentro del barrido antes de T9/S9).
+- **L12** (2026-12-26, T4e cerrada — issue #292; T4 completa): auditadas las 5 filas de T4e contra
+  el código actual (regla 14), no hay defecto observable ni test faltante exigible hoy; las 5 se
+  cierran `Obsolete` con razón y disparador escritos y sin cambios de código/tests:
+  `dashboard-zone-read-semantic-passthrough` (el único adaptador `LoadTimezone` nunca devuelve
+  semántico; disparador: unidad que lo haga devolverlo, añadir el test del camino semántico),
+  `ceiling-normalization-masks-raw` (trade aceptado y logueado; disparador: falso verde que pida
+  endurecer normalizada+cruda), `ceiling-calibration-costs-scans` (costo aceptado; disparador:
+  unidad que toque `volume_test.go`, prevista T7 con el probe de inactividad, calibrar una vez por
+  corrida), `ceiling-plan-assertion-brittle` (modernc.org/sqlite sigue v1.58.0; disparador: bump
+  del driver, aceptar patrón), `board-page-join-must-not-drop` (invariante vigente sostenido por
+  FK `ON DELETE RESTRICT`, `foreign_keys=ON` y `RowsAffected`, más tests de páginas/total;
+  disparador: unidad que relaje alguna garantía). Se registran los advisories de T4d (regla 11):
+  `R3-001 (review-87f18a76be89e1f3, WARNING test de página enorme/cap)` y `R3-003
+  (review-87f18a76be89e1f3, SUGGESTION PageCount cosmético)` en `## Abiertos` con dueño
+  `Segundo barrido post-F6`; `R3-002 (review-87f18a76be89e1f3, dos lecturas sin snapshot)` y la
+  colisión residual de etiqueta «área sin nombre» del verificador en `## Aceptados`. Evidencia:
+  `verify-backlog.sh` exit 0 y self-test 16/16; worker corrió `go test -race ./...` verde y
+  `TestScaleCeiling` PASS (26 semanas 190,54 ms crudos / 183,25 ms normalizados, factor 1,04x).
+  **Corte de slice**: docs-only (2 archivos de ledger/feature doc, sin código). T4 queda completa
+  con 23 filas pagadas y 1 (R3-003) re-dueñada a `Migración 13` (T7). Ledger tras T4e:
+  **`Abiertos 39`**, `Aceptados 60`, `Cerrados 335 = 319 Fixed + 16 Obsolete`.
+  Composición de las 39 abiertas: T1b 10 + T2b 6 + T3b 1 + T5 6 + T6 4 + T7 4 (3 Migración 13 +
+  R3-003) + T8 5 decisiones + 2 advisories de T4d + 1 `ledger-historical-sha-orphan`.
+  Próximo: **pausa de sesión** con hand-off actualizado (obs 1886).
