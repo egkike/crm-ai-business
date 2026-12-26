@@ -119,21 +119,34 @@ ORDER BY COUNT(*) DESC, tt.name`
 	// internal/repository/alerts.go), so the dashboard and the `overdue` alert cannot
 	// tell two different stories about the same ticket.
 	//
-	// The grouping key is the PAIR (type, area) and there is deliberately no ORDER BY:
-	// neither table's order (count descending, then name) is an order of these rows —
-	// a type's total is spread over one row per area it holds — so the adapter sorts
-	// the folded buckets in Go instead (foldedGroups). COALESCE folds the NULL area into
-	// the empty label the port documents: a ticket in no queue is still overdue, and
-	// hiding it would make the area table disagree with the type table.
+	// The grouping key is the PAIR (type, area label) and there is deliberately no ORDER BY:
+	// neither table's order (count descending, then name) is an order of these rows — a
+	// type's total is spread over one row per area it holds — so the adapter sorts the
+	// folded buckets in Go instead (foldedGroups).
+	//
+	// The label is decided in SQL with area_id in the CASE (backlog row
+	// reports-empty-area-name-collides): the empty label belongs to the ticket in NO queue
+	// (area_id NULL) alone, a named area travels verbatim, and a hand-written row whose name
+	// is blank — impossible through the schema's CHECK, possible in a restored dump — is
+	// labelled areaUnnamedLabel instead of folding into «sin área». The grouping key stays
+	// two short labels, so the folded cross-tab costs what it did before. A ticket in no
+	// queue is still overdue, and hiding it would make the area table disagree with the type
+	// table.
 	countOverdueTickets = `
-SELECT tt.name, COALESCE(a.name, ''), COUNT(*)
+SELECT tt.name,
+       CASE
+           WHEN t.area_id IS NULL THEN ''
+           WHEN TRIM(COALESCE(a.name, ''), ' ' || char(9) || char(10) || char(13)) = '' THEN '` + areaUnnamedLabel + `'
+           ELSE a.name
+       END AS area_label,
+       COUNT(*)
 FROM tickets t
 JOIN ticket_types tt ON tt.id = t.ticket_type_id
 LEFT JOIN areas a ON a.id = t.area_id
 WHERE ` + ticketIsOpen + `
   AND t.deadline_at IS NOT NULL
   AND t.deadline_at < ?
-GROUP BY tt.name, COALESCE(a.name, '')`
+GROUP BY tt.name, area_label`
 
 	// selectCreatedInstants is the "created per week" scan: the window bounds the
 	// range, the projection is the single column the bucket needs, and the index
@@ -143,22 +156,61 @@ SELECT t.created_at
 FROM tickets t
 WHERE t.created_at >= ? AND t.created_at < ?`
 
-	// selectClosedInstants is the "closed per week" scan, over the instant a
-	// terminal transition stamps (updateTicketStateGuarded) and never clears. The
-	// NULL predicate documents the rule and matches the partial index.
+	// selectClosedInstants is the "closed per week" scan. A closure has TWO sources
+	// (backlog row closed-series-ignores-null-closed-at):
 	//
-	// The one row this series cannot see: a ticket that is terminal but carries no
-	// closed_at — the F1 rows migration 5 converted, or any row closed outside the
-	// transition that stamps it. Such a ticket counts as NOT open in the by-type
-	// aggregates (openness is configuration-derived) while being absent from the
-	// closed series, so a week can show fewer closed tickets than the state counts
-	// imply. That is deliberate: the series attributes a closure to an instant, and
-	// a row with no instant has none to attribute. Backfill or a fallback is a data
-	// decision, recorded in the backlog, not a guess made here.
+	//   - the stamp `tickets.closed_at` that a terminal transition writes and never clears,
+	//     covered by the partial index tickets_closed_idx (migration 12); and
+	//   - the instant derived from the ticket's own history for a row that is TERMINAL by its
+	//     type's configuration but carries NO stamp — the F1 rows migration 5 converted, or
+	//     anything closed outside that transition. The instant is the last 'transicion' event
+	//     ('transicion' is dto.TicketEventKindTransition, spelled as a SQL literal like the other
+	//     kinds this adapter reads): the moment the ticket entered the state it sits in.
+	//
+	// Without the second branch a terminal row without a seal was absent from the trend while the
+	// state counts (countOpenTicketsByType, the alerts) already reported it as not open, so a week
+	// could show fewer closed tickets than the state counts imply.
+	//
+	// What the derivation does NOT invent: a terminal row with no history at all has no instant
+	// to attribute and is skipped; a non-terminal ticket's transition is never a closure (the
+	// candidate set is the declared terminal states — ticket_states with no outgoing transition,
+	// which is the same configuration-derived terminality ticketIsOpen negates — and a ticket
+	// sitting in a state its type does not declare at all is not a candidate either: the product
+	// never produces one, and a hand-written row without a stamp has no configuration to read its
+	// terminality from); and when the stamp exists it always wins, even if a later event exists
+	// in the history.
+	// The candidate set of the second branch is a set difference of two COVERING index scans —
+	// the rowids of the declared terminal states (tickets_open_idx) minus the stamped rowids
+	// (the partial tickets_closed_idx) — so the common database (every terminal row sealed)
+	// pays no table lookup for the derivation: the correlated event read runs only on the
+	// rows that actually lack a stamp.
 	selectClosedInstants = `
 SELECT t.closed_at
 FROM tickets t
-WHERE t.closed_at IS NOT NULL AND t.closed_at >= ? AND t.closed_at < ?`
+WHERE t.closed_at IS NOT NULL AND t.closed_at >= ? AND t.closed_at < ?
+UNION ALL
+SELECT moment FROM (
+    SELECT (
+        SELECT e.created_at
+        FROM ticket_events e
+        WHERE e.ticket_id = t.id AND e.kind = 'transicion'
+        ORDER BY e.id DESC LIMIT 1
+    ) AS moment
+    FROM tickets t
+    WHERE t.rowid IN (
+        SELECT rowid FROM tickets
+        WHERE (ticket_type_id, state) IN (
+            SELECT ts.ticket_type_id, ts.name
+            FROM ticket_states ts
+            WHERE NOT EXISTS (
+                SELECT 1 FROM ticket_transitions tt
+                WHERE tt.ticket_type_id = ts.ticket_type_id AND tt.from_state = ts.name
+            )
+        )
+        EXCEPT
+        SELECT rowid FROM tickets INDEXED BY tickets_closed_idx WHERE closed_at IS NOT NULL
+    )
+) WHERE moment IS NOT NULL AND moment >= ? AND moment < ?`
 )
 
 // ReportsRepo is the SQLite adapter of the dashboard's read model (satisfied by
@@ -196,7 +248,8 @@ func (r *ReportsRepo) CountOverdueTickets(ctx context.Context, now string) (doma
 
 	// One cross-tab row per (type, area) pair that holds tickets: the same count feeds
 	// both tables, which is what keeps their totals equal by construction instead of by
-	// two statements agreeing.
+	// two statements agreeing. The label already distinguishes the no-area bucket from an
+	// unnamed area row (see the statement).
 	byType := make(map[string]int, 8)
 	byArea := make(map[string]int, 8)
 	for rows.Next() {
@@ -217,6 +270,14 @@ func (r *ReportsRepo) CountOverdueTickets(ctx context.Context, now string) (doma
 		ByArea: foldedGroups(byArea),
 	}, nil
 }
+
+// areaUnnamedLabel is how an area row that carries NO name is reported in the area table
+// (backlog row reports-empty-area-name-collides). The empty label belongs to the ticket in no
+// queue alone; a row of areas with a blank name exists outside the canonical contract (the
+// schema's CHECK rejects it, so only a hand-written or restored file carries one) and folding it
+// into «sin área» would make the panel claim a queue that is not there. It mirrors the loyalty
+// report's «cliente sin nombre» label.
+const areaUnnamedLabel = "área sin nombre"
 
 // foldedGroups turns one label→count map into the buckets the port documents — count
 // descending, then name ascending — and never returns nil: an empty database renders an
@@ -253,12 +314,13 @@ func (r *ReportsRepo) WeeklyTicketActivity(ctx context.Context, query domain.Wee
 	// read and shared by both series: from here on, placing a row is a byte comparison
 	// (see weeklyBoundTexts for why that is exact).
 	boundTexts := weeklyBoundTexts(bounds)
+	first, last := boundTexts[0], boundTexts[len(boundTexts)-1]
 
-	created, err := r.countInstantsPerWeek(ctx, selectCreatedInstants, boundTexts)
+	created, err := r.countInstantsPerWeek(ctx, selectCreatedInstants, boundTexts, first, last)
 	if err != nil {
 		return nil, err
 	}
-	closed, err := r.countInstantsPerWeek(ctx, selectClosedInstants, boundTexts)
+	closed, err := r.countInstantsPerWeek(ctx, selectClosedInstants, boundTexts, first, last, first, last)
 	if err != nil {
 		return nil, err
 	}
@@ -320,12 +382,11 @@ func (r *ReportsRepo) countGroupsBy(ctx context.Context, statement string, args 
 // measurement of the weeks, not an accounting of every row: a row the adapter cannot
 // place is left out, silently, and the trend still answers for the rest. The behaviour is
 // pinned by TestReportsWeeklyActivitySkipsANonCanonicalInstant.
-func (r *ReportsRepo) countInstantsPerWeek(ctx context.Context, statement string, boundTexts []string) (map[int]int, error) {
+func (r *ReportsRepo) countInstantsPerWeek(ctx context.Context, statement string, boundTexts []string, args ...any) (map[int]int, error) {
 	// The column holds canonical UTC text, so the bounds travel in the same shape: the
-	// comparison the range scan makes is the byte comparison the index orders.
-	first, last := boundTexts[0], boundTexts[len(boundTexts)-1]
-
-	rows, err := r.db.QueryContext(ctx, statement, first, last)
+	// comparison the range scan makes is the byte comparison the index orders. The args are
+	// the window bounds, one pair per range the statement bounds.
+	rows, err := r.db.QueryContext(ctx, statement, args...)
 	if err != nil {
 		return nil, fmt.Errorf("repositorio del tablero: leer la tendencia semanal: %w", err)
 	}
@@ -422,14 +483,27 @@ func isCanonicalInstantText(stored string) bool {
 // The boundaries are advanced with AddDate over the CALENDAR, so a DST transition
 // inside the window moves the wall clock of every later Monday with the business's
 // own rules rather than by a fixed 168-hour step.
+//
+// The rejection names the trend because this is the screen that asks; the loyalty report
+// shares the rule through activityWindowBounds and names its own screen there (backlog row
+// R3-001 of review-2de1e4cc9f8d048f: an operator must never read a rejection about the
+// wrong screen).
 func weeklyBounds(query domain.WeeklyActivityQuery) ([]time.Time, error) {
+	return activityWindowBounds(query, "repositorio del tablero", "la tendencia semanal")
+}
+
+// activityWindowBounds is the ONE validation of a weekly window: a local Monday plus a
+// count inside 1..MaxReportWeeks, with no silent UTC default. scope and subject are the
+// prefix and the screen name the rejection is phrased with, so each report names the one
+// that asked it and the rule stays in a single place.
+func activityWindowBounds(query domain.WeeklyActivityQuery, scope, subject string) ([]time.Time, error) {
 	if query.Location == nil {
-		return nil, errors.New("repositorio del tablero: la tendencia semanal requiere la zona horaria del negocio")
+		return nil, fmt.Errorf("%s: %s requiere la zona horaria del negocio", scope, subject)
 	}
 	if query.Weeks < 1 || query.Weeks > domain.MaxReportWeeks {
 		return nil, fmt.Errorf(
-			"repositorio del tablero: la tendencia semanal pide %d semanas, el rango admitido es 1..%d",
-			query.Weeks, domain.MaxReportWeeks)
+			"%s: %s pide %d semanas, el rango admitido es 1..%d",
+			scope, subject, query.Weeks, domain.MaxReportWeeks)
 	}
 
 	// From must already BE the local Monday that opens the window: the adapter never
@@ -438,8 +512,10 @@ func weeklyBounds(query domain.WeeklyActivityQuery) ([]time.Time, error) {
 	first := domain.WeekStart(query.From, query.Location)
 	if !first.Equal(query.From) {
 		return nil, fmt.Errorf(
-			"repositorio del tablero: la tendencia semanal debe empezar en el lunes local %s (%s), recibió %s",
-			first.Format(domain.WeekDateLayout), query.Location, query.From.In(query.Location).Format(time.RFC3339))
+			"%s: %s debe empezar en el lunes local %s (%s), recibió %s",
+			scope, subject,
+			first.Format(domain.WeekDateLayout), query.Location,
+			query.From.In(query.Location).Format(time.RFC3339))
 	}
 
 	bounds := make([]time.Time, 0, query.Weeks+1)

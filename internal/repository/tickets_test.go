@@ -1852,9 +1852,16 @@ func TestAssignTicketRefusesAMissingTicket(t *testing.T) {
 //
 // The race is exercised as goroutines instead of as a statement-level test because the
 // guard's job IS the interleaving: a direct `UPDATE` would only restate the SQL. The
-// outcome is deterministic (one winner) even though the ORDER is not, and the
-// database's own busy_timeout serializes the two writes, so the test does not depend on
-// timing to pass.
+// outcome is deterministic (one winner) even though the ORDER is not, and the database's
+// own busy_timeout serializes the two writes, so the test does not depend on timing to
+// pass.
+//
+// Backlog row R3-001 (review-8e517be1e68f32ee): two deferred transactions contending for
+// the same row can still answer SQLITE_BUSY on a loaded runner instead of losing the race,
+// and treating that as a Fatal made the concurrency pin flake as an ERROR. Contention is a
+// POSSIBLE OUTCOME of this scene — «one wins, the other retries» — so the contender retries
+// explicitly (takeTicketWithBusyRetry) without relaxing the invariant: still exactly one
+// winner, still exactly one audited assignment, and any non-contention error still fails.
 func TestTakeTicketHasExactlyOneWinner(t *testing.T) {
 	fixture := newTicketFixture(t)
 	first, second := uuid(50), uuid(51)
@@ -1881,7 +1888,9 @@ func TestTakeTicketHasExactlyOneWinner(t *testing.T) {
 		go func(command dto.TicketAssignment) {
 			defer wait.Done()
 			<-start
-			applied, err := fixture.repo.TakeTicket(context.Background(), command)
+			applied, err := takeTicketWithBusyRetry(func() (bool, error) {
+				return fixture.repo.TakeTicket(context.Background(), command)
+			})
 			results <- outcome{assigneeID: command.AssigneeID, applied: applied, err: err}
 		}(command)
 	}
@@ -1907,6 +1916,119 @@ func TestTakeTicketHasExactlyOneWinner(t *testing.T) {
 	if got := eventCountOf(t, fixture.handle, ticketID); got != "2" {
 		t.Fatalf("eventos = %s, se esperaban exactamente una asignación auditada", got)
 	}
+}
+
+// sqliteCodedError is the shape of the driver's error the contention classification reads: the
+// extended result code, never the message text (the same rule the adapters follow).
+type sqliteCodedError struct{ code int }
+
+func (e sqliteCodedError) Error() string { return "sqlite: resultado con código extendido" }
+func (e sqliteCodedError) Code() int     { return e.code }
+
+// sqliteBusyError reports whether err belongs to SQLite's contention family — SQLITE_BUSY (base 5)
+// or SQLITE_LOCKED (base 6), extended codes included — which is a retryable outcome of two writers
+// contending, never a text match.
+func sqliteBusyError(err error) bool {
+	var coder interface{ Code() int }
+	if !errors.As(err, &coder) {
+		return false
+	}
+	base := coder.Code() & 0xff
+	return base == 5 || base == 6
+}
+
+// takeTicketBusyAttempts bounds the retries of a contention: a database that stays locked still
+// surfaces as an error instead of looping forever, and a lost race still answers applied=false.
+const takeTicketBusyAttempts = 6
+
+// takeTicketWithBusyRetry runs one guarded take and treats SQLITE_BUSY as a possible outcome of the
+// contention scene (backlog row R3-001 of review-8e517be1e68f32ee): the contender of «one wins, the
+// other retries» retries with a growing backoff, bounded. Everything that is not contention — a
+// plain error, a lock that never releases — is returned as it came.
+func takeTicketWithBusyRetry(attempt func() (bool, error)) (bool, error) {
+	var lastErr error
+	backoff := time.Millisecond
+	for tries := 0; tries < takeTicketBusyAttempts; tries++ {
+		applied, err := attempt()
+		if err == nil {
+			return applied, nil
+		}
+		if !sqliteBusyError(err) {
+			return applied, err
+		}
+		lastErr = err
+		time.Sleep(backoff)
+		if backoff < 50*time.Millisecond {
+			backoff *= 2
+		}
+	}
+	return false, lastErr
+}
+
+// TestTakeTicketBusyContentionRetriesWithoutRelaxingTheInvariant pins the retry half of backlog row
+// R3-001 (review-8e517be1e68f32ee) deterministically, without depending on scheduler timing: a
+// contention answer is retried until the write lands, a loser still answers applied=false, a
+// permanent busy exhausts the bounded attempts and surfaces the error, and a plain error whose
+// TEXT says SQLITE_BUSY is not retried — the classification reads the code, never the message.
+func TestTakeTicketBusyContentionRetriesWithoutRelaxingTheInvariant(t *testing.T) {
+	t.Run("un BUSY del contendiente se reintenta y la toma llega", func(t *testing.T) {
+		calls := 0
+		applied, err := takeTicketWithBusyRetry(func() (bool, error) {
+			calls++
+			if calls < 3 {
+				return false, sqliteCodedError{code: 517} // SQLITE_BUSY_SNAPSHOT
+			}
+			return true, nil
+		})
+		if err != nil || !applied {
+			t.Fatalf("toma tras BUSY = (%v, %v), se esperaba aplicada", applied, err)
+		}
+		if calls != 3 {
+			t.Fatalf("intentos = %d, se esperaban 3 (dos BUSY y el que llega)", calls)
+		}
+	})
+
+	t.Run("el que pierde la carrera es applied=false y no un error", func(t *testing.T) {
+		applied, err := takeTicketWithBusyRetry(func() (bool, error) { return false, nil })
+		if err != nil || applied {
+			t.Fatalf("perdedor = (%v, %v), se esperaba (false, nil)", applied, err)
+		}
+	})
+
+	t.Run("un BUSY permanente agota los intentos acotados y devuelve el error", func(t *testing.T) {
+		calls := 0
+		_, err := takeTicketWithBusyRetry(func() (bool, error) {
+			calls++
+			return false, sqliteCodedError{code: 5} // SQLITE_BUSY
+		})
+		if err == nil {
+			t.Fatal("un BUSY permanente devolvió nil: el fallo se escondió")
+		}
+		if !sqliteBusyError(err) {
+			t.Fatalf("el error devuelto = %v, se esperaba el BUSY que agotó los intentos", err)
+		}
+		if calls != takeTicketBusyAttempts {
+			t.Fatalf("intentos = %d, se esperaban %d", calls, takeTicketBusyAttempts)
+		}
+	})
+
+	t.Run("un error que no es contención no se reintenta", func(t *testing.T) {
+		boom := errors.New("SQLITE_BUSY: el texto lo dice pero el código no")
+		calls := 0
+		applied, err := takeTicketWithBusyRetry(func() (bool, error) {
+			calls++
+			return false, boom
+		})
+		if !errors.Is(err, boom) {
+			t.Fatalf("error = %v, se esperaba el original sin reintentar", err)
+		}
+		if applied {
+			t.Fatal("applied=true sobre un error interno")
+		}
+		if calls != 1 {
+			t.Fatalf("intentos = %d, se esperaba 1: el texto no clasifica", calls)
+		}
+	})
 }
 
 // TestAccountEligibility pins the read the assignment precondition is decided on: the

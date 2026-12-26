@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 
@@ -189,14 +190,23 @@ func (uc *SaveWorkflowConfig) prepare(ctx context.Context, caller auth.Caller, i
 
 // stored reads the configuration back and builds the answer. The result is what the database holds,
 // never an echo of the input: what the Owner sees is what the engine will execute.
+//
+// The read-back can miss the type it just wrote when another actor deleted or renamed it between the
+// write and this read (backlog row R3-create-readback-unverified). The durable effect is the WRITE
+// and it landed: the loss is the reading, never a write failure, so the answer is the honest
+// business rejection of that state — a *domain.SemanticError with the code the panel already maps
+// to a redacted refusal — instead of a plain internal error that would collapse into a generic 500
+// and leave the Owner without the reason. The log line is the diagnosis for the operator.
 func (uc *SaveWorkflowConfig) stored(ctx context.Context, config domain.WorkflowConfig, areaName string, created bool) (dto.WorkflowConfigResult, error) {
 	stored, found, err := uc.workflows.LoadConfig(ctx, config.TypeName)
 	if err != nil {
 		return dto.WorkflowConfigResult{}, fmt.Errorf("workflows: leer la configuración guardada: %w", err)
 	}
 	if !found {
-		return dto.WorkflowConfigResult{}, fmt.Errorf(
-			"workflows: la configuración del tipo %q no se encontró después de guardarla", config.TypeName)
+		log.Printf("workflows: la configuración del tipo %q no se encontró al releerla después de guardarla", config.TypeName)
+		return dto.WorkflowConfigResult{}, newSemanticError(CodeUnknownTicketType, fmt.Sprintf(
+			"el tipo de ticket '%s' se guardó pero ya no se encontró al releerlo: alguien lo eliminó o lo renombró mientras se guardaba la configuración. Revisá los tipos configurados y volvé a intentarlo.",
+			config.TypeName))
 	}
 	return dto.WorkflowConfigResult{Config: stored, DefaultAreaName: areaName, Created: created}, nil
 }

@@ -3,10 +3,14 @@ package repository_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/egkike/crm-ai-business/internal/application/dto"
+	"github.com/egkike/crm-ai-business/internal/application/usecase"
+	"github.com/egkike/crm-ai-business/internal/auth"
 	"github.com/egkike/crm-ai-business/internal/db"
 	"github.com/egkike/crm-ai-business/internal/domain"
 	"github.com/egkike/crm-ai-business/internal/repository"
@@ -367,6 +371,107 @@ func TestCreateConfigClassifiesTheConstraintByCodeNotByText(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "ticket_types.name") {
 		t.Fatalf("el error debe volver envuelto y conservar la causa, se leyó: %v", err)
+	}
+}
+
+// vanishingReadBack is the admin store whose read-back misses the type it just wrote: it embeds the
+// real adapter (so the write really lands on disk) and overrides only LoadConfig, which is the
+// concurrent deletion/rename the read-back can meet between the write and the read.
+type vanishingReadBack struct {
+	*repository.WorkflowConfigRepo
+}
+
+func (vanishingReadBack) LoadConfig(context.Context, string) (domain.WorkflowConfig, bool, error) {
+	return domain.WorkflowConfig{}, false, nil
+}
+
+// emptyOccupancy is the StateOccupancyReader of the read-back test: no ticket sits in any state.
+type emptyOccupancy struct{}
+
+func (emptyOccupancy) TicketCountsByState(context.Context, string) (map[string]int, error) {
+	return map[string]int{}, nil
+}
+
+// TestSaveWorkflowConfigReadBackMissIsASemanticRejection pins backlog row
+// R3-create-readback-unverified: after a successful alta the read-back of the configuration can miss
+// the type that was just created (another actor deleted or renamed it in between). The durable
+// effect is the WRITE and it landed; the loss is the READING, so the answer is the honest business
+// rejection of that state — a *domain.SemanticError naming the type and the code the panel maps to a
+// redacted refusal — never a plain internal error that would collapse into a generic 500.
+func TestSaveWorkflowConfigReadBackMissIsASemanticRejection(t *testing.T) {
+	handle := openDB(t)
+	ctx := context.Background()
+	repo := newWorkflowConfigOf(t, handle)
+	areas, err := repository.NewAreasRepo(handle)
+	if err != nil {
+		t.Fatalf("NewAreasRepo() error inesperado: %v", err)
+	}
+	uc, err := usecase.NewSaveWorkflowConfig(vanishingReadBack{WorkflowConfigRepo: repo}, emptyOccupancy{}, areas)
+	if err != nil {
+		t.Fatalf("NewSaveWorkflowConfig() error inesperado: %v", err)
+	}
+
+	input := dto.WorkflowConfigInput{
+		TypeName:     "postventa",
+		InitialState: "abierto",
+		States:       []dto.WorkflowStateInput{{Name: "abierto"}, {Name: "cerrado"}},
+		Transitions:  []dto.WorkflowTransitionInput{{From: "abierto", To: "cerrado", MinRole: "staff"}},
+	}
+
+	_, err = uc.Create(ctx, auth.Caller{Role: auth.RoleOwner}, input)
+	if err == nil {
+		t.Fatal("Create() con la relectura perdida devolvió nil: el tipo no se releyó y no se dijo")
+	}
+	var semantic *domain.SemanticError
+	if !errors.As(err, &semantic) {
+		t.Fatalf("Create() = %T (%v), se esperaba un *domain.SemanticError (un error plano colapsa a 500 en el panel)", err, err)
+	}
+	if semantic.Code() != domain.CodeUnknownTicketType {
+		t.Fatalf("code = %q, se esperaba %q", semantic.Code(), domain.CodeUnknownTicketType)
+	}
+	if !strings.Contains(semantic.Message(), "postventa") {
+		t.Fatalf("la frase no nombra el tipo afectado: %q", semantic.Message())
+	}
+
+	// La escritura SÍ había entrado: la pérdida es la lectura, no el alta.
+	if _, found, loadErr := repo.LoadConfig(ctx, "postventa"); loadErr != nil || !found {
+		t.Fatalf("el alta no quedó escrita: found=%v error=%v", found, loadErr)
+	}
+}
+
+// TestCreateConfigClassifiesOnlyTheNameUnique pins backlog row R3-typename-unique-widened: the
+// extended result code 2067 (SQLITE_CONSTRAINT_UNIQUE) is not the name's collision by itself. The
+// classification rests on ticket_types carrying a SINGLE UNIQUE column (name); if the table ever
+// gains another UNIQUE constraint, its 2067 is the same code while the name is still free, and
+// reporting it as «el tipo ya existe» would be a false business refusal instead of an internal
+// failure.
+//
+// The test plants that second constraint: an expression UNIQUE index over the default area (the
+// seeded 'consulta' carries NULL, which the expression folds to ”, so it already owns that key).
+// A brand-new type with no fixed area whose name nobody has taken hits the area index — 2067 with a
+// FREE name — and must answer an error, never created=false with a nil error.
+func TestCreateConfigClassifiesOnlyTheNameUnique(t *testing.T) {
+	handle := openDB(t)
+	repo := newWorkflowConfigOf(t, handle)
+	first, _ := createCollisionConfigs(t)
+
+	if _, err := handle.Exec(
+		`CREATE UNIQUE INDEX ticket_types_unique_default_area ON ticket_types (COALESCE(default_area_id, ''))`,
+	); err != nil {
+		t.Fatalf("crear el índice UNIQUE ajeno al nombre: %v", err)
+	}
+
+	// El nombre 'postventa' está libre: la única restricción que el alta puede violar es la otra.
+	if _, found, err := repo.LoadConfig(context.Background(), first.TypeName); err != nil || found {
+		t.Fatalf("el tipo %q ya existía antes del alta: found=%v error=%v", first.TypeName, found, err)
+	}
+
+	created, err := repo.CreateConfig(context.Background(), first)
+	if err == nil {
+		t.Fatalf("CreateConfig() = (created %v, nil) con el nombre libre: el 2067 de otro UNIQUE se reportó como colisión de nombre", created)
+	}
+	if created {
+		t.Fatal("CreateConfig() created=true sobre un alta que el motor abortó por otro UNIQUE")
 	}
 }
 

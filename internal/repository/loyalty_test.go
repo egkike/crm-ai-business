@@ -3,8 +3,10 @@ package repository_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -305,14 +307,77 @@ func TestLoyaltyRankingIsOrderedAndBounded(t *testing.T) {
 // TestLoyaltyReadsRejectANonPositiveLimit pins the bounded-read rule the other limited
 // reads of this package follow: a limit is a CEILING, so zero or a negative number is a
 // refusal and not an unbounded read.
+//
+// Backlog row R3-002 (review-2de1e4cc9f8d048f): the refusal is the BUSINESS rejection the
+// port documents (domain.LoyaltyStore.ListTopConsumers), not a plain adapter error — the
+// use case wraps a plain error as an internal failure, which the panel collapses into a
+// generic 500. A *domain.SemanticError crosses that boundary with its Spanish sentence
+// and code intact.
 func TestLoyaltyReadsRejectANonPositiveLimit(t *testing.T) {
 	handle := openDB(t)
 	repo := newLoyaltyOf(t, handle)
 	query, _ := loyaltyWindow(t)
 
 	for _, limit := range []int{0, -1, -10} {
-		if rows, err := repo.ListTopConsumers(context.Background(), query, limit); err == nil {
+		rows, err := repo.ListTopConsumers(context.Background(), query, limit)
+		if err == nil {
 			t.Fatalf("ListTopConsumers(límite %d) = %v, se esperaba un rechazo", limit, activityCells(rows))
+		}
+		var semantic *domain.SemanticError
+		if !errors.As(err, &semantic) {
+			t.Fatalf("ListTopConsumers(límite %d) = %v; se esperaba un *domain.SemanticError, no un error plano", limit, err)
+		}
+		if semantic.Code() != domain.CodeInvalidReportLimit {
+			t.Fatalf("ListTopConsumers(límite %d): code = %q, se esperaba %q", limit, semantic.Code(), domain.CodeInvalidReportLimit)
+		}
+		if !strings.Contains(semantic.Message(), "ranking") {
+			t.Fatalf("ListTopConsumers(límite %d): la frase no nombra el ranking: %q", limit, semantic.Message())
+		}
+	}
+}
+
+// TestLoyaltyReadsNameTheirOwnScreenInTheWindowRejection pins backlog row R3-001
+// (review-2de1e4cc9f8d048f): the window validation is shared with the weekly trend, but the
+// rejection a reader of the loyalty report receives must name the screen that asked — never
+// «la tendencia semanal». The path is unreachable from the production wiring (the use case
+// builds the window from declared constants), which is why an adapter-level test is the one
+// surface that can pin the wording.
+func TestLoyaltyReadsNameTheirOwnScreenInTheWindowRejection(t *testing.T) {
+	handle := openDB(t)
+	repo := newLoyaltyOf(t, handle)
+	query, loc := loyaltyWindow(t)
+	monday := query.From
+
+	invalid := map[string]domain.WeeklyActivityQuery{
+		"sin zona":        {From: monday, Weeks: 3, Location: nil},
+		"desde un martes": {From: monday.AddDate(0, 0, 1), Weeks: 3, Location: loc},
+		"cero semanas":    {From: monday, Weeks: 0, Location: loc},
+		"sin techo":       {From: monday, Weeks: 521, Location: loc},
+	}
+	reads := map[string]func(domain.WeeklyActivityQuery) error{
+		"recurrencia": func(q domain.WeeklyActivityQuery) error {
+			_, err := repo.ListRecurringClients(context.Background(), q)
+			return err
+		},
+		"ranking": func(q domain.WeeklyActivityQuery) error {
+			_, err := repo.ListTopConsumers(context.Background(), q, 5)
+			return err
+		},
+	}
+	for readName, read := range reads {
+		for caseName, q := range invalid {
+			t.Run(readName+"/"+caseName, func(t *testing.T) {
+				err := read(q)
+				if err == nil {
+					t.Fatalf("%s(%+v) = nil, se esperaba un rechazo", readName, q)
+				}
+				if !strings.Contains(err.Error(), "reporte de fidelización") {
+					t.Fatalf("el rechazo no nombra el reporte de fidelización: %v", err)
+				}
+				if strings.Contains(err.Error(), "tendencia semanal") {
+					t.Fatalf("el rechazo del reporte de fidelización nombra la pantalla equivocada: %v", err)
+				}
+			})
 		}
 	}
 }

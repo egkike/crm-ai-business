@@ -185,6 +185,25 @@ type AreaStore interface {
 	ListAreasByAccount(ctx context.Context, accountID string) ([]Area, error)
 }
 
+// AreaPageReader is the BOUNDED read of the areas catalogue (backlog row R4-001 of
+// review-af9acf0e24312ecb). It is a port of its own instead of two more methods on AreaStore
+// because the two questions are different: RF8's visibility narrowing and the default-area
+// resolution need the whole catalogue, while the panel's areas document renders one page and
+// must not pay for the rows it will not draw (nor for a per-area member read per row).
+//
+// *repository.AreasRepo satisfies it; internal/repository/areas.go carries the compile-time
+// assertion.
+type AreaPageReader interface {
+	// ListAreasPage returns one page of areas, ordered by name (case-insensitive) and id.
+	// limit is a ceiling and not a suggestion — a non-positive limit is a rejection, a
+	// negative offset is a rejection — and a rejected read writes nothing.
+	ListAreasPage(ctx context.Context, limit, offset int) ([]Area, error)
+
+	// CountAreas returns how many area rows exist, PAGELESS: it is the total the document
+	// counts, so the page count is not the page's own size (the board's header rule).
+	CountAreas(ctx context.Context) (int, error)
+}
+
 // AreaMember is one internal account that belongs to an area (RF7: "les asigna
 // staff"; PRD §3.7: "staff miembros (N:M con `accounts`)"). It carries the
 // display name because the Owner reads the membership as a list of people, not as

@@ -275,7 +275,9 @@ func (uc *AreaAdmin) UnassignStaff(ctx context.Context, caller auth.Caller, inpu
 //
 // The members are read per area: the areas are a bounded catalogue (a small business
 // has a handful), and one read per area keeps the port simple instead of adding a
-// join-shaped method nobody else needs.
+// join-shaped method nobody else needs. The panel's document does NOT use this read: it uses
+// ListPage, whose bounded contract exists precisely so a catalogue of many areas cannot make
+// one screen pay for all of them (backlog row R4-001 of review-af9acf0e24312ecb).
 func (uc *AreaAdmin) List(ctx context.Context, caller auth.Caller) (dto.AreaListResult, error) {
 	if err := requireAreaReader(caller); err != nil {
 		return dto.AreaListResult{}, err
@@ -295,6 +297,54 @@ func (uc *AreaAdmin) List(ctx context.Context, caller auth.Caller) (dto.AreaList
 		records = append(records, record)
 	}
 	return dto.AreaListResult{Areas: records}, nil
+}
+
+// AreaPage is the bounded answer of the panel's areas document: one page of records plus the
+// PAGELESS total, so the screen can say «página X de Y» without reading the rest of the
+// catalogue (backlog row R4-001 of review-af9acf0e24312ecb).
+type AreaPage struct {
+	// Areas are the records of this page, in the read's order (by name).
+	Areas []dto.AreaRecord
+
+	// Total is how many areas exist, PAGELESS: the header's number, never the page's size.
+	Total int
+}
+
+// ListPage is the panel document's bounded read: one page of areas plus the total.
+//
+// It re-asserts the same reader rule List does, and bounds BOTH halves the unbounded document paid
+// for: the store answers one page (domain.AreaPageReader: LIMIT/OFFSET plus COUNT, not the whole
+// table) and the per-area membership read runs only for the rows of that page. A store without the
+// bounded read fails closed instead of silently falling back to the whole catalogue, which would
+// restore the cost this exists to remove.
+func (uc *AreaAdmin) ListPage(ctx context.Context, caller auth.Caller, limit, offset int) (AreaPage, error) {
+	if err := requireAreaReader(caller); err != nil {
+		return AreaPage{}, err
+	}
+
+	pager, ok := uc.areas.(domain.AreaPageReader)
+	if !ok {
+		return AreaPage{}, errors.New("áreas: el almacén no responde la lectura acotada de áreas")
+	}
+
+	areas, err := pager.ListAreasPage(ctx, limit, offset)
+	if err != nil {
+		return AreaPage{}, fmt.Errorf("áreas: listar la página: %w", err)
+	}
+	total, err := pager.CountAreas(ctx)
+	if err != nil {
+		return AreaPage{}, fmt.Errorf("áreas: contar el catálogo: %w", err)
+	}
+
+	records := make([]dto.AreaRecord, 0, len(areas))
+	for _, area := range areas {
+		record, err := uc.record(ctx, area)
+		if err != nil {
+			return AreaPage{}, err
+		}
+		records = append(records, record)
+	}
+	return AreaPage{Areas: records, Total: total}, nil
 }
 
 // record reads the membership of one area and pairs it with the area itself.

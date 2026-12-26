@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"html"
 	"log"
 	"net/http"
@@ -270,10 +271,17 @@ func catalogSaveForm() url.Values {
 
 // stubAreaList is RF7's areas read: it records the caller of every call and answers the areas a test
 // scripts. An empty list is a business with no areas yet, which is a valid answer and never an error.
+//
+// ListPage is the bounded read the document consumes: it records the limit and offset it was asked
+// with and slices the scripted catalogue the way the real adapter slices the table (total is
+// PAGELESS, so a page past the end still carries the real total).
 type stubAreaList struct {
 	callers []auth.Caller
 	areas   []dto.AreaRecord
 	err     error
+
+	limits  []int
+	offsets []int
 }
 
 func (s *stubAreaList) List(_ context.Context, caller auth.Caller) (dto.AreaListResult, error) {
@@ -282,6 +290,24 @@ func (s *stubAreaList) List(_ context.Context, caller auth.Caller) (dto.AreaList
 		return dto.AreaListResult{}, s.err
 	}
 	return dto.AreaListResult{Areas: s.areas}, nil
+}
+
+func (s *stubAreaList) ListPage(_ context.Context, caller auth.Caller, limit, offset int) (usecase.AreaPage, error) {
+	s.callers = append(s.callers, caller)
+	s.limits = append(s.limits, limit)
+	s.offsets = append(s.offsets, offset)
+	if s.err != nil {
+		return usecase.AreaPage{}, s.err
+	}
+	total := len(s.areas)
+	if offset >= total {
+		return usecase.AreaPage{Total: total}, nil
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return usecase.AreaPage{Areas: s.areas[offset:end], Total: total}, nil
 }
 
 // stubAreaCreate is RF7's creation: the NAME the transport built is what the suite reads, verbatim,
@@ -1404,6 +1430,168 @@ func TestAreasListRendersForOwnerAndAdmin(t *testing.T) {
 		}
 		if len(list.callers) != 1 || list.callers[0].Role != auth.RoleAdmin {
 			t.Fatalf("la lectura del admin viajó como %+v, se espera una con su rol", list.callers)
+		}
+	})
+}
+
+// areaNameCell is the exact cell the areas table renders for one name: matching the whole span
+// keeps «Área 0» from counting as a prefix of «Área 00».
+func areaNameCell(name string) string {
+	return `<span class="area-name">` + name + `</span>`
+}
+
+// TestAreasDocumentPaginatesCoversEveryRowOnce pins backlog row R4-001
+// (review-af9acf0e24312ecb): the areas document reads and renders ONE page at a time with the
+// board's fixed page size, states the page and the total, and walking the pages covers every area
+// exactly once — no row lost, none repeated — while the read asked the store for exactly that page.
+func TestAreasDocumentPaginatesCoversEveryRowOnce(t *testing.T) {
+	settings, list, _, _, _ := areasSettings()
+	const total = 30
+	for i := 0; i < total; i++ {
+		list.areas = append(list.areas, areaRecord(fmt.Sprintf("Área %02d", i)))
+	}
+	panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+	pages := []struct {
+		query    string
+		pageLine string
+		wantPrev bool
+		wantNext bool
+		firstRow string
+		lastRow  string
+		excluded string
+	}{
+		{
+			query: "", pageLine: "página 1 de 2", wantNext: true,
+			firstRow: "Área 00", lastRow: "Área 24", excluded: "Área 25",
+		},
+		{
+			query: "?page=2", pageLine: "página 2 de 2", wantPrev: true,
+			firstRow: "Área 25", lastRow: "Área 29", excluded: "Área 00",
+		},
+	}
+
+	seen := make(map[string]int, total)
+	for _, page := range pages {
+		rec := get(panel, pathSettingsAreas+page.query, "127.0.0.1:3002", authenticated())
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, se espera 200", pathSettingsAreas+page.query, rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, page.pageLine) {
+			t.Fatalf("el documento de %q no dice %q; el cuerpo es\n%s", page.query, page.pageLine, body)
+		}
+		if !strings.Contains(body, areaNameCell(page.firstRow)) || !strings.Contains(body, areaNameCell(page.lastRow)) {
+			t.Fatalf("el documento de %q no trae las filas %q..%q", page.query, page.firstRow, page.lastRow)
+		}
+		if strings.Contains(body, areaNameCell(page.excluded)) {
+			t.Fatalf("el documento de %q trae la fila ajena a esta página %q", page.query, page.excluded)
+		}
+		prev := strings.Contains(body, "← Página anterior")
+		next := strings.Contains(body, "Página siguiente →")
+		if prev != page.wantPrev || next != page.wantNext {
+			t.Fatalf("paginación de %q = (anterior %v, siguiente %v), se esperaba (%v, %v)",
+				page.query, prev, next, page.wantPrev, page.wantNext)
+		}
+		for i := 0; i < total; i++ {
+			name := fmt.Sprintf("Área %02d", i)
+			seen[name] += strings.Count(body, areaNameCell(name))
+		}
+	}
+
+	for i := 0; i < total; i++ {
+		name := fmt.Sprintf("Área %02d", i)
+		if seen[name] != 1 {
+			t.Fatalf("el área %q apareció %d veces entre las dos páginas, se esperaba exactamente 1", name, seen[name])
+		}
+	}
+
+	// La lectura acotada: una página por carga, con el tamaño fijo y el desplazamiento correcto.
+	if len(list.limits) != 2 || list.limits[0] != 25 || list.limits[1] != 25 {
+		t.Fatalf("límites pedidos = %v, se esperaba el tamaño fijo 25 en cada carga", list.limits)
+	}
+	if len(list.offsets) != 2 || list.offsets[0] != 0 || list.offsets[1] != 25 {
+		t.Fatalf("desplazamientos pedidos = %v, se esperaba 0 y 25", list.offsets)
+	}
+}
+
+// TestAreasDocumentPageIsAViewAndARejectionWritesNothing pins the two bounds of the paginated
+// document: a nonsense page is the first page (a page is a view, not an input to validate) and a
+// page past the end still renders with the way back, and neither a bad page nor a semantically
+// rejected action writes a single row.
+func TestAreasDocumentPageIsAViewAndARejectionWritesNothing(t *testing.T) {
+	t.Run("una página sin sentido es la primera y no escribe nada", func(t *testing.T) {
+		for _, query := range []string{"?page=abc", "?page=0", "?page=-5"} {
+			settings, list, create, rename, remove := areasSettings()
+			list.areas = []dto.AreaRecord{areaRecord("Ventas"), areaRecord("Soporte"), areaRecord("Taller")}
+			panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+			rec := get(panel, pathSettingsAreas+query, "127.0.0.1:3002", authenticated())
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s%s = %d, se espera 200", pathSettingsAreas, query, rec.Code)
+			}
+			body := rec.Body.String()
+			for _, want := range []string{"Ventas", "Soporte", "Taller", "página 1"} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("GET %s%s no muestra %q; el cuerpo es\n%s", pathSettingsAreas, query, want, body)
+				}
+			}
+			if len(list.offsets) != 1 || list.offsets[0] != 0 {
+				t.Fatalf("GET %s%s pidió el desplazamiento %v, se esperaba la primera página (0)", pathSettingsAreas, query, list.offsets)
+			}
+			if len(create.names) != 0 || len(rename.names) != 0 || len(remove.names) != 0 {
+				t.Fatalf("una página sin sentido escribió: %d altas, %d renombrados, %d bajas",
+					len(create.names), len(rename.names), len(remove.names))
+			}
+		}
+	})
+
+	t.Run("una página más allá del final rinde vacía con el enlace de vuelta", func(t *testing.T) {
+		settings, list, _, _, _ := areasSettings()
+		list.areas = []dto.AreaRecord{areaRecord("Ventas"), areaRecord("Soporte")}
+		panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+		rec := get(panel, pathSettingsAreas+"?page=9", "127.0.0.1:3002", authenticated())
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s?page=9 = %d, se espera 200 con la página vacía", pathSettingsAreas, rec.Code)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, areaNameCell("Ventas")) || strings.Contains(body, areaNameCell("Soporte")) {
+			t.Fatalf("la página 9 trajo filas de la primera: el recorte no se aplicó; el cuerpo es\n%s", body)
+		}
+		if !strings.Contains(body, "← Página anterior") {
+			t.Fatal("la página vacía no ofrece el enlace de vuelta")
+		}
+		if strings.Contains(body, "Página siguiente →") {
+			t.Fatal("la página vacía ofreció «página siguiente»")
+		}
+	})
+
+	t.Run("una acción rechazada re-renderiza la lista y no escribe nada", func(t *testing.T) {
+		settings, list, create, rename, remove := areasSettings()
+		list.areas = []dto.AreaRecord{areaRecord("Ventas"), areaRecord("Soporte")}
+		rename.err = areaRejection("el nombre del área es obligatorio.")
+		panel := buildAreasPanelForRole(t, settings, auth.RoleOwner)
+
+		form := areaForm(actionRenameArea)
+		form.Set(formAreaName, "Ventas")
+		form.Set(formAreaNewName, "   ")
+		rec := post(panel, pathSettingsAreas, "127.0.0.1:3002", boardCookies(), form)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST de renombrado rechazado = %d, se espera 200 con la frase", rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{"el nombre del área es obligatorio.", "Ventas", "Soporte"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("el rechazo no muestra %q; el cuerpo es\n%s", want, body)
+			}
+		}
+		if len(create.names) != 0 || len(remove.names) != 0 {
+			t.Fatalf("el rechazo escribió: %d altas, %d bajas", len(create.names), len(remove.names))
+		}
+		if len(rename.names) != 1 {
+			t.Fatalf("renombrados enviados = %d, se esperaba el intento rechazado y nada más", len(rename.names))
 		}
 	})
 }
