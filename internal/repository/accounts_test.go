@@ -136,6 +136,50 @@ func TestAccountsRepoAccountDisplayNames(t *testing.T) {
 	}
 }
 
+// TestAccountsRepoAccountStanding pins the panel-identity read moved to the accounts adapter: the
+// existence, verbatim role and active flag of ONE account id (the facts the panel reads on every
+// request to build the caller), the missing row answering zero, the client role returned verbatim so
+// the panel's auth.Role check fails closed, and the empty id rejected without reading.
+func TestAccountsRepoAccountStanding(t *testing.T) {
+	handle := openDB(t)
+	ctx := context.Background()
+
+	repo, err := repository.NewAccountsRepo(handle)
+	if err != nil {
+		t.Fatalf("NewAccountsRepo() error inesperado: %v", err)
+	}
+
+	seedAccount(t, handle, account{id: uuid(1), email: "ana@example.com", role: "staff", active: true, name: "Ana"})
+	seedAccount(t, handle, account{id: uuid(2), email: "beto@example.com", role: "admin", active: false, name: "Beto"})
+	seedAccount(t, handle, account{id: uuid(3), email: "cliente@example.com", role: "client", active: true, name: "Cliente"})
+
+	cases := []struct {
+		name string
+		id   string
+		want domain.AccountStanding
+	}{
+		{name: "cuenta interna activa", id: uuid(1), want: domain.AccountStanding{Exists: true, Role: "staff", Enabled: true}},
+		{name: "cuenta desactivada", id: uuid(2), want: domain.AccountStanding{Exists: true, Role: "admin", Enabled: false}},
+		{name: "rol cliente devuelto literal", id: uuid(3), want: domain.AccountStanding{Exists: true, Role: "client", Enabled: true}},
+		{name: "id sin fila", id: uuid(99), want: domain.AccountStanding{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := repo.AccountStanding(ctx, tc.id)
+			if err != nil {
+				t.Fatalf("AccountStanding() error inesperado: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("AccountStanding(%s) = %+v, se esperaba %+v", tc.id, got, tc.want)
+			}
+		})
+	}
+
+	if _, err := repo.AccountStanding(ctx, ""); err == nil {
+		t.Fatal("AccountStanding(\"\") debía fallar: un id vacío no es un lookup válido")
+	}
+}
+
 // TestNewAccountsRepoRequiresItsHandle pins the fail-closed construction rule: a nil handle is a
 // wiring error, never an adapter that answers an empty team.
 func TestNewAccountsRepoRequiresItsHandle(t *testing.T) {

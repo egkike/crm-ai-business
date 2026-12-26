@@ -312,6 +312,38 @@ type AccountNameReader interface {
 	AccountDisplayNames(ctx context.Context, accountIDs []string) (map[string]string, error)
 }
 
+// AccountStanding is what the panel needs about the account a session belongs to:
+// whether the row exists, the role it carries verbatim and whether it is active.
+//
+// It is the identity fact of one request, never an authorization: the consumer maps
+// Role through auth.Role and rejects anything that is not an internal role (fail
+// closed), and every use case re-asserts its own role rule.
+type AccountStanding struct {
+	// Exists reports whether an accounts row carries the id.
+	Exists bool
+
+	// Role is accounts.role verbatim ("owner", "admin", "staff", "client", or a
+	// corrupt value). It is not mapped to an authorization type in this layer.
+	Role string
+
+	// Enabled mirrors accounts.is_active; only the stored 1 means enabled.
+	Enabled bool
+}
+
+// AccountStandingReader is the panel's narrow identity read of ONE account row by id.
+//
+// It lives beside AccountNameReader instead of reusing the assignment precondition's
+// read (TicketsRepo.AccountEligibility): the panel resolves the identity of a session
+// per request, while assignment checks the destinee of a ticket. Both answer the same
+// three facts from the accounts table, but each adapter owns its own read so the panel
+// does not borrow a read from another use case. It cannot enumerate accounts.
+type AccountStandingReader interface {
+	// AccountStanding returns existence, verbatim role and active flag for accountID.
+	// A missing row answers the zero value (Exists=false) and is not an error; an
+	// empty id is rejected.
+	AccountStanding(ctx context.Context, accountID string) (AccountStanding, error)
+}
+
 // AlertKind is the closed alert vocabulary of PRD §3.7 ("`alerts`: Alertas
 // pendientes — tipo (overdue/on-enter/on-exit/inactividad/nuevo-ticket/
 // posible-duplicado/seguimiento-lead)").

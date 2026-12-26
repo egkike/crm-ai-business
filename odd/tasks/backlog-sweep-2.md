@@ -107,7 +107,7 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   R3-001 (`review-8e517be1`), dashboard-zone-read-semantic-passthrough,
   ceiling-normalization-masks-raw, ceiling-calibration-costs-scans,
   ceiling-plan-assertion-brittle, board-page-join-must-not-drop, reports-empty-area-name-collides,
-  closed-series-ignores-null-closed-at, R3-003 (`review-2a037ca5`). · commits parciales: `docs(panel): unify panel wording across README, AGENTS and PRD (T4a)` (T4a: R2-doc-1, R2-doc-2, panel-is-go-templates-not-astro); `fix(panel): editar duraciones por clase, validar enlace y buffer, y rechazar fila sobrante (T4b)` (T4b: las 4 filas de panel/catálogo y validaciones)
+  closed-series-ignores-null-closed-at, R3-003 (`review-2a037ca5`). · commits parciales: `docs(panel): unify panel wording across README, AGENTS and PRD (T4a)` (T4a: R2-doc-1, R2-doc-2, panel-is-go-templates-not-astro); `fix(panel): editar duraciones por clase, validar enlace y buffer, y rechazar fila sobrante (T4b)` (T4b: las 4 filas de panel/catálogo y validaciones); `fix(panel): eliminar el oráculo de visibilidad y mover la identidad del panel al adaptador de cuentas (T4c)` (T4c: R1-detail-visibility-window-500, R3-board-assignee-shows-uuid, R3-003 review-2a037ca5)
   · **T4 se ejecuta en subtareas** por áreas disjuntas (decisión registrada en L8):
   T4a docs de fraseo (3 filas) · T4b panel/catálogo y validaciones · T4c board/detalle y
   confirmación de transición · T4d reportes/tipos/lecturas y tests · T4e techo/invariantes
@@ -229,3 +229,23 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   Ledger: **`Abiertos 52`**, `Aceptados 57`, `Cerrados 319 = 308 Fixed + 11 Obsolete`,
   `verify-backlog.sh` exit 0; los advisories del review de T4b se registran en la unidad siguiente
   (regla 11/trampa 87).
+- **L10** (2026-12-26, T4c entregada — issue #288): se pagan las 3 filas de T4c. `renderTicket`
+  (`internal/web/board.go:844`) lee las áreas antes del detalle: ante falla del almacén de áreas
+  los ids visible, invisible e inexistente responden el mismo 500 y el detalle no se consulta
+  (`TestTicketDetailAreaStoreFailureIsNotAVisibilityOracle`, `ticket_test.go:363`). La identidad
+  del panel dejó de prestarse de `TicketsRepo.AccountEligibility`: se agregó
+  `domain.AccountStandingReader`/`AccountStanding` (`internal/domain/ports.go:344`), implementado
+  por `AccountsRepo.AccountStanding` (`internal/repository/accounts.go:131`) y cableado a
+  `BoardDependencies.Accounts: accountsRepo` (`cmd/server/main.go:648`); los nombres visibles ya
+  existían desde T6 `9ee49d5` (`TestAccountsRepoAccountStanding`, `accounts_test.go:143`).
+  `R3-003 (review-2a037ca5bc407acf)` estaba desactualizada (regla 14): la confirmación de
+  transiciones que notifican ya existía desde `8d739cc` (F4 T4, ancestro de main) con
+  `Notifies` en `internal/application/usecase/tickets.go:1015`, doble POST `confirm=1` en
+  `internal/web/board.go:1025,1052`/`templates/board.html:37-59` y tests en `board_test.go:796,
+  851,877,905`; se cerró `Fixed` con esa evidencia, no `Obsolete`. Se registran los 2 advisories
+  no bloqueantes del verificador de T4b: `ledger-historical-sha-orphan` en `## Abiertos` (dueño
+  `Segundo barrido post-F6`) y el matiz de RBAC en `saveCatalogDurations` en `## Aceptados`.
+  Evidencia: `go test -race -count=1 ./...` verde; **corte de slice**: 7 archivos, 215
+  inserciones + 28 eliminaciones (243 líneas, por debajo de la guía de ~400). Ledger:
+  **`Abiertos 50`**, `Aceptados 58`, `Cerrados 322 = 311 Fixed + 11 Obsolete`, `verify-backlog.sh`
+  exit 0 y self-test 16/16; los advisories del review de T4c van en la unidad siguiente (regla 11).

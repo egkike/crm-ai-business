@@ -648,9 +648,10 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 			Comment:    addTicketNote,
 			Take:       takeTicket,
 			Assign:     assignTicket,
-			// The panel's identity read: a session carries the account id, never a role, so the
-			// role of a panel request is read from the rows on every request (RF13).
-			Accounts: ticketsRepo,
+			// The panel's identity read: a session carries the account id, never a role, so the role
+			// of a panel request is read from the rows on every request (RF13). Owned by the accounts
+			// adapter, not borrowed from the assignment precondition's read (T4c).
+			Accounts: accountsRepo,
 			Areas:    areas,
 			// The assignee column shows a person, not a UUID: the narrow read answers names for
 			// the accounts the page already names, and an account no row carries stays as its id.

@@ -52,6 +52,14 @@ FROM accounts
 WHERE id IN (%s)
   AND role IN ('owner', 'admin', 'staff')`
 
+// selectAccountStanding is the one-row panel identity read: existence, verbatim role
+// and active flag. It is a fixed statement with one placeholder; the role is NOT
+// interpreted here (the panel maps it with auth.Role and fails closed).
+const selectAccountStanding = `
+SELECT role, is_active
+FROM accounts
+WHERE id = ?`
+
 // AccountsRepo is the SQLite adapter of the internal-accounts read. One type answers
 // both ports (domain.InternalAccountStore and domain.AccountNameReader) because they
 // read the same table with the same identity columns; keeping them in one adapter is
@@ -112,6 +120,30 @@ func (r *AccountsRepo) ListInternalAccounts(ctx context.Context) ([]domain.Inter
 		return nil, fmt.Errorf("repositorio de cuentas: leer una cuenta interna: %w", err)
 	}
 	return accounts, nil
+}
+
+// AccountStanding reports the panel-identity facts of ONE account row: whether it
+// exists, its role verbatim and whether it is active.
+//
+// A missing row answers the zero value (Exists=false) and is not an error. Only the
+// stored 1 means enabled — fails closed for any other value. The role is not
+// interpreted here. An empty id is rejected before touching the database.
+func (r *AccountsRepo) AccountStanding(ctx context.Context, accountID string) (domain.AccountStanding, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return domain.AccountStanding{}, errors.New("repositorio de cuentas: se requiere el id de la cuenta")
+	}
+
+	var (
+		role   string
+		active int
+	)
+	if err := r.db.QueryRowContext(ctx, selectAccountStanding, accountID).Scan(&role, &active); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.AccountStanding{}, nil
+		}
+		return domain.AccountStanding{}, fmt.Errorf("repositorio de cuentas: leer la identidad de la cuenta: %w", err)
+	}
+	return domain.AccountStanding{Exists: true, Role: role, Enabled: active == 1}, nil
 }
 
 // AccountDisplayNames returns the display name of each internal account in
