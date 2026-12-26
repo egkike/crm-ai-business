@@ -101,6 +101,36 @@ type BusinessAddressInput struct {
 	MapsURL string
 }
 
+// BookingKindMinutesRecord is the per-class appointment durations of RF10 as the catalog screen
+// reads them: the stored minutes of each class, or nil for a class the business never configured
+// (the column's NULL, never zero).
+//
+// It is a record and not the port's map so no transport parses a map keyed by class names, and it
+// is the section the catalog screen shows beside the items because both are the business's
+// bookable offering.
+type BookingKindMinutesRecord struct {
+	// ServiceMin is service_min: the minutes of a face-to-face appointment at the premises.
+	ServiceMin *int
+
+	// OnsiteMin is onsite_min: the minutes of technical assistance at the client's place.
+	OnsiteMin *int
+
+	// DeliveryMin is delivery_min: the minutes of a delivery inside the business window.
+	DeliveryMin *int
+}
+
+// BookingKindMinutesInput is the per-class durations section as a form submits it.
+//
+// A nil field is a class the submission left EMPTY: it is NOT a request to clear the column.
+// domain.BookingProfileStore.SaveKindMinutes writes only the classes present in the map and leaves
+// an absent class as it is, so an empty field means "no declarar esta clase" and an already stored
+// value survives the submission.
+type BookingKindMinutesInput struct {
+	ServiceMin  *int
+	OnsiteMin   *int
+	DeliveryMin *int
+}
+
 // BusinessLoyaltyInput is the loyalty section: RF12's inactivity threshold and RF23's lead
 // follow-up threshold.
 //

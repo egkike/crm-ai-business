@@ -83,6 +83,21 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   R1-yaml-parser-fragility, R2-001, R2-002, R2-003, R2-004, R2-005, R3-extra-formats-uncompared,
   R3-guard-dangling-symlink, R3-installer-regex-indent, R3-tag-trigger-first-match. · commit: `fix(release): pagar los advisories del guard del release (S2)`
 - **T3 · S4,S13** · inline · **1 fila**: R3-mcp-double-counts (`internal/mcp` dobles). · commit: `fix(test): separate create and upsert counters in the MCP workflows double`
+- **T1b · S2,S13** · inline · **10 filas** de advisories de S1 (smoke/instalador/pty) con dueño
+  `Segundo barrido post-F6`: `R1-dispatch-version-unvalidated` (review-bef151cd4de1f372),
+  `R3-001`, `R3-002`, `R3-003` (review-bef151cd4de1f372), `R3-001`, `R3-002`, `R4-001`
+  (review-f4f08358a14281f0), `R3-003`, `R3-002`, `R3-001` (review-704be6f34914f2fd).
+  Superficie: `scripts/install-smoke.sh`, `scripts/install_test.sh`, `scripts/uninstall_test.sh`,
+  `.github/workflows/smoke-installer.yml`, `odd/tasks/backlog.md`. · commit: `—`
+- **T2b · S3,S13** · inline · **6 filas** de advisories del guard del release/parser con dueño
+  `Segundo barrido post-F6`: `R3-quoted-comment-refused-as-multiline`,
+  `R3-formats-count-spans-archive-blocks`, `R2-tag-block-scalar-silent`,
+  `R2-splitkey-wrapper-dup` (review-0b577bdc19f712a6) y `R2-voice-unpinned`,
+  `R2-s2-harness-self-invocation` (verificador S2). Superficie: `internal/releasecontract`,
+  `scripts/release-guard_test.sh`, `odd/tasks/backlog.md`. · commit: `—`
+- **T3b · S4,S13** · inline · **1 fila** advisory del doble MCP con dueño
+  `Segundo barrido post-F6`: `R3-1` (review-72808effd2893bb0). Superficie: `internal/mcp/admin_test.go`,
+  `odd/tasks/backlog.md`. · commit: `—`
 - **T4 · S5,S13** · inline · **24 filas** de panel y reportes: R3-typename-unique-widened,
   R3-create-readback-unverified, R3-001/R3-002 (`review-2de1e4cc`), R3-003 (`review-41a73744`,
   índices candidatos a S7), R2-doc-1, R2-doc-2, panel-does-not-edit-catalog-durations,
@@ -92,7 +107,7 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   R3-001 (`review-8e517be1`), dashboard-zone-read-semantic-passthrough,
   ceiling-normalization-masks-raw, ceiling-calibration-costs-scans,
   ceiling-plan-assertion-brittle, board-page-join-must-not-drop, reports-empty-area-name-collides,
-  closed-series-ignores-null-closed-at, R3-003 (`review-2a037ca5`). · commit parcial: `docs(panel): unify panel wording across README, AGENTS and PRD (T4a)` (T4a: R2-doc-1, R2-doc-2, panel-is-go-templates-not-astro)
+  closed-series-ignores-null-closed-at, R3-003 (`review-2a037ca5`). · commits parciales: `docs(panel): unify panel wording across README, AGENTS and PRD (T4a)` (T4a: R2-doc-1, R2-doc-2, panel-is-go-templates-not-astro); `fix(panel): editar duraciones por clase, validar enlace y buffer, y rechazar fila sobrante (T4b)` (T4b: las 4 filas de panel/catálogo y validaciones)
   · **T4 se ejecuta en subtareas** por áreas disjuntas (decisión registrada en L8):
   T4a docs de fraseo (3 filas) · T4b panel/catálogo y validaciones · T4c board/detalle y
   confirmación de transición · T4d reportes/tipos/lecturas y tests · T4e techo/invariantes
@@ -193,3 +208,24 @@ y actualiza `odd/tasks/backlog.md`, la línea de esta tabla y el Log.
   `Embedded UI` corregida; se registra el advisory `R3-1` del review `review-72808effd2893bb0`
   (`+1` Abiertos); neto tras T4a: **`Abiertos 56`**, `Aceptados 57`, `Cerrados 315 = 304
   Fixed + 11 Obsolete`, `verify-backlog.sh` exit 0.
+- **L9** (2026-12-23, T4b entregada — issue #286): se pagan las 4 filas de T4b: campos
+  `service_min`/`onsite_min`/`delivery_min` en `/settings/catalogo` con `ReadKindMinutes`/`SaveKindMinutes`
+  en `BusinessProfileAdmin` (Owner escribe, Admin lee; validación 1..1440 y rechazo sin escritura),
+  `validateBusinessURL` endurecida (espacios/controles, host DNS o IP), buffer de staff validado
+  contra la duración real de la clase más corta (helper compartido `shortestConfiguredDuration`),
+  y `workflowFormAction` rechazando `fila` en acciones que no la usan (200 con sentencia, sin leer
+  ni escribir). También quedan asignados en `## Tasks` los **17 advisories abiertos de S1/S2/S3**
+  (dueño `Segundo barrido post-F6`): T1b 10 (smoke/instalador/pty), T2b 6 (guard del release/parser)
+  y T3b 1 (doble MCP), para pagarlos o cerrarlos `Obsolete` con razón antes de T9/S9.
+  Evidencia: `go test -race ./...` verde; 
+  `TestBusinessProfileSaveKindMinutesRefusesDurationsOutsideTheRange`,
+  `TestBusinessProfileSaveIdentityRefusesMalformedURLShapes`,
+  `TestAccountsAdminBufferIsCheckedAgainstTheShortestConfiguredClass`,
+  `TestWorkflowsEditorRefusesARowOnAnActionThatDoesNotUseIt`,
+  `TestCatalogRendersTheClassDurationsAndTheirForm` y
+  `TestCatalogClassDurationRejectionThroughTheUseCaseWritesNothing`. **Corte de slice**: 1439
+  inserciones + 69 eliminaciones en 12 archivos (mayoría tests) por encima de la guía de ~400:
+  la tarea paga sus 4 filas cohesivas de panel/validaciones con sus tests y wiring en un commit.
+  Ledger: **`Abiertos 52`**, `Aceptados 57`, `Cerrados 319 = 308 Fixed + 11 Obsolete`,
+  `verify-backlog.sh` exit 0; los advisories del review de T4b se registran en la unidad siguiente
+  (regla 11/trampa 87).

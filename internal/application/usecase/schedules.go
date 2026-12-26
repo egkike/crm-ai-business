@@ -529,6 +529,14 @@ func (uc *ScheduleAdmin) shortestDuration(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("horarios: leer las duraciones configuradas: %w", err)
 	}
+	return shortestConfiguredDuration(minutes), nil
+}
+
+// shortestConfiguredDuration is the ONE measure of "the cheapest appointment the business can
+// schedule" over a LoadKindMinutes answer: the smallest positive duration, or 0 when no class is
+// configured. Both surfaces that guard a buffer (ScheduleAdmin and AccountsAdmin) share this
+// calculation instead of each keeping a copy that could drift.
+func shortestConfiguredDuration(minutes map[domain.BookingKind]int) int {
 	shortest := 0
 	for _, value := range minutes {
 		if value <= 0 {
@@ -538,7 +546,7 @@ func (uc *ScheduleAdmin) shortestDuration(ctx context.Context) (int, error) {
 			shortest = value
 		}
 	}
-	return shortest, nil
+	return shortest
 }
 
 // weekdayLabel names a weekday in the Owner's vocabulary. The numbering is the domain's

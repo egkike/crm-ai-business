@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/egkike/crm-ai-business/internal/application/dto"
@@ -44,7 +46,9 @@ import (
 //
 //   - the timezone: `setup --timezone` owns it (RF10, BusinessTimezoneStore). Two writers of one
 //     column are two owners of the business's zone.
-//   - the per-class durations: BookingProfileStore owns them (RF10's booking defaults).
+//   - the per-class durations are a SECTION of their own (ReadKindMinutes/SaveKindMinutes) that
+//     writes through BookingProfileStore: the catalog screen edits them beside the items, they are
+//     validated here with the 1..1440 rule, and the Owner-only rule is the profile's own.
 //   - messenger_platform / messenger_id: the schema deferred those columns on purpose
 //     (ddlBusinessProfile: the channel pairing lives in Hermes' runtime configuration), so there is
 //     nothing to edit.
@@ -109,18 +113,131 @@ func requireProfileOwner(caller auth.Caller) error {
 	return newSemanticError(CodeRoleNotAllowed, "solo el Owner puede configurar el perfil del negocio.")
 }
 
-// BusinessProfileAdmin is the RF16 profile use case: one read and one write per section.
+// BusinessProfileAdmin is the RF16 profile use case: one read and one write per section, plus the
+// per-class durations section (RF10) that the catalog screen edits.
 type BusinessProfileAdmin struct {
-	profile domain.BusinessProfileStore
+	profile   domain.BusinessProfileStore
+	durations domain.BookingProfileStore
 }
 
-// NewBusinessProfileAdmin wires the use case. The port is fail-closed: without the store there is
-// no profile to read and nothing to configure.
-func NewBusinessProfileAdmin(profile domain.BusinessProfileStore) (*BusinessProfileAdmin, error) {
+// NewBusinessProfileAdmin wires the use case. Both ports are fail-closed: without the profile store
+// there is no profile to read and nothing to configure, and without the class-duration store the
+// durations section could only fail on the request that needed it.
+func NewBusinessProfileAdmin(profile domain.BusinessProfileStore, durations domain.BookingProfileStore) (*BusinessProfileAdmin, error) {
 	if profile == nil {
 		return nil, errors.New("perfil del negocio: se requiere un BusinessProfileStore para administrarlo")
 	}
-	return &BusinessProfileAdmin{profile: profile}, nil
+	if durations == nil {
+		return nil, errors.New("perfil del negocio: se requiere un BookingProfileStore para administrar las duraciones por clase")
+	}
+	return &BusinessProfileAdmin{profile: profile, durations: durations}, nil
+}
+
+// ReadKindMinutes returns the per-class appointment durations the catalog screen pre-fills.
+//
+// The read rule is the profile's (Owner and Admin): the durations are part of the business
+// settings the Admin may read. A class the business never configured answers nil, never zero.
+func (uc *BusinessProfileAdmin) ReadKindMinutes(ctx context.Context, caller auth.Caller) (dto.BookingKindMinutesRecord, error) {
+	if err := requireProfileReader(caller); err != nil {
+		return dto.BookingKindMinutesRecord{}, err
+	}
+	minutes, err := uc.durations.LoadKindMinutes(ctx)
+	if err != nil {
+		return dto.BookingKindMinutesRecord{}, fmt.Errorf("perfil del negocio: leer las duraciones por clase: %w", err)
+	}
+	return bookingKindMinutesRecord(minutes), nil
+}
+
+// SaveKindMinutes writes the per-class durations the submission declared.
+//
+// The section is validated as a WHOLE before anything is written: every declared class must be
+// 1..MaxBookingDurationMin, and a rejected value writes nothing at all — the port is never called.
+// A class the form left empty arrives as nil and is ABSENT from the map, which the port leaves
+// untouched (an empty field is "no declarar esta clase", not "borrarla").
+//
+// Like the address and loyalty sections it fails closed on an installation without a profile row:
+// the durations live in business_profile, and creating that row is the identity section's job.
+func (uc *BusinessProfileAdmin) SaveKindMinutes(ctx context.Context, caller auth.Caller, input dto.BookingKindMinutesInput) error {
+	if err := requireProfileOwner(caller); err != nil {
+		return err
+	}
+
+	kindMinutes, err := validateKindMinutes(input)
+	if err != nil {
+		return err
+	}
+
+	_, found, err := uc.profile.LoadBusinessProfile(ctx)
+	if err != nil {
+		return fmt.Errorf("perfil del negocio: verificar antes de guardar las duraciones por clase: %w", err)
+	}
+	if !found {
+		return errProfileNotConfigured()
+	}
+
+	if len(kindMinutes) == 0 {
+		return nil
+	}
+	if err := uc.durations.SaveKindMinutes(ctx, kindMinutes); err != nil {
+		return fmt.Errorf("perfil del negocio: guardar las duraciones por clase: %w", err)
+	}
+	return nil
+}
+
+// bookingKindMinutesRecord maps the port's map onto the cross-layer record: an absent class is nil.
+func bookingKindMinutesRecord(minutes map[domain.BookingKind]int) dto.BookingKindMinutesRecord {
+	record := dto.BookingKindMinutesRecord{}
+	if value, ok := minutes[domain.KindService]; ok {
+		minutes := value
+		record.ServiceMin = &minutes
+	}
+	if value, ok := minutes[domain.KindOnsite]; ok {
+		minutes := value
+		record.OnsiteMin = &minutes
+	}
+	if value, ok := minutes[domain.KindDelivery]; ok {
+		minutes := value
+		record.DeliveryMin = &minutes
+	}
+	return record
+}
+
+// validateKindMinutes applies the 1..MaxBookingDurationMin rule to every declared class and answers
+// the map the port takes. An empty field is absent, never a zero.
+func validateKindMinutes(input dto.BookingKindMinutesInput) (map[domain.BookingKind]int, error) {
+	kindMinutes := make(map[domain.BookingKind]int, 3)
+	for _, field := range []struct {
+		kind  domain.BookingKind
+		value *int
+	}{
+		{domain.KindService, input.ServiceMin},
+		{domain.KindOnsite, input.OnsiteMin},
+		{domain.KindDelivery, input.DeliveryMin},
+	} {
+		if field.value == nil {
+			continue
+		}
+		if err := validateClassDuration(field.kind, *field.value); err != nil {
+			return nil, err
+		}
+		kindMinutes[field.kind] = *field.value
+	}
+	return kindMinutes, nil
+}
+
+// validateClassDuration is the duration range rule (1..MaxBookingDurationMin) phrased for the class
+// the person is editing: the sentence names the class so the fix is obvious.
+func validateClassDuration(kind domain.BookingKind, minutes int) error {
+	if minutes < 1 {
+		return invalidBusinessProfileError(fmt.Sprintf(
+			"la duración de la clase %s tiene que ser mayor que cero minutos.", kind.Label()))
+	}
+	if minutes > domain.MaxBookingDurationMin {
+		return invalidBusinessProfileError(fmt.Sprintf(
+			"la duración de la clase %s no puede superar los %d minutos (un día).",
+			kind.Label(), domain.MaxBookingDurationMin))
+	}
+	return nil
 }
 
 // Read returns the profile the settings screen renders.
@@ -445,19 +562,83 @@ func validateBusinessEmail(address string) error {
 	return nil
 }
 
-// validateBusinessURL refuses a published link that is not one: the scheme is http or https and the
-// host must be there, because the URL is handed to a client who is expected to open it. An empty
-// value is "not published" and is left to the caller's optional rule.
+// validateBusinessURL refuses a published link that is not one: the scheme is http or https, the raw
+// text carries no whitespace or control character, and the host is a real one (DNS labels or an IP),
+// because the URL is handed to a client who is expected to open it. An empty value is "not published"
+// and is left to the caller's optional rule.
+//
+// url.Parse alone is too permissive for a value quoted to a client: it accepts a space inside a PATH
+// and hosts that are not hosts at all (a leading hyphen, an underscore, an empty label). The check
+// below closes both shapes and keeps the same single sentence the person reads.
 func validateBusinessURL(label, value string) error {
 	if value == "" {
 		return nil
 	}
+	if containsSpaceOrControl(value) {
+		return invalidBusinessURLError(label)
+	}
 	parsed, err := url.Parse(value)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return invalidBusinessProfileError(fmt.Sprintf(
-			"%s tiene que ser un enlace completo, con http:// o https://.", label))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return invalidBusinessURLError(label)
+	}
+	if !validBusinessURLHost(parsed.Hostname()) {
+		return invalidBusinessURLError(label)
 	}
 	return nil
+}
+
+// invalidBusinessURLError is the one sentence every malformed link answers, naming the field.
+func invalidBusinessURLError(label string) error {
+	return invalidBusinessProfileError(fmt.Sprintf(
+		"%s tiene que ser un enlace completo, con http:// o https://.", label))
+}
+
+// containsSpaceOrControl reports whether the raw value carries a whitespace or control character
+// anywhere: a URL that will be quoted verbatim to a client is one token, and a space in the path is
+// as broken as one in the host.
+func containsSpaceOrControl(value string) bool {
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// validBusinessURLHost reports whether a parsed host is a real one: an IPv4/IPv6 literal or a DNS
+// name made of alphanumeric-and-hyphen labels that neither start nor end with a hyphen. An empty
+// host, an empty label ("a..b") and characters outside that alphabet (an underscore, a space) are
+// refused.
+func validBusinessURLHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			switch {
+			case c >= 'a' && c <= 'z':
+			case c >= 'A' && c <= 'Z':
+			case c >= '0' && c <= '9':
+			case c == '-':
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // isSocialNetworkKey reports whether the folded key is one of the ASCII characters the stored map

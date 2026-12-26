@@ -68,10 +68,12 @@ const (
 	fieldCatalogItem   = "id"
 )
 
-// The one hidden field that makes this route a dispatcher, and the only action it has (S1).
+// The one hidden field that makes this route a dispatcher, and its two actions: the item save of
+// S1 and the per-class durations section (backlog row panel-does-not-edit-catalog-durations).
 const (
-	formCatalogAction     = "accion"
-	actionSaveCatalogItem = "guardar"
+	formCatalogAction          = "accion"
+	actionSaveCatalogItem      = "guardar"
+	actionSaveCatalogDurations = "guardar_duraciones"
 )
 
 // The item's form fields, named exactly as the DTO's own wire vocabulary (the arg* constants of
@@ -86,6 +88,13 @@ const (
 	formCatalogPriceCents  = "price_cents"
 	formCatalogSalesURL    = "sales_url"
 	formCatalogDurationMin = "duration_min"
+
+	// The three per-class appointment durations (business_profile.service_min/onsite_min/
+	// delivery_min). The names are the columns' own so no transport speaks a dialect of the
+	// schema; an empty field is "no declarar esta clase", never a clear.
+	formCatalogServiceMin  = "service_min"
+	formCatalogOnsiteMin   = "onsite_min"
+	formCatalogDeliveryMin = "delivery_min"
 )
 
 // The copy of the TWO families of answer this transport owns: the form it could not read, and the
@@ -98,6 +107,10 @@ const (
 const (
 	msgCatalogPriceInvalid    = "el precio tiene que ser un número entero de centavos, sin decimales ni separadores."
 	msgCatalogDurationInvalid = "la duración tiene que ser un número entero de minutos, sin decimales."
+
+	// msgCatalogClassDurationInvalid is the same reading refusal for the per-class durations
+	// section: the fields are text in the form and only an integer reaches the use case.
+	msgCatalogClassDurationInvalid = "la duración de cada clase tiene que ser un número entero de minutos, sin decimales."
 
 	// The not-listed item is not a rejection of the person's work: it is the honest answer of a read
 	// that returns one page. The form comes back EMPTY and WITHOUT the id, so saving it creates an
@@ -126,6 +139,20 @@ type (
 	// own sentence when no row carries it. *usecase.UpdateCatalogItem satisfies it.
 	CatalogUpdater interface {
 		Execute(ctx context.Context, caller auth.Caller, id string, item dto.CatalogItemInput) (dto.CatalogItemRecord, error)
+	}
+
+	// BookingKindMinutesReader is RF10's read of the per-class appointment durations of the business
+	// profile, which the catalog screen pre-fills beside the items. *usecase.BusinessProfileAdmin
+	// satisfies it, re-asserting its Owner/Admin read rule inside the use case.
+	BookingKindMinutesReader interface {
+		ReadKindMinutes(ctx context.Context, caller auth.Caller) (dto.BookingKindMinutesRecord, error)
+	}
+
+	// BookingKindMinutesWriter is the section's write: the Owner re-assertion, the 1..1440 range and
+	// the leave-absent-classes-intact contract are the use case's, which is why this page carries no
+	// copy of them. *usecase.BusinessProfileAdmin satisfies it.
+	BookingKindMinutesWriter interface {
+		SaveKindMinutes(ctx context.Context, caller auth.Caller, input dto.BookingKindMinutesInput) error
 	}
 
 	// AreaLister is RF7's read of the areas: each one with its staff membership, ordered by name.
@@ -223,6 +250,11 @@ type SettingsDependencies struct {
 	CatalogCreate CatalogCreator
 	CatalogUpdate CatalogUpdater
 
+	// CatalogDurationsRead and CatalogDurationsWrite are the per-class appointment durations section
+	// (RF10) the same catalog screen edits: the read Owner and Admin share, and the Owner-only write.
+	CatalogDurationsRead  BookingKindMinutesReader
+	CatalogDurationsWrite BookingKindMinutesWriter
+
 	// AreaList, AreaCreate, AreaRename and AreaDelete are RF7's area administration (S2). All four
 	// are answered by the SAME usecase.AreaAdmin the MCP tools already use: a second instance would
 	// be a second wiring of one set of ports and of one permission rule.
@@ -271,6 +303,10 @@ func (d *SettingsDependencies) validate() error {
 		return errors.New("panel web: se requiere la creación de ítems del catálogo")
 	case d.CatalogUpdate == nil:
 		return errors.New("panel web: se requiere la edición de ítems del catálogo")
+	case d.CatalogDurationsRead == nil:
+		return errors.New("panel web: se requiere la lectura de las duraciones por clase de cita")
+	case d.CatalogDurationsWrite == nil:
+		return errors.New("panel web: se requiere el guardado de las duraciones por clase de cita")
 	case d.AreaList == nil:
 		return errors.New("panel web: se requiere el listado de las áreas")
 	case d.AreaCreate == nil:
@@ -323,9 +359,26 @@ type catalogView struct {
 	// NewURL reopens this page without an id: the "ítem nuevo" affordance, which needs no script.
 	NewURL string
 
+	// Durations is the per-class appointment durations section (RF10): the stored minutes on the
+	// first paint, or exactly what the person typed when that section was refused.
+	Durations catalogDurationsForm
+
+	// CanEditDurations reports that the document renders the Owner's durations form. It authorizes
+	// NOTHING: it is how the page is drawn, and every write is refused by the use case in its own
+	// sentence.
+	CanEditDurations bool
+
 	// Notice is the sentence of a read the use case refused — the item is not in this page, the
 	// search was refused — rendered above the list. Empty when there is nothing to say.
 	Notice string
+}
+
+// catalogDurationsForm is the per-class durations section's state: each field is the page's TEXT,
+// so a typo is echoed back exactly as it was typed and an empty field is "no declarar esta clase".
+type catalogDurationsForm struct {
+	ServiceMin  string
+	OnsiteMin   string
+	DeliveryMin string
 }
 
 // catalogRow is one item of the list: the facts the person needs to recognise it, and the link that
@@ -433,6 +486,14 @@ func (h *Handler) showCatalog(w http.ResponseWriter, r *http.Request, caller aut
 		return
 	}
 
+	durations, durationsNotice, ok := h.readCatalogDurations(w, r, caller)
+	if !ok {
+		return
+	}
+	if notice == "" {
+		notice = durationsNotice
+	}
+
 	form := catalogForm{Query: search}
 	if editID != "" {
 		// The edit page is pre-filled from the LIST read, and no second read is invented: a
@@ -449,12 +510,41 @@ func (h *Handler) showCatalog(w http.ResponseWriter, r *http.Request, caller aut
 	}
 
 	h.renderCatalogPage(w, r, &catalogView{
-		Query:  search,
-		Rows:   catalogRowsOf(items, search),
-		Form:   form,
-		NewURL: catalogLocation(search),
-		Notice: notice,
+		Query:            search,
+		Rows:             catalogRowsOf(items, search),
+		Form:             form,
+		NewURL:           catalogLocation(search),
+		Durations:        durations,
+		CanEditDurations: caller.Role == auth.RoleOwner,
+		Notice:           notice,
 	}, "")
+}
+
+// readCatalogDurations is the durations section's read: the stored minutes of each class, which
+// prefill the Owner's form and feed the Admin's read-only list. A *domain.SemanticError is the
+// business answer (the page's notice); anything else is the store failing and the panel's 500.
+func (h *Handler) readCatalogDurations(w http.ResponseWriter, r *http.Request, caller auth.Caller) (catalogDurationsForm, string, bool) {
+	record, err := h.deps.Settings.CatalogDurationsRead.ReadKindMinutes(r.Context(), caller)
+	if err != nil {
+		var semantic *domain.SemanticError
+		if errors.As(err, &semantic) {
+			return catalogDurationsForm{}, semantic.Message(), true
+		}
+		log.Printf("panel: no se pudieron leer las duraciones por clase: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return catalogDurationsForm{}, "", false
+	}
+	return catalogDurationsOf(record), "", true
+}
+
+// catalogDurationsOf maps the read onto the section's form: a class the business never configured
+// is an empty field (nil), never a zero.
+func catalogDurationsOf(record dto.BookingKindMinutesRecord) catalogDurationsForm {
+	return catalogDurationsForm{
+		ServiceMin:  catalogMinutesValue(record.ServiceMin),
+		OnsiteMin:   catalogMinutesValue(record.OnsiteMin),
+		DeliveryMin: catalogMinutesValue(record.DeliveryMin),
+	}
 }
 
 // readCatalog is the page's ONE read: RF4's search, which is also the browse path when the text is
@@ -541,16 +631,73 @@ func (h *Handler) handleSaveCatalogItem(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	if action := strings.TrimSpace(r.PostForm.Get(formCatalogAction)); action != actionSaveCatalogItem {
+	switch strings.TrimSpace(r.PostForm.Get(formCatalogAction)) {
+	case actionSaveCatalogItem:
+		h.saveCatalogItem(w, r, caller)
+	case actionSaveCatalogDurations:
+		h.saveCatalogDurations(w, r, caller)
+	default:
 		// The document comes back with the sentence over the values this request submitted, exactly
 		// as a refused save does. The list is read again because the page's body IS that list: an
 		// empty one under this sentence would answer «el catálogo está vacío», which is a different
 		// — and false — answer to a malformed request.
 		h.showCatalogSubmission(w, r, caller, msgUnknownAction)
+	}
+}
+
+// saveCatalogDurations saves the per-class appointment durations section. The transport only reads
+// the three numeric texts; the range (1..1440) and the Owner rule are the use case's sentences, and
+// a rejected section writes nothing.
+func (h *Handler) saveCatalogDurations(w http.ResponseWriter, r *http.Request, caller auth.Caller) {
+	input, draft, refusal := catalogClassMinutesFromForm(r.PostForm)
+	if refusal != "" {
+		h.showCatalogSubmissionWithDurations(w, r, caller, &draft, refusal)
 		return
 	}
 
-	h.saveCatalogItem(w, r, caller)
+	if err := h.deps.Settings.CatalogDurationsWrite.SaveKindMinutes(r.Context(), caller, input); err != nil {
+		var semantic *domain.SemanticError
+		if errors.As(err, &semantic) {
+			h.showCatalogSubmissionWithDurations(w, r, caller, &draft, semantic.Message())
+			return
+		}
+		log.Printf("panel: no se pudieron guardar las duraciones por clase: %v", err)
+		h.renderError(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+
+	h.catalogSaved(w, r, caller)
+}
+
+// catalogClassMinutesFromForm reads the section's three optional integers. Empty is nil — the class
+// is not declared and the port leaves its stored value as it is — and a text that is not an integer
+// never reaches the use case (the carrier has no way to express a typo).
+func catalogClassMinutesFromForm(form url.Values) (dto.BookingKindMinutesInput, catalogDurationsForm, string) {
+	draft := catalogDurationsForm{
+		ServiceMin:  form.Get(formCatalogServiceMin),
+		OnsiteMin:   form.Get(formCatalogOnsiteMin),
+		DeliveryMin: form.Get(formCatalogDeliveryMin),
+	}
+	input := dto.BookingKindMinutesInput{}
+	fields := []struct {
+		raw    string
+		target **int
+	}{
+		{draft.ServiceMin, &input.ServiceMin},
+		{draft.OnsiteMin, &input.OnsiteMin},
+		{draft.DeliveryMin, &input.DeliveryMin},
+	}
+	for _, field := range fields {
+		value, refusal := catalogIntegerField(field.raw, msgCatalogClassDurationInvalid)
+		if refusal != "" {
+			return dto.BookingKindMinutesInput{}, draft, refusal
+		}
+		if value != nil {
+			minutes := int(*value)
+			*field.target = &minutes
+		}
+	}
+	return input, draft, ""
 }
 
 // saveCatalogItem maps the form to the carrier and lets the use case decide: the transport reads,
@@ -604,19 +751,38 @@ func (h *Handler) saveCatalogItem(w http.ResponseWriter, r *http.Request, caller
 // search the submission carried. A refused read only adds its notice: the form the person is looking
 // at did not come from the store, so there is nothing to replace.
 func (h *Handler) showCatalogSubmission(w http.ResponseWriter, r *http.Request, caller auth.Caller, sentence string) {
+	h.showCatalogSubmissionWithDurations(w, r, caller, nil, sentence)
+}
+
+// showCatalogSubmissionWithDurations is the same page with an optional draft of the durations
+// section: a refused durations submission brings the values the person typed, while a refused item
+// save keeps showing the stored durations (draft nil).
+func (h *Handler) showCatalogSubmissionWithDurations(w http.ResponseWriter, r *http.Request, caller auth.Caller, durationDraft *catalogDurationsForm, sentence string) {
 	form := catalogFormFromForm(r.PostForm)
 
 	items, notice, ok := h.readCatalog(w, r, caller, form.Query)
 	if !ok {
 		return
 	}
+	durations, durationsNotice, ok := h.readCatalogDurations(w, r, caller)
+	if !ok {
+		return
+	}
+	if notice == "" {
+		notice = durationsNotice
+	}
+	if durationDraft != nil {
+		durations = *durationDraft
+	}
 
 	h.renderCatalogPage(w, r, &catalogView{
-		Query:  form.Query,
-		Rows:   catalogRowsOf(items, form.Query),
-		Form:   form,
-		NewURL: catalogLocation(form.Query),
-		Notice: notice,
+		Query:            form.Query,
+		Rows:             catalogRowsOf(items, form.Query),
+		Form:             form,
+		NewURL:           catalogLocation(form.Query),
+		Durations:        durations,
+		CanEditDurations: caller.Role == auth.RoleOwner,
+		Notice:           notice,
 	}, sentence)
 }
 

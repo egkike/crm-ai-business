@@ -92,11 +92,23 @@ func accountsFixture(t *testing.T) (*usecase.AccountsAdmin, *fakeInternalAccount
 	}}
 
 	writer := &fakeInternalAccountsWrite{}
-	admin, err := usecase.NewAccountsAdmin(store, writer)
+	admin, err := usecase.NewAccountsAdmin(store, writer, &fakeProfiles{})
 	if err != nil {
 		t.Fatalf("NewAccountsAdmin() error inesperado: %v", err)
 	}
 	return admin, store, writer
+}
+
+// accountsFixtureWithProfiles is the same team with a scripted BookingProfileStore: the class
+// durations the buffer guard is measured against.
+func accountsFixtureWithProfiles(t *testing.T, profiles *fakeProfiles) (*usecase.AccountsAdmin, *fakeInternalAccountsWrite) {
+	t.Helper()
+	writer := &fakeInternalAccountsWrite{}
+	admin, err := usecase.NewAccountsAdmin(&fakeInternalAccounts{}, writer, profiles)
+	if err != nil {
+		t.Fatalf("NewAccountsAdmin() error inesperado: %v", err)
+	}
+	return admin, writer
 }
 
 // TestAccountsAdminListsTheTeam pins the read RF16's settings screen shows: the Owner and the Admin
@@ -167,12 +179,131 @@ func TestAccountsAdminRefusesRolesBelowOwnerAndAdmin(t *testing.T) {
 // TestNewAccountsAdminRequiresItsPort pins the fail-closed construction rule: a nil port is a wiring
 // error, never a team read that answers an empty list.
 func TestNewAccountsAdminRequiresItsPort(t *testing.T) {
-	if _, err := usecase.NewAccountsAdmin(nil, &fakeInternalAccountsWrite{}); err == nil {
-		t.Fatal("NewAccountsAdmin(nil, escritura) = nil error, se espera el rechazo fail-closed")
+	if _, err := usecase.NewAccountsAdmin(nil, &fakeInternalAccountsWrite{}, &fakeProfiles{}); err == nil {
+		t.Fatal("NewAccountsAdmin(nil, escritura, perfiles) = nil error, se espera el rechazo fail-closed")
 	}
-	if _, err := usecase.NewAccountsAdmin(&fakeInternalAccounts{}, nil); err == nil {
-		t.Fatal("NewAccountsAdmin(lectura, nil) = nil error, se espera el rechazo fail-closed")
+	if _, err := usecase.NewAccountsAdmin(&fakeInternalAccounts{}, nil, &fakeProfiles{}); err == nil {
+		t.Fatal("NewAccountsAdmin(lectura, nil, perfiles) = nil error, se espera el rechazo fail-closed")
 	}
+	if _, err := usecase.NewAccountsAdmin(&fakeInternalAccounts{}, &fakeInternalAccountsWrite{}, nil); err == nil {
+		t.Fatal("NewAccountsAdmin(lectura, escritura, nil) = nil error, se espera el rechazo fail-closed")
+	}
+}
+
+// TestAccountsAdminBufferIsCheckedAgainstTheShortestConfiguredClass pins the fix of backlog row
+// buffer-min-checked-against-a-stricter-bound: the buffer's ceiling is the one a day can hold with
+// the SHORTEST configured appointment class (the same measure ScheduleAdmin uses), not the
+// conservative 719 an empty profile assumes. With a 30-minute class the ceiling is 705: 705 is
+// accepted and written and 719 is rejected with nothing written.
+func TestAccountsAdminBufferIsCheckedAgainstTheShortestConfiguredClass(t *testing.T) {
+	profiles := func(minutes map[domain.BookingKind]int) *fakeProfiles {
+		return &fakeProfiles{minutes: minutes}
+	}
+
+	t.Run("acepta el tope real de la clase más corta", func(t *testing.T) {
+		// Con clases de 60, 30 y 90 minutos la más corta es 30: (1440-30)/2 = 705.
+		admin, writer := accountsFixtureWithProfiles(t, profiles(map[domain.BookingKind]int{
+			domain.KindService:  60,
+			domain.KindOnsite:   30,
+			domain.KindDelivery: 90,
+		}))
+		buffer := 705
+		input := staffCreateInput()
+		input.IsBookable = true
+		input.BufferMinutes = &buffer
+
+		_, err := admin.Create(context.Background(), adminOwner(), input)
+		if err != nil {
+			t.Fatalf("Create(buffer=705 con clase de 30) = %v, se esperaba aceptado", err)
+		}
+		if len(writer.registrations) != 1 {
+			t.Fatalf("escrituras = %d, se esperaba una", len(writer.registrations))
+		}
+
+		update := dto.InternalAccountUpdateInput{
+			ID:            adminOwnerID,
+			Role:          string(auth.RoleAdmin),
+			IsActive:      true,
+			IsBookable:    true,
+			BufferMinutes: &buffer,
+		}
+		if err := admin.Update(context.Background(), adminOwner(), update); err != nil {
+			t.Fatalf("Update(buffer=705 con clase de 30) = %v, se esperaba aceptado", err)
+		}
+		if len(writer.updates) != 1 {
+			t.Fatalf("ediciones = %d, se esperaba una", len(writer.updates))
+		}
+	})
+
+	t.Run("rechaza un buffer que la clase más corta no deja entrar", func(t *testing.T) {
+		admin, writer := accountsFixtureWithProfiles(t, profiles(map[domain.BookingKind]int{
+			domain.KindService: 30,
+		}))
+		buffer := 719
+		input := staffCreateInput()
+		input.IsBookable = true
+		input.BufferMinutes = &buffer
+
+		_, err := admin.Create(context.Background(), adminOwner(), input)
+		assertSemantic(t, err, domain.CodeInvalidBufferMin,
+			"el buffer entre reservas (719 minutos) no deja lugar a un turno de 30 minutos en un día completo (1440 minutos): el máximo es 705 minutos.")
+		if len(writer.registrations) != 0 {
+			t.Fatalf("escrituras = %d, una entrada rechazada no escribe nada", len(writer.registrations))
+		}
+
+		update := dto.InternalAccountUpdateInput{
+			ID:            adminOwnerID,
+			Role:          string(auth.RoleAdmin),
+			IsActive:      true,
+			IsBookable:    true,
+			BufferMinutes: &buffer,
+		}
+		err = admin.Update(context.Background(), adminOwner(), update)
+		assertSemantic(t, err, domain.CodeInvalidBufferMin,
+			"el buffer entre reservas (719 minutos) no deja lugar a un turno de 30 minutos en un día completo (1440 minutos): el máximo es 705 minutos.")
+		if len(writer.updates) != 0 {
+			t.Fatalf("ediciones = %d, una edición rechazada no escribe nada", len(writer.updates))
+		}
+	})
+
+	t.Run("sin clases configuradas sigue el tope conservador", func(t *testing.T) {
+		admin, writer := accountsFixtureWithProfiles(t, profiles(nil))
+		accepted := 719
+		input := staffCreateInput()
+		input.IsBookable = true
+		input.BufferMinutes = &accepted
+
+		if _, err := admin.Create(context.Background(), adminOwner(), input); err != nil {
+			t.Fatalf("Create(buffer=719 sin clases) = %v, se esperaba aceptado con el tope conservador", err)
+		}
+		if len(writer.registrations) != 1 {
+			t.Fatalf("escrituras = %d, se esperaba una", len(writer.registrations))
+		}
+
+		rejected := 720
+		input.BufferMinutes = &rejected
+		_, err := admin.Create(context.Background(), adminOwner(), input)
+		assertSemantic(t, err, domain.CodeInvalidBufferMin,
+			"el buffer entre reservas (720 minutos) no deja lugar a un turno de 1 minutos en un día completo (1440 minutos): el máximo es 719 minutos.")
+		if len(writer.registrations) != 1 {
+			t.Fatalf("escrituras = %d, el rechazo no debe escribir", len(writer.registrations))
+		}
+	})
+
+	t.Run("un perfil que no se puede leer no es una sentencia de negocio", func(t *testing.T) {
+		cause := errors.New("disco lleno")
+		admin, writer := accountsFixtureWithProfiles(t, &fakeProfiles{err: cause})
+		buffer := 15
+		input := staffCreateInput()
+		input.IsBookable = true
+		input.BufferMinutes = &buffer
+
+		_, err := admin.Create(context.Background(), adminOwner(), input)
+		assertInternal(t, err, cause)
+		if len(writer.registrations) != 0 {
+			t.Fatalf("escrituras = %d, se esperaba ninguna", len(writer.registrations))
+		}
+	})
 }
 
 // TestAccountsAdminWrapsStoreFailures pins the error boundary: a broken store is NOT semantic, so it

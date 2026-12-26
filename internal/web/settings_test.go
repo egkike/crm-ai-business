@@ -87,6 +87,36 @@ func (s *stubCatalogUpdate) Execute(_ context.Context, caller auth.Caller, id st
 	return s.result, nil
 }
 
+// stubKindMinutesRead is the per-class durations read of the catalog screen: it records the caller
+// and answers the record a test scripts.
+type stubKindMinutesRead struct {
+	callers []auth.Caller
+	record  dto.BookingKindMinutesRecord
+	err     error
+}
+
+func (s *stubKindMinutesRead) ReadKindMinutes(_ context.Context, caller auth.Caller) (dto.BookingKindMinutesRecord, error) {
+	s.callers = append(s.callers, caller)
+	if s.err != nil {
+		return dto.BookingKindMinutesRecord{}, s.err
+	}
+	return s.record, nil
+}
+
+// stubKindMinutesSave is the per-class durations write of the catalog screen: the CARRIER the
+// transport built is what the suite reads, and a scripted error is the use case refusing.
+type stubKindMinutesSave struct {
+	callers []auth.Caller
+	inputs  []dto.BookingKindMinutesInput
+	err     error
+}
+
+func (s *stubKindMinutesSave) SaveKindMinutes(_ context.Context, caller auth.Caller, input dto.BookingKindMinutesInput) error {
+	s.callers = append(s.callers, caller)
+	s.inputs = append(s.inputs, input)
+	return s.err
+}
+
 // panelSettingsFakes is the zero-value settings wiring every panel literal starts from: a catalog
 // that reads nothing, creates nothing and edits nothing, and the areas screen's four ports. A test
 // scripts the field it needs.
@@ -95,6 +125,8 @@ func panelSettingsFakes() *SettingsDependencies {
 		CatalogSearch:           &stubCatalogSearch{},
 		CatalogCreate:           &stubCatalogCreate{},
 		CatalogUpdate:           &stubCatalogUpdate{},
+		CatalogDurationsRead:    &stubKindMinutesRead{},
+		CatalogDurationsWrite:   &stubKindMinutesSave{},
 		AreaList:                &stubAreaList{},
 		AreaCreate:              &stubAreaCreate{},
 		AreaRename:              &stubAreaRename{},
@@ -121,6 +153,27 @@ func catalogSettings() (*SettingsDependencies, *stubCatalogSearch, *stubCatalogC
 	settings := panelSettingsFakes()
 	settings.CatalogSearch, settings.CatalogCreate, settings.CatalogUpdate = search, create, update
 	return settings, search, create, update
+}
+
+// catalogDurationsSettings is the settings wiring of the class-durations section: the two doubles,
+// addressable by the test that scripts them. The item's three doubles keep their zero values.
+func catalogDurationsSettings() (*SettingsDependencies, *stubKindMinutesRead, *stubKindMinutesSave) {
+	read, save := &stubKindMinutesRead{}, &stubKindMinutesSave{}
+	settings := panelSettingsFakes()
+	settings.CatalogDurationsRead, settings.CatalogDurationsWrite = read, save
+	return settings, read, save
+}
+
+// catalogDurationsSubmission is the durations form as a browser submits it: the hidden action, the
+// search it was reading and the three class fields. An empty string is a field left empty.
+func catalogDurationsSubmission(service, onsite, delivery string) url.Values {
+	form := boardForm(map[string]string{
+		formCatalogServiceMin:  service,
+		formCatalogOnsiteMin:   onsite,
+		formCatalogDeliveryMin: delivery,
+	})
+	form.Set(formCatalogAction, actionSaveCatalogDurations)
+	return form
 }
 
 // buildCatalogPanel wires a panel over the settings wiring and the ANSWER of the identity read — the
@@ -789,6 +842,287 @@ func TestCatalogRefusesUnreadableNumbers(t *testing.T) {
 					len(create.inputs), len(update.ids))
 			}
 		})
+	}
+}
+
+// TestCatalogRendersTheClassDurationsAndTheirForm pins the section backlog row
+// panel-does-not-edit-catalog-durations asked for: /settings/catalogo shows the per-class durations
+// of business_profile with a form of its own for the Owner, and the same facts read-only for the
+// Admin — never a form the use case would refuse. The search and the item form stay on the page.
+func TestCatalogRendersTheClassDurationsAndTheirForm(t *testing.T) {
+	t.Run("owner", func(t *testing.T) {
+		settings, durations, _ := catalogDurationsSettings()
+		service, onsite := 30, 90
+		durations.record = dto.BookingKindMinutesRecord{ServiceMin: &service, OnsiteMin: &onsite}
+		panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+		rec := get(panel, pathSettingsCatalog, "127.0.0.1:3002", authenticated())
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, se espera 200", pathSettingsCatalog, rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			`name="service_min"`,
+			`name="onsite_min"`,
+			`name="delivery_min"`,
+			`value="30"`,
+			`value="90"`,
+			`value="guardar_duraciones"`,
+			// la búsqueda y el formulario de ítems siguen intactos en la página.
+			`name="q"`,
+			`name="name"`,
+			`value="guardar"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("el documento no contiene %q; el cuerpo es\n%s", want, body)
+			}
+		}
+		if len(durations.callers) != 1 || durations.callers[0].Role != auth.RoleOwner {
+			t.Fatalf("lecturas = %+v, se espera una con el rol del owner", durations.callers)
+		}
+	})
+
+	t.Run("admin lee sin editar", func(t *testing.T) {
+		settings, durations, _ := catalogDurationsSettings()
+		service, delivery := 30, 45
+		durations.record = dto.BookingKindMinutesRecord{ServiceMin: &service, DeliveryMin: &delivery}
+		panel := buildCatalogPanelForRole(t, settings, auth.RoleAdmin)
+
+		rec := get(panel, pathSettingsCatalog, "127.0.0.1:3002", authenticated())
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s como admin = %d, se espera 200", pathSettingsCatalog, rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{"30 min", "45 min", "Solo el Owner configura las duraciones por clase"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("el documento del admin no contiene %q; el cuerpo es\n%s", want, body)
+			}
+		}
+		for _, forbidden := range []string{`name="service_min"`, `name="onsite_min"`, `name="delivery_min"`, `value="guardar_duraciones"`} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("el documento del admin ofrece %q, que no puede usar", forbidden)
+			}
+		}
+		if len(durations.callers) != 1 || durations.callers[0].Role != auth.RoleAdmin {
+			t.Fatalf("lecturas = %+v, se espera una con el rol del admin", durations.callers)
+		}
+	})
+}
+
+// TestCatalogReadsAndWritesTheClassDurations pins the round trip of the section through the real use
+// case: the first paint pre-fills the stored minutes, a save with an empty field sends nil for that
+// class (the port leaves it untouched), typed values reach the use case verbatim, and the success is
+// a 303 with the confirmation parked.
+func TestCatalogReadsAndWritesTheClassDurations(t *testing.T) {
+	settings, durations, save := catalogDurationsSettings()
+	service, onsite := 30, 90
+	durations.record = dto.BookingKindMinutesRecord{ServiceMin: &service, OnsiteMin: &onsite}
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	form := catalogDurationsSubmission("45", "", "20")
+	form.Set(fieldCatalogSearch, "corte")
+
+	rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), form)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST de duraciones = %d, se espera 303", rec.Code)
+	}
+	if got, want := rec.Header().Get("Location"), "/settings/catalogo?q=corte"; got != want {
+		t.Fatalf("Location = %q, se espera %q", got, want)
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie == nil {
+		t.Fatal("el guardado de duraciones no aparcó la confirmación")
+	}
+	if len(save.inputs) != 1 {
+		t.Fatalf("escrituras = %d, se espera una", len(save.inputs))
+	}
+	saved := save.inputs[0]
+	if saved.ServiceMin == nil || *saved.ServiceMin != 45 {
+		t.Fatalf("service_min = %v, se espera 45", saved.ServiceMin)
+	}
+	if saved.OnsiteMin != nil {
+		t.Fatalf("onsite_min = %v, un campo vacío se espera nil (clase no declarada)", *saved.OnsiteMin)
+	}
+	if saved.DeliveryMin == nil || *saved.DeliveryMin != 20 {
+		t.Fatalf("delivery_min = %v, se espera 20", saved.DeliveryMin)
+	}
+	if save.callers[0].Role != auth.RoleOwner {
+		t.Fatalf("el guardado viajó con el rol %q, se espera owner", save.callers[0].Role)
+	}
+}
+
+// TestCatalogRefusesClassDurationsItCannotRead pins the transport's own refusal: a class field that
+// is not an integer never reaches the use case, the page comes back with what the person typed in
+// EVERY class field, and the sentence names the problem.
+func TestCatalogRefusesClassDurationsItCannotRead(t *testing.T) {
+	settings, _, save := catalogDurationsSettings()
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), catalogDurationsSubmission("media hora", "90", ""))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST de duraciones ilegibles = %d, se espera 200 con la frase", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		msgCatalogClassDurationInvalid,
+		`name="service_min"`,
+		`value="media hora"`,
+		`name="onsite_min"`,
+		`value="90"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("el documento no contiene %q; el cuerpo es\n%s", want, body)
+		}
+	}
+	if len(save.inputs) != 0 {
+		t.Fatalf("escrituras = %d, un texto ilegible no llega al caso de uso", len(save.inputs))
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+		t.Fatalf("un rechazo aparcó un aviso: %+v", cookie)
+	}
+}
+
+// TestCatalogClassDurationRejectionEchoesTheTypedValues pins a rejection the use case wrote: the
+// page comes back (200) with the use case's sentence verbatim, the typed values in their fields, no
+// redirect and no parked confirmation.
+func TestCatalogClassDurationRejectionEchoesTheTypedValues(t *testing.T) {
+	const sentence = "la duración de la clase servicio presencial tiene que ser mayor que cero minutos."
+
+	settings, _, save := catalogDurationsSettings()
+	save.err = domain.NewSemanticError(usecase.CodeInvalidBusinessProfile, sentence)
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), catalogDurationsSubmission("0", "90", ""))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rechazo semántico de duraciones = %d, se espera 200 con la frase", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("un rechazo semántico redirigió a %q", got)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		sentence,
+		`name="service_min"`,
+		`value="0"`,
+		`name="onsite_min"`,
+		`value="90"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("el documento no contiene %q; el cuerpo es\n%s", want, body)
+		}
+	}
+	if len(save.inputs) != 1 {
+		t.Fatalf("escrituras = %d, se espera una", len(save.inputs))
+	}
+	if cookie := responseCookie(t, rec, flashCookieName); cookie != nil {
+		t.Fatalf("un rechazo aparcó un aviso: %+v", cookie)
+	}
+}
+
+// catalogDurationProfileStore is the domain.BusinessProfileStore double of the class-duration
+// end-to-end test: the row exists and the sections this test does not exercise accept anything.
+type catalogDurationProfileStore struct{}
+
+func (catalogDurationProfileStore) LoadBusinessProfile(context.Context) (domain.BusinessProfile, bool, error) {
+	return domain.BusinessProfile{Name: "Taller Kike"}, true, nil
+}
+
+func (catalogDurationProfileStore) SaveBusinessIdentity(context.Context, domain.BusinessIdentity) error {
+	return nil
+}
+
+func (catalogDurationProfileStore) UpdateBusinessAddress(context.Context, domain.BusinessAddress) (bool, error) {
+	return true, nil
+}
+
+func (catalogDurationProfileStore) UpdateBusinessLoyalty(context.Context, domain.BusinessLoyalty) (bool, error) {
+	return true, nil
+}
+
+// catalogKindMinutesStore is the domain.BookingProfileStore double of that test: it keeps what was
+// written so "el rechazo no escribió nada" is an observable fact.
+type catalogKindMinutesStore struct {
+	minutes map[domain.BookingKind]int
+	writes  []map[domain.BookingKind]int
+}
+
+func (s *catalogKindMinutesStore) LoadKindMinutes(context.Context) (map[domain.BookingKind]int, error) {
+	copied := make(map[domain.BookingKind]int, len(s.minutes))
+	for kind, minutes := range s.minutes {
+		copied[kind] = minutes
+	}
+	return copied, nil
+}
+
+func (s *catalogKindMinutesStore) SaveKindMinutes(_ context.Context, kindMinutes map[domain.BookingKind]int) error {
+	copied := make(map[domain.BookingKind]int, len(kindMinutes))
+	for kind, minutes := range kindMinutes {
+		copied[kind] = minutes
+	}
+	s.writes = append(s.writes, copied)
+	for kind, minutes := range kindMinutes {
+		s.minutes[kind] = minutes
+	}
+	return nil
+}
+
+// TestCatalogClassDurationRejectionThroughTheUseCaseWritesNothing pins the panel-to-use-case path of
+// a value the domain refuses: the first paint pre-fills the stored minutes, a zero comes back as the
+// document (200) with the use case's Spanish sentence and the typed values echoed, and the stored
+// durations are UNCHANGED — no write reached the store.
+func TestCatalogClassDurationRejectionThroughTheUseCaseWritesNothing(t *testing.T) {
+	kindStore := &catalogKindMinutesStore{minutes: map[domain.BookingKind]int{
+		domain.KindService: 30,
+		domain.KindOnsite:  60,
+	}}
+	admin, err := usecase.NewBusinessProfileAdmin(catalogDurationProfileStore{}, kindStore)
+	if err != nil {
+		t.Fatalf("NewBusinessProfileAdmin() error inesperado: %v", err)
+	}
+	settings, _, _ := catalogDurationsSettings()
+	settings.CatalogDurationsRead, settings.CatalogDurationsWrite = admin, admin
+	panel := buildCatalogPanelForRole(t, settings, auth.RoleOwner)
+
+	prefilled := get(panel, pathSettingsCatalog, "127.0.0.1:3002", authenticated())
+	if prefilled.Code != http.StatusOK {
+		t.Fatalf("GET de duraciones = %d, se espera 200", prefilled.Code)
+	}
+	for _, want := range []string{
+		`name="service_min"`,
+		`value="30"`,
+		`name="onsite_min"`,
+		`value="60"`,
+	} {
+		if !strings.Contains(prefilled.Body.String(), want) {
+			t.Fatalf("la carga inicial no prellena %q; el cuerpo es\n%s", want, prefilled.Body.String())
+		}
+	}
+
+	rec := post(panel, pathSettingsCatalog, "127.0.0.1:3002", boardCookies(), catalogDurationsSubmission("0", "90", ""))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST con service_min=0 = %d, se espera 200 con la frase", rec.Code)
+	}
+	for _, want := range []string{
+		"la duración de la clase servicio presencial tiene que ser mayor que cero minutos.",
+		`name="service_min"`,
+		`value="0"`,
+		`name="onsite_min"`,
+		`value="90"`,
+	} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("el documento no contiene %q; el cuerpo es\n%s", want, rec.Body.String())
+		}
+	}
+	if len(kindStore.writes) != 0 {
+		t.Fatalf("escrituras = %+v, se esperaba ninguna: el rechazo no toca el almacén", kindStore.writes)
+	}
+	if kindStore.minutes[domain.KindService] != 30 || kindStore.minutes[domain.KindOnsite] != 60 {
+		t.Fatalf("las duraciones guardadas cambiaron: %+v", kindStore.minutes)
 	}
 }
 
@@ -1602,6 +1936,8 @@ func TestNewHandlerRefusesAnIncompleteSettingsSurface(t *testing.T) {
 		{name: "sin búsqueda", mutate: func(d *SettingsDependencies) { d.CatalogSearch = nil }},
 		{name: "sin alta", mutate: func(d *SettingsDependencies) { d.CatalogCreate = nil }},
 		{name: "sin edición", mutate: func(d *SettingsDependencies) { d.CatalogUpdate = nil }},
+		{name: "sin lectura de duraciones", mutate: func(d *SettingsDependencies) { d.CatalogDurationsRead = nil }},
+		{name: "sin guardado de duraciones", mutate: func(d *SettingsDependencies) { d.CatalogDurationsWrite = nil }},
 		{name: "sin listado de áreas", mutate: func(d *SettingsDependencies) { d.AreaList = nil }},
 		{name: "sin alta de áreas", mutate: func(d *SettingsDependencies) { d.AreaCreate = nil }},
 		{name: "sin renombrado de áreas", mutate: func(d *SettingsDependencies) { d.AreaRename = nil }},
@@ -3995,6 +4331,19 @@ func (s *loyaltyThresholdStore) UpdateBusinessLoyalty(_ context.Context, loyalty
 	return true, nil
 }
 
+// profileKindMinutesStore is the domain.BookingProfileStore double the profile end-to-end tests need
+// to satisfy the use case's fail-closed constructor: they exercise other sections and never touch
+// the class durations.
+type profileKindMinutesStore struct{}
+
+func (profileKindMinutesStore) LoadKindMinutes(context.Context) (map[domain.BookingKind]int, error) {
+	return map[domain.BookingKind]int{}, nil
+}
+
+func (profileKindMinutesStore) SaveKindMinutes(context.Context, map[domain.BookingKind]int) error {
+	return nil
+}
+
 // TestProfileRefusesALeadFollowUpThresholdThatCannotBeZero pins the panel-to-use-case path of a value the
 // schema refuses: zero and a negative number come back as the document (200) with the use case's own
 // Spanish sentence, and the stored row keeps its thresholds because the section is rejected WHOLE.
@@ -4007,7 +4356,7 @@ func TestProfileRefusesALeadFollowUpThresholdThatCannotBeZero(t *testing.T) {
 			store := &loyaltyThresholdStore{stored: domain.BusinessProfile{
 				Name: "Taller Kike", InactivityDays: &inactivity, LeadFollowupDays: &followUp,
 			}}
-			admin, err := usecase.NewBusinessProfileAdmin(store)
+			admin, err := usecase.NewBusinessProfileAdmin(store, profileKindMinutesStore{})
 			if err != nil {
 				t.Fatalf("NewBusinessProfileAdmin() error inesperado: %v", err)
 			}

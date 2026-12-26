@@ -549,7 +549,7 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
-	accountsAdmin, err := usecase.NewAccountsAdmin(accountsRepo, accountsRepo)
+	accountsAdmin, err := usecase.NewAccountsAdmin(accountsRepo, accountsRepo, bookings)
 	if err != nil {
 		return app{}, err
 	}
@@ -588,7 +588,7 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 	if err != nil {
 		return app{}, err
 	}
-	businessProfile, err := usecase.NewBusinessProfileAdmin(profileRepo)
+	businessProfile, err := usecase.NewBusinessProfileAdmin(profileRepo, bookings)
 	if err != nil {
 		return app{}, err
 	}
@@ -671,13 +671,15 @@ func buildMCPHandler(tick time.Duration) (app, error) {
 		// `areaAdmin` que los tools MCP de RF7 ya tienen: construir un segundo sería cablear dos
 		// veces los mismos puertos y la misma regla de permiso.
 		Settings: &web.SettingsDependencies{
-			CatalogSearch: searchCatalog,
-			CatalogCreate: createCatalogItem,
-			CatalogUpdate: updateCatalogItem,
-			AreaList:      areaAdmin,
-			AreaCreate:    areaAdmin,
-			AreaRename:    areaAdmin,
-			AreaDelete:    areaAdmin,
+			CatalogSearch:         searchCatalog,
+			CatalogCreate:         createCatalogItem,
+			CatalogUpdate:         updateCatalogItem,
+			CatalogDurationsRead:  businessProfile,
+			CatalogDurationsWrite: businessProfile,
+			AreaList:              areaAdmin,
+			AreaCreate:            areaAdmin,
+			AreaRename:            areaAdmin,
+			AreaDelete:            areaAdmin,
 			// La pantalla del equipo (S3a/S3b) lee las cuentas internas y las escribe con su propio caso de
 			// uso: son sus reglas, con la de rol re-afirmada adentro, y el alta hashea la contraseña con el
 			// mismo helper del bootstrap del Owner.
